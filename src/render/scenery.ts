@@ -243,8 +243,30 @@ export class SceneryRenderer {
   private scratch = new Float32Array(256 * INSTANCE_FLOATS);
   private bytes = new Uint8Array(this.scratch.buffer);
   count = 0;
+  /**
+   * Ultra LDM: the background and the ground are plain — a white tile that
+   * their colours tint flat — and the ground's detail layer and the
+   * middleground are left out. Read when a level loads its scenery.
+   */
+  flat = false;
+  private white: HTMLCanvasElement | null = null;
 
   constructor(private readonly gl: WebGL2RenderingContext) {}
+
+  /** A small all-white image: tinted by a colour channel it is that colour, flat. */
+  private plain(): HTMLCanvasElement {
+    if (!this.white) {
+      const c = document.createElement("canvas");
+      c.width = c.height = 4;
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, 4, 4);
+      }
+      this.white = c;
+    }
+    return this.white;
+  }
 
   /** Uploads the three images this level needs. Cheap: they are one PNG each. */
   async setLevel(scenery: Scenery, header: LevelHeader): Promise<(WebGLTexture | null)[]> {
@@ -269,13 +291,14 @@ export class SceneryRenderer {
   async setGround(scenery: Scenery, index: number): Promise<{ base: WebGLTexture | null; detail: WebGLTexture | null }> {
     const gnd = scenery.ground(index);
     this.ground = await this.makeTile(scenery, gnd?.base, SHEET_GROUND);
-    this.groundDetail = await this.makeTile(scenery, gnd?.detail, SHEET_GROUND_DETAIL);
+    this.groundDetail = this.flat ? null : await this.makeTile(scenery, gnd?.detail, SHEET_GROUND_DETAIL);
     return { base: this.ground?.texture ?? null, detail: this.groundDetail?.texture ?? null };
   }
 
   private async makeTile(scenery: Scenery, entry: SceneryImage | undefined, unit: number): Promise<Tile | null> {
     if (!entry) return null;
-    const image = await scenery.image(entry);
+    // The tile keeps its real size, so it lines up and scrolls as the real one would.
+    const image = this.flat ? this.plain() : await scenery.image(entry);
     return {
       texture: uploadTexture(this.gl, image, { wrap: this.gl.REPEAT }),
       unit,
@@ -293,7 +316,7 @@ export class SceneryRenderer {
    */
   async setMiddleground(scenery: Scenery, index: number, unit: number): Promise<void> {
     this.middleground = null;
-    if (!(index >= 1)) return;
+    if (!(index >= 1) || this.flat) return;
     const entry = scenery.foreground(index);
     if (!entry) return;
     const ppu = scenery.pxPerUnit;

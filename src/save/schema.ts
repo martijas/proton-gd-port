@@ -58,6 +58,55 @@ export interface Settings {
    * [gdp MoreOptionsLayer :363440; GJBaseGameLayer init +11164 :461921]
    */
   disablePortalGuide: boolean;
+  /**
+   * How far Low Detail Mode goes, chosen on the Support page once it is on.
+   * The port's own; the game has the one Low Detail Mode, which is Light.
+   *   light        particles and shader effects off
+   *   performance  also no glow, no entry motion, fewer circles, and the
+   *                decoration a level marks High Detail left out
+   *   ultra        also every object drawn as flat shapes off Ultra LDM's own
+   *                sheets (whatever Texture Quality says), the player as a
+   *                flat outline, plain backgrounds and grounds
+   * Only in effect while Low Detail Mode is on (ldmIntensity()).
+   */
+  ldmIntensity: LdmIntensity;
+}
+
+export type LdmIntensity = "light" | "performance" | "ultra";
+
+/** The order the intensity picker lists them in. */
+export const LDM_INTENSITIES: readonly LdmIntensity[] = ["light", "performance", "ultra"];
+
+/** Low Detail Mode, as the Support page's box shows it: particles and shader effects both off. */
+export function lowDetailOn(s: Settings): boolean {
+  return !s.particles && !s.shaders;
+}
+
+/** The intensity in effect, or null while Low Detail Mode is off. */
+export function ldmIntensity(s: Settings): LdmIntensity | null {
+  return lowDetailOn(s) ? s.ldmIntensity : null;
+}
+
+/** Whether Ultra LDM's flat art is in use. */
+export function ultraLdmOn(s: Settings): boolean {
+  return ldmIntensity(s) === "ultra";
+}
+
+/** Whether Performance's extras are on (Performance, and Ultra, which includes them). */
+export function lowDetailExtrasOn(s: Settings): boolean {
+  const level = ldmIntensity(s);
+  return level === "performance" || level === "ultra";
+}
+
+/**
+ * The sheets Ultra LDM draws from, whatever Texture Quality is set to: flat
+ * shapes need no more than this, and it is half the memory of the sharpest.
+ */
+export const ULTRA_RES = "hd" as const;
+
+/** The sheet resolution the game loads: Ultra LDM's, else Texture Quality's. */
+export function sheetRes(s: Settings): "sd" | "hd" | "uhd" {
+  return ultraLdmOn(s) ? ULTRA_RES : TEXTURE_RES[s.textureQuality];
 }
 
 export type TextureQuality = "auto" | "low" | "medium" | "high";
@@ -150,6 +199,7 @@ export function defaultSettings(): Settings {
     menuMusic: true,
     orbGuide: false,
     disablePortalGuide: false,
+    ldmIntensity: "light",
   };
 }
 

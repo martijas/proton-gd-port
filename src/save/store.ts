@@ -11,9 +11,11 @@ import type { OnlineLevel, OnlineSong } from "../online/api";
 import {
   defaultSave,
   emptyProgress,
+  LDM_INTENSITIES,
   SAVE_KEY,
   SAVED_LEVELS_MAX,
   TEXTURE_QUALITIES,
+  type LdmIntensity,
   type LevelProgress,
   type SaveV1,
   type Settings,
@@ -69,6 +71,7 @@ function mergeSettings(raw: unknown, base: Settings): Settings {
     menuMusic: bool(raw.menuMusic, base.menuMusic),
     orbGuide: bool(raw.orbGuide, base.orbGuide),
     disablePortalGuide: bool(raw.disablePortalGuide, base.disablePortalGuide),
+    ldmIntensity: (LDM_INTENSITIES as readonly unknown[]).includes(raw.ldmIntensity) ? (raw.ldmIntensity as LdmIntensity) : base.ldmIntensity,
   };
 }
 

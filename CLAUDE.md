@@ -58,6 +58,9 @@ too. In particular:
 - `npm test` — tests
 - `npm run build` — build into `GD_OUT`
 - `npm run assets` (`-- --only=<step>`) — rebuild the game's assets
+- `npm run ultra` — rebake Ultra LDM's flat sheets after changing a design in
+  `src/render/ultra/designs/` (the tests fail until they match); `ultra.html` in
+  `npm run dev` shows every design beside its original
 - `npm run dev` — dev server on port 5199
 - `npm start` — serve `GD_OUT` with the `/api/robtop-server` tunnel
 

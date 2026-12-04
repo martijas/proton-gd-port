@@ -50,19 +50,35 @@ export class AtlasSet {
     return this.index.keys();
   }
 
-  /** Decoded sheet image, cached. Rejects with the atlas name in the message. */
-  image(atlasIndex: number): Promise<HTMLImageElement> {
-    const cached = this.images.get(atlasIndex);
+  /**
+   * Decoded sheet image, cached. Rejects with the atlas name in the message.
+   *
+   * `ultra` asks for Ultra LDM's flat copy of the sheet instead (same size,
+   * same frames in the same places; tools/ultra/bake.ts). That one is not
+   * cached: it is uploaded once per switch, and keeping a second decoded set
+   * of forty megabytes around for nothing is exactly what LDM is for avoiding.
+   */
+  image(atlasIndex: number, ultra = false): Promise<HTMLImageElement> {
+    const cached = ultra ? undefined : this.images.get(atlasIndex);
     if (cached) return cached;
     const atlas = this.file.atlases[atlasIndex];
     if (!atlas) return Promise.reject(new Error(`No atlas at index ${atlasIndex}`));
-    const promise = new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error(`${atlas.name} could not be loaded`));
-      img.src = assetUrl(atlas.image);
-    });
-    this.images.set(atlasIndex, promise);
+    const promise = loadImage(ultra ? ultraImage(atlas.image) : atlas.image, atlas.name);
+    if (!ultra) this.images.set(atlasIndex, promise);
     return promise;
   }
+}
+
+/** Where Ultra LDM's copy of a sheet or icon page is: atlas/uhd/X.png → atlas/ultra/uhd/X.png. */
+export function ultraImage(image: string): string {
+  return image.replace(/^(atlas|icons)\//, "$1/ultra/");
+}
+
+function loadImage(path: string, name: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`${name} could not be loaded`));
+    img.src = assetUrl(path);
+  });
 }

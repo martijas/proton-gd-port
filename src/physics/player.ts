@@ -2593,13 +2593,37 @@ export class Player implements PlayerState {
     this.updateRotationTo(dt, rot);
   }
 
+  /**
+   * The angle a quarter turn's multiple from `angle` that lies nearest the
+   * player's own (truncated, within one turn): it steps from `angle` by 90°
+   * to the two either side of the player's angle and takes the closer, the
+   * first one found on a tie. A cube that lands at 176° settles forward onto
+   * 180°, not back onto 90°.
+   * [gdp PlayerObject::convertToClosestRotation, gd-ida-decomp.cpp:144459-144491]
+   */
   convertToClosestRotation(angle: number): number {
     if (this.isFlying || this.isRobot || this.isSpider || this.dashing) return angle;
-    const pr = Math.trunc(this.rotation) % 360;
-    let diff = (pr - angle) % 90;
-    if (diff < 0) diff += 90;
-    if (Math.abs(pr - angle) < Math.abs(diff)) return angle;
-    return pr - diff;
+    const v5 = Math.trunc(this.rotation) % 360;
+    let a2 = Math.fround(angle);
+    let i: number;
+    if (a2 <= v5) {
+      i = a2;
+      if (a2 < v5) {
+        for (;;) {
+          a2 = Math.fround(a2 + 90);
+          if (a2 >= v5) break;
+          i = a2;
+        }
+      }
+    } else {
+      for (i = a2; ; i = a2) {
+        a2 = Math.fround(a2 - 90);
+        if (a2 <= v5) break;
+      }
+    }
+    // Each distance is a float subtraction, rounded before it is compared.
+    if (Math.abs(Math.fround(v5 - a2)) >= Math.abs(Math.fround(v5 - i))) a2 = i;
+    return a2;
   }
 
   updateShipRotation(dt: number): void {

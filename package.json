@@ -10,6 +10,7 @@
     "assets": "node --import tsx tools/build-assets.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "bot": "node --import tsx test/run-bot.ts",
+    "ultra": "node --import tsx tools/ultra/bake.ts",
     "triggers": "node --import tsx tools/trigger-report.ts",
     "start": "node server/serve.mjs"
   },

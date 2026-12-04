@@ -178,6 +178,12 @@ export const OBJECT_KEY = {
   /** No glow (+876). */
   noGlow: 96,
   /**
+   * High Detail: the game leaves the object out of the level altogether in
+   * Low Detail Mode. [objectFromVector :183875-183882, returns no object when
+   *  key 103 is set and low detail is on; SetupObjectOptionsPopup::onHighDetail]
+   */
+  highDetail: 103,
+  /**
    * A turning object's own speed in degrees a second (+1204, atof) and its
    * off switch (+1200). [EnhancedGameObject::customObjectSetup :181789-181798]
    */

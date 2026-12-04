@@ -429,6 +429,13 @@ const O_AUDIO_SCALE = 32;
 const O_GLOW_BG = 64;
 const O_GLOW_LIGHT_BG = 128;
 
+/** How a level is drawn: the colourblind guides, and LDM's Performance and Ultra (`lowDetail`). */
+export interface DrawOptions {
+  orb?: boolean;
+  portal?: boolean;
+  lowDetail?: boolean;
+}
+
 export interface ViewBox {
   x0: number;
   y0: number;
@@ -691,6 +698,13 @@ const WHITE: Rgb = { r: 255, g: 255, b: 255 };
 const BLACK: Rgb = { r: 0, g: 0, b: 0 };
 
 export class DrawList {
+  /**
+   * LDM's Performance and Ultra: objects come on screen as they are, with no
+   * entry motion and no fade at the edges (the invisible blocks still fade,
+   * which is how they are seen at all). Set by build.
+   */
+  plainEnters = false;
+
   /** Use `DrawList.build`; buildDrawList below is what lays these out. */
   constructor(
     readonly count: number,
@@ -1097,6 +1111,8 @@ export class DrawList {
     os.enterTints[o] = null;
     if ((flags & O_INVISIBLE) !== 0) {
       this.invisibleBlock(o, x, live, screen);
+    } else if (this.plainEnters) {
+      // full opacity, no entry fade
     } else {
       if ((flags & O_KEEP_OPACITY) !== 0 || !enterFades(code)) {
         // full opacity: key 64, "none", and the custom effects (their own fade)
@@ -1123,6 +1139,7 @@ export class DrawList {
     os.dx[o] = 0;
     os.dy[o] = 0;
     os.scale[o] = 1;
+    if (this.plainEnters) return;
     // Custom enter (3017-3021): Fade and Tint from the channel's list; Move /
     // Rotate / Scale are not drawn, so the object rests.
     // [gdp applyCustomEnterEffect :90645-91026]
@@ -1451,10 +1468,17 @@ export class DrawList {
     movingGroups?: ReadonlySet<number>,
     entities?: ReadonlyMap<string, AnimEntity>,
     font?: LevelFont | null,
-    /** Orb / portal colourblind guides. Defaults match a fresh save: orbs off, portals on. */
-    guides?: { orb?: boolean; portal?: boolean },
+    /**
+     * Orb / portal colourblind guides (defaults match a fresh save: orbs off,
+     * portals on), and `lowDetail`, LDM's Performance and Ultra intensities:
+     * no glow, no entry motion or fade, and the decoration a level marks High
+     * Detail left out.
+     */
+    guides?: DrawOptions,
   ): DrawList {
-    return buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides);
+    const list = buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides);
+    list.plainEnters = guides?.lowDetail === true;
+    return list;
   }
 }
 
@@ -1655,10 +1679,11 @@ function buildDrawList(
   movingGroups?: ReadonlySet<number>,
   entities?: ReadonlyMap<string, AnimEntity>,
   font?: LevelFont | null,
-  guides?: { orb?: boolean; portal?: boolean },
+  guides?: DrawOptions,
 ): DrawList {
   const orbGuide = guides?.orb === true;
   const portalGuide = guides?.portal !== false;
+  const lowDetail = guides?.lowDetail === true;
   const pending: Pending[] = [];
   const stats: DrawListStats = {
     objects: 0,
@@ -1709,6 +1734,15 @@ function buildDrawList(
       stats.hidden++;
       continue;
     }
+    // LDM's Performance and Ultra leave out what the level marks High Detail,
+    // as the game's Low Detail Mode does — but only decoration, and only from
+    // the drawing: anything that can be touched keeps its place and its
+    // hitbox, and is drawn, so nothing that kills is ever hidden.
+    // [objectFromVector :183875-183882]
+    if (lowDetail && objectFlag(object, OBJECT_KEY.highDetail) && record.k === "decoration") {
+      stats.hidden++;
+      continue;
+    }
     stats.objects++;
     const i = object.index;
     const angles = loadAngles(object);
@@ -1746,7 +1780,7 @@ function buildDrawList(
       stats.spinning++;
     }
     const first = pending.length;
-    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide);
+    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide, !lowDetail);
     const pulse = pulseKindOf(object);
     for (let p = first; p < pending.length; p++) pending[p].pulse ??= pulse;
   }
@@ -2320,6 +2354,7 @@ function emit(
   font?: LevelFont | null,
   orbGuide = false,
   portalGuide = true,
+  glowOn = true,
 ): void {
   // What push draws with. A portal's back half and a linked teleport's exit
   // are objects of their own in the game, with batches, a place and a colour
@@ -2376,7 +2411,7 @@ function emit(
   }
   // Key 96 hides the object's glow. [objectFromVector :184210-184213 (+876);
   //  GameObject::setVisible :164695-164705]
-  const glows = !objectFlag(object, OBJECT_KEY.noGlow);
+  const glows = glowOn && !objectFlag(object, OBJECT_KEY.noGlow);
   const spins = objects.spinSpeed[order] !== 0;
   // 2892/2893 hide the object's own sprite (+471) and animate a tagged copy;
   // the tables still carry both, so the main one is skipped here.

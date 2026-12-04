@@ -8,6 +8,7 @@
 
 import type { Atlas, AtlasFrame } from "./atlasTypes";
 import type { IconDef, IconFile, IconKind, IconLayer } from "./iconTypes";
+import { ultraImage } from "./atlas";
 import { assetUrl, fetchAsset } from "./paths";
 
 /** A frame located on one icon page, shaped so frameQuad can take it. */
@@ -64,18 +65,20 @@ export class IconSet {
     return icon.layers;
   }
 
-  image(page: number): Promise<HTMLImageElement> {
-    const cached = this.images.get(page);
+  /** One page's image; `ultra` for Ultra LDM's flat copy, which is not cached (see AtlasSet.image). */
+  image(page: number, ultra = false): Promise<HTMLImageElement> {
+    const cached = ultra ? undefined : this.images.get(page);
     if (cached) return cached;
     const entry = this.file.pages[page];
     if (!entry) return Promise.reject(new Error(`No icon page ${page}`));
+    const path = ultra ? ultraImage(entry.image) : entry.image;
     const promise = new Promise<HTMLImageElement>((resolve, reject) => {
       const img = new Image();
       img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error(`${entry.image} could not be loaded`));
-      img.src = assetUrl(entry.image);
+      img.onerror = () => reject(new Error(`${path} could not be loaded`));
+      img.src = assetUrl(path);
     });
-    this.images.set(page, promise);
+    if (!ultra) this.images.set(page, promise);
     return promise;
   }
 }

@@ -15,7 +15,7 @@ import { hostConfig, type HostConfig } from "../../online/hostConfig";
 import { FRAMES, type FontName } from "../art";
 import { dropDown, label, listRowTint, NO_ART, openLink, shade, sizeOf, spriteButton, tableBars, tableRect, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Screen } from "../screen";
-import { TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
+import { LDM_INTENSITIES, lowDetailOn, sheetRes, TEXTURE_QUALITIES, ultraLdmOn, type LdmIntensity, type Settings, type TextureQuality } from "../../save/schema";
 import { rect, type UiViewport } from "../viewport";
 import { listMetrics, sliderValueAt, type Widget } from "../widgets";
 
@@ -666,6 +666,9 @@ export class VideoOptionsScreen implements Screen {
     out.push(label(art, qualityText, cx, qy, { scale: art.fit?.("bigFont", qualityText, 100, 0.75) ?? 0.75 }));
     out.push(...spriteButton(art, "qualityDown", cx - 70, qy, FRAMES.stepLeft, { sizeMult: 2 }));
     out.push(...spriteButton(art, "qualityUp", cx + 70, qy, FRAMES.stepRight, { sizeMult: 2 }));
+    if (ultraLdmOn(this.game.save.get().settings)) {
+      out.push(label(art, "Ultra LDM is on, so it picks the textures.", cx, qy - 22, { font: "chatFont", scale: 0.55 }));
+    }
 
     const by = cy - VIDEO_BOX.h / 2 + 23;
     out.push(textButton(art, "cancel", cx - 55, by, "Back", 80));
@@ -722,9 +725,11 @@ export class VideoOptionsScreen implements Screen {
     }
     const saved = this.game.save.get().settings.textureQuality;
     if (this.quality !== saved) {
+      const before = sheetRes(this.game.save.get().settings);
       changeSettings(this.game, (s) => void (s.textureQuality = this.quality));
-      // The sheets only change when the chosen quality wants different ones.
-      if (TEXTURE_RES[this.quality] !== TEXTURE_RES[saved]) {
+      // The sheets only change when the chosen quality wants different ones —
+      // and not at all while Ultra LDM is choosing them.
+      if (sheetRes(this.game.save.get().settings) !== before) {
         window.location.reload();
         return;
       }
@@ -1070,15 +1075,36 @@ const SFX_CREDITS = [
 
 /**
  * Support: the game's links, who made it, and Low Detail Mode, which here
- * turns off particles and shader effects together.
+ * turns off particles and shader effects together. Once it is on, Ultra LDM
+ * appears beside it (the port's own: every object drawn as flat shapes).
  * [gdp SupportLayer::customSetup :372958, createToggleButton :372872]
  */
+/** How far right of Low Detail Mode's checkbox the intensity drop-down starts, past its label. */
+const INTENSITY_DX = 165;
+
+/** What the intensity picker calls each one and says it does. */
+const INTENSITY_TEXT: Record<LdmIntensity, { name: string; info: string }> = {
+  light: { name: "Light", info: "Turns off particles and shader effects." },
+  performance: { name: "Performance", info: "Also turns off glow and objects flying in, and hides extra decoration." },
+  ultra: { name: "Ultra", info: "Also draws everything as simple flat shapes. Levels play exactly the same." },
+};
+
+/**
+ * Writes a Low Detail Mode change, and loads the page again when it changes
+ * which sheets the game needs — Ultra's are its own, whatever Texture Quality
+ * says, and the menus draw off the same ones.
+ */
+function changeDetail(game: Game, mutate: (s: Settings) => void): void {
+  const before = sheetRes(game.save.get().settings);
+  changeSettings(game, mutate);
+  if (sheetRes(game.save.get().settings) !== before && typeof window !== "undefined") window.location.reload();
+}
+
 export class SupportScreen extends SettingsDropDown {
   readonly name = "support";
 
   private get lowDetail(): boolean {
-    const s = this.game.save.get().settings;
-    return !s.particles && !s.shaders;
+    return lowDetailOn(this.game.save.get().settings);
   }
 
   build(view: UiViewport): Widget[] {
@@ -1108,6 +1134,13 @@ export class SupportScreen extends SettingsDropDown {
     const boxW = sizeOf(art, FRAMES.checkOff, 0.8).w;
     const text = "Low Detail Mode";
     out.push(label(art, text, boxX + boxW / 2 + 8, boxY, { scale: Math.min(0.35, art.fit?.("bigFont", text, 120, 0.35) ?? 0.35), anchorX: 0 }));
+    if (this.lowDetail) {
+      // LDM Intensity: a drop-down beside the box, showing the one chosen.
+      const x = boxX + INTENSITY_DX;
+      out.push(label(art, "LDM Intensity", x, boxY + 1, { scale: 0.27, anchorX: 0 }));
+      const chosen = INTENSITY_TEXT[this.game.save.get().settings.ldmIntensity];
+      out.push(textButton(art, "ldmIntensity", x + 120, boxY, chosen.name, 60, { font: "bigFont", height: 26, maxScale: 0.42 }));
+    }
     return out;
   }
 
@@ -1136,15 +1169,76 @@ export class SupportScreen extends SettingsDropDown {
         return true;
       case "lowDetail": {
         const on = !this.lowDetail;
-        changeSettings(this.game, (s) => {
+        changeDetail(this.game, (s) => {
           s.particles = !on;
           s.shaders = !on;
         });
         if (on) this.game.stack.push(new InfoScreen(this.game, "Low Detail Mode", "Low detail mode disables a lot of visual effects to increase performance."));
         return true;
       }
+      case "ldmIntensity":
+        this.game.stack.push(new LdmIntensityScreen(this.game));
+        return true;
     }
     return super.onPress(id);
+  }
+}
+
+/** The LDM Intensity drop-down's choices: a button each, what it does beside it, the chosen one ticked. */
+export class LdmIntensityScreen implements Screen {
+  readonly name = "ldmIntensity";
+  readonly opaque = false;
+  readonly ticksBelow = false;
+
+  constructor(private readonly game: Game) {}
+
+  enter(): void {
+    this.game.input.clear();
+  }
+
+  build(view: UiViewport): Widget[] {
+    const art = artOf(this.game);
+    const cx = view.width / 2;
+    const cy = view.height / 2;
+    const w = 400;
+    const pitch = 48;
+    const h = LDM_INTENSITIES.length * pitch + 100;
+    const top = cy + h / 2;
+    const chosen = this.game.save.get().settings.ldmIntensity;
+    const out: Widget[] = [
+      shade(view, 100 / 255),
+      { kind: "panel", rect: rect(cx - w / 2, cy - h / 2, w, h), frame: FRAMES.panel },
+      label(art, "LDM Intensity", cx, top - 25, { font: "goldFont", scale: 0.8 }),
+    ];
+    LDM_INTENSITIES.forEach((level, i) => {
+      const y = top - 70 - i * pitch;
+      const text = INTENSITY_TEXT[level];
+      out.push({ kind: "sprite", x: cx - w / 2 + 28, y, frame: level === chosen ? FRAMES.checkOn : FRAMES.checkOff, scale: 0.55 });
+      out.push(textButton(art, `pick:${level}`, cx - w / 2 + 105, y, text.name, 100, { font: "bigFont", height: 28, maxScale: 0.5 }));
+      out.push(label(art, text.info, cx - w / 2 + 172, y, { font: "chatFont", scale: 0.6, anchorX: 0, maxWidth: 200 }));
+    });
+    out.push(textButton(art, "ok", cx, cy - h / 2 + 26, "OK", 40));
+    return out;
+  }
+
+  onPress(id: string): boolean {
+    if (id.startsWith("pick:")) {
+      const level = id.slice(5) as LdmIntensity;
+      if (!LDM_INTENSITIES.includes(level)) return true;
+      changeDetail(this.game, (s) => void (s.ldmIntensity = level));
+      return true;
+    }
+    if (id !== "ok") return false;
+    this.game.stack.pop();
+    return true;
+  }
+
+  onKey(code: string, down: boolean): boolean {
+    if (down && (code === "Escape" || code === "Enter")) {
+      this.game.stack.pop();
+      return true;
+    }
+    return false;
   }
 }
 
