@@ -28,7 +28,7 @@ import { GRADIENT_SLOT, GradientPainter } from "./gradients";
 import { applyHsv, CHANNEL, ColorTable, describeChannel, playerChannelColours, type Rgb } from "./colors";
 import { DrawList, linkedExitOffset, objectChannels, type DrawListStats, type LiveScene } from "./drawList";
 import { batchZ, drawLayerRuns, drawParticleRuns, parentMode, type CountedRuns } from "./batchNodes";
-import { CircleWaves, completeEffectWaves, shownOpacity, spawnEffectWaves, wavesFor, type WaveContext, type WaveScene } from "./circleWaves";
+import { CircleWaves, completeEffectWaves, shownOpacity, spawnEffectWaves, SPIDER_DASH_SLOT, wavesFor, type WaveContext, type WaveScene } from "./circleWaves";
 import { ShaderBand, bandUniforms, newBandUniforms, type BandScene } from "./post";
 import {
   effectiveZLayer,
@@ -50,6 +50,7 @@ import { frameQuad } from "./frameQuad";
 import { EFFECT_FRAMES, type EffectArt } from "./effects";
 import { HardStreak, StreakBlend } from "./hardStreak";
 import { GhostTrail, type GhostPlayer } from "./ghostTrail";
+import { SpiderDashes } from "./spiderDash";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { fetchAsset } from "../assets/paths";
 import type { ParticleFile } from "../assets/miscTypes";
@@ -117,6 +118,10 @@ export class Scene {
   private streakAdditive = true;
   /** The Ghost Trail's copies of both players. */
   readonly ghosts = new GhostTrail();
+  /** The gusts the spider leaves when it jumps (spiderDash.ts). */
+  private readonly spiderDashes = new SpiderDashes();
+  /** The level's sheets, which the spider's gust is drawn from. */
+  private sheetAtlas: AtlasSet | null = null;
   /** The bands' blend, made when the level's first tick sees the player's colours. */
   private streakBlend: StreakBlend | null = null;
   /**
@@ -453,6 +458,7 @@ export class Scene {
     this.particleCursor = sim ? sim.triggers.events.length : 0;
     this.list?.reset();
     this.waves.clear();
+    this.spiderDashes.clear();
     this.live = sim
       ? { colors: sim.triggers.colors, triggers: sim.triggers, playerDead: () => sim.state.dead, pulse: () => this.pulse }
       : null;
@@ -561,6 +567,7 @@ export class Scene {
       lowDetail: this.lowDetail,
     });
     this.player.setAtlas(atlas);
+    this.sheetAtlas = atlas;
     // Custom Particles carry their own definition in the level string, so the
     // emitters come out of the level rather than out of the asset build.
     this.particles = new ParticleField(
@@ -683,6 +690,10 @@ export class Scene {
       for (const w of sim.waves) {
         if (this.mods.noDeathEffect && w.cause === "death") continue;
         for (const made of wavesFor(w, ctx)) this.waves.add(made);
+        if (w.cause === "spiderDash" && ctx.playerShown(w.player) && !this.mods.hidePlayer) {
+          const jump = { x: w.x, y: w.y, x2: w.x2, y2: w.y2, reversed: w.variant === "reversed", lowDetail: this.lowDetail };
+          this.spiderDashes.add(jump, sim.tick / TICK_RATE, ctx.playerColour(w.player, SPIDER_DASH_SLOT), this.sheetAtlas);
+        }
       }
     }
     this.spawnCompleteWaves(sim);
@@ -914,6 +925,7 @@ export class Scene {
     for (const band of this.bands) band.reset();
     for (const trail of this.trails) trail.reset();
     this.ghosts.reset();
+    this.spiderDashes.clear();
     this.playerParticles.reset();
     this.list?.reset();
   }
@@ -1223,6 +1235,8 @@ export class Scene {
         return;
       case SCENE_PART.PARTICLES_UNDER:
         batch.draw(this.playerParticles.data, this.frameUnder);
+        // The spider's gust at 40, just over them.
+        this.drawSpiderDashes(this.frameSeconds + this.afterlife);
         // B1 gradients with z order ≥ 1 sit at ≥ 39, over these particles.
         this.drawGradients(GRADIENT_SLOT.B1_OVER_PARTICLES);
         return;
@@ -1583,6 +1597,12 @@ export class Scene {
    *  :59230-59233, :59276-59281 (the PlayerObject's z − 1);
    *  GJBaseGameLayer::createPlayer :417928-417931 (z 59)]
    */
+  private drawSpiderDashes(seconds: number): void {
+    if (!this.batch || this.spiderDashes.size === 0) return;
+    const n = this.spiderDashes.build(seconds, this.sheetAtlas);
+    if (n > 0) this.batch.draw(this.spiderDashes.data, n);
+  }
+
   private drawGhosts(seconds: number): void {
     if (!this.batch || !this.player.ready) return;
     const n = this.ghosts.build(seconds, this.player);

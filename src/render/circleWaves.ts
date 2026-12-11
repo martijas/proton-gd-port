@@ -207,6 +207,8 @@ export const SPEED_WAVES: readonly { colour: Rgb; radius: number }[] = [
  *  playSpiderDashEffect :145804-145808]
  */
 const SPIDER_DASH_COLOUR_1 = false;
+/** The player colour the spider's dash is drawn in, its circles and its gust alike. */
+export const SPIDER_DASH_SLOT: 1 | 2 = SPIDER_DASH_COLOUR_1 ? 1 : 2;
 
 /**
  * How far the exit dual's ghost slides across the screen, leftwards (to the
@@ -386,7 +388,7 @@ export function wavesFor(w: SimWave, ctx: WaveContext): WaveSpawn[] {
       // the player's. [PlayerObject::playSpiderDashEffect :145784-145870; the
       //  exe's, VA 0x1403951c1-0x140395585]
       if (low || !ctx.playerShown(w.player)) return [];
-      const colour = ctx.playerColour(w.player, SPIDER_DASH_COLOUR_1 ? 1 : 2);
+      const colour = ctx.playerColour(w.player, SPIDER_DASH_SLOT);
       const ahead = w.variant === "reversed" ? -7.5 : 7.5;
       const s = w.size;
       const fx = w.x + ahead;
