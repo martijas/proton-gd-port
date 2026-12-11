@@ -23,6 +23,7 @@ import type { GameMode } from "../level/types";
 import { TICK_RATE, type PlayerState } from "../physics/types";
 import { frameQuad } from "./frameQuad";
 import { playerChannelColours, type Rgb } from "./colors";
+import type { PlayerLook } from "./playerFlash";
 
 /** The most instances one player can need: the spider's limbs, three layers each. */
 const MAX_SPRITES = 96;
@@ -242,9 +243,12 @@ export class PlayerRenderer {
   /**
    * Builds the player's sprites. `seconds` drives the skeletal animations and
    * comes from the simulation's tick, so a replay animates identically.
-   * Returns how many instances were written into `data`.
+   * Returns how many instances were written into `data`. `look`, when given,
+   * is a spider jump's flash and pop (playerFlash.ts): the colours the icon
+   * wears instead of `p1` and `p2`, which still decide the outline, and the
+   * spider's scale.
    */
-  build(state: PlayerState, p1: Rgb, p2: Rgb, seconds: number): number {
+  build(state: PlayerState, p1: Rgb, p2: Rgb, seconds: number, look?: PlayerLook): number {
     this.at = 0;
     const icons = this.icons;
     if (!icons || state.dead) return 0;
@@ -264,6 +268,12 @@ export class PlayerRenderer {
     //  (+376, player_%02d_glow_001.png at :146450-146465) and the robot's and
     //  spider's glow :146248-146277]
     this.glowTint = playerChannelColours(p1, p2).p2;
+    // flashPlayer recolours the icon through setColor and setSecondColor and
+    // leaves the outline as it was. [gdp :145665-145684]
+    if (look) {
+      p1 = look.p1;
+      p2 = look.p2;
+    }
 
     const vehicle = VEHICLES[state.mode];
     const skeletal = SKELETAL[state.mode];
@@ -280,7 +290,11 @@ export class PlayerRenderer {
         this.drawIcon("cube", this.choice.cube, compose(body, affine(r.x, r.y, 0, r.scale, r.scale)), p1, p2, glow);
       }
     } else if (skeletal) {
-      this.drawSkeleton(skeletal.kind, skeletal.entity, state, body, p1, p2, glow, seconds);
+      // The spider's own sprite (+1744) pops after a jump; the robot's does not.
+      // [gdp playSpiderDashEffect :145880-145885]
+      const pop = skeletal.kind === "spider" && look ? look.spiderScale : 1;
+      const limbs = pop === 1 ? body : compose(body, affine(0, 0, 0, pop, pop));
+      this.drawSkeleton(skeletal.kind, skeletal.entity, state, limbs, p1, p2, glow, seconds);
     } else {
       const kind = SIMPLE_KIND[state.mode] ?? "cube";
       this.drawIcon(kind, this.choice[kind], body, p1, p2, glow);

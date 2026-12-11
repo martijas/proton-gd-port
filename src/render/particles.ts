@@ -28,7 +28,7 @@ import type { AtlasSet } from "../assets/atlas";
 import type { HsvShift, Level, LevelObject } from "../level/types";
 import { OBJECT_KEY, objectFlag } from "../level/decode";
 import { frameQuad } from "./frameQuad";
-import type { ViewBox } from "./drawList";
+import { objectChannels, type ViewBox } from "./drawList";
 import { CHANNEL, applyHsv, channelOpacityMod, colorForPulse, pulseAppliesTo, type ColorSource, type Rgb } from "./colors";
 import { effectiveZLayer, effectiveZOrder, LAYER_Z } from "../triggers/shaderState";
 import { containerZ, slotOfZ } from "./batchNodes";
@@ -1567,7 +1567,7 @@ function builtInOpacity(object: LevelObject, record: ObjectRecord, scene: Partic
   let shown = Math.trunc(clamp01(scene.objectFade ? scene.objectFade(object.index) : 1) * 255);
   const own = record.a ?? 0;
   if (own > 0) shown = Math.trunc(shown * own);
-  const channel = object.baseColor ?? record.bc ?? 0;
+  const channel = objectChannels(object, record).base;
   let opacity = shown * mainOpacityMod(object, channel, scene);
   const colors = scene.colors;
   if (opacity > 0 && colors && channel > 0) {
@@ -1608,8 +1608,11 @@ function customOpacity(object: LevelObject, emitter: ParticleEmitter, scene: Par
  */
 function builtInColours(emitter: ParticleEmitter, object: LevelObject, p: BuiltInParticle, record: ObjectRecord, colors: ColorSource): void {
   if (!p.c) return;
-  const mainChannel = object.baseColor ?? record.bc ?? 0;
-  const detailChannel = object.detailColor ?? record.dc;
+  // Through objectChannels, so a 1.x object's key 19 counts as it does for
+  // its sprites.
+  const channels = objectChannels(object, record);
+  const mainChannel = channels.base;
+  const detailChannel = object.detailColor !== null || record.dc !== undefined || object.legacyColor !== null ? channels.detail : undefined;
   const main = objectColour(object, colors, mainChannel, object.baseHsv, true);
   const detail = detailChannel !== undefined ? objectColour(object, colors, detailChannel, object.detailHsv, false) : main;
   const rgb = (c: Rgb, a: number): number[] => [c.r / 255, c.g / 255, c.b / 255, a];

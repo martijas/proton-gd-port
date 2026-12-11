@@ -12,6 +12,12 @@ export function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+/** cocos2d's CCEaseElasticOut: `t` in 0..1 overshooting to rest at 1, swinging with `period`. */
+export function elasticOut(t: number, period: number): number {
+  if (t <= 0 || t >= 1) return Math.min(1, Math.max(0, t));
+  return Math.pow(2, -10 * t) * Math.sin(((t - period / 4) * Math.PI * 2) / period) + 1;
+}
+
 /** Degrees, wrapped to (-180, 180]. */
 export function wrapDegrees(deg: number): number {
   const d = ((deg + 180) % 360 + 360) % 360 - 180;

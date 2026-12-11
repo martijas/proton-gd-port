@@ -7,6 +7,7 @@
 // They live on the play screen, which steps and draws them; neither stops the
 // level, and the counter outlives the attempt it was for.
 
+import { elasticOut } from "../engine/math";
 import { FRAMES } from "./art";
 import { label, type ArtLookup } from "./chrome";
 import type { Tint } from "./draw";
@@ -24,12 +25,6 @@ const DIM_IN = 0.3;
 const DIM_OUT = 0.4;
 const DIM_ALPHA = 100 / 255;
 const BLACK: Tint = { r: 0, g: 0, b: 0 };
-
-/** cocos2d's CCEaseElasticOut. */
-export function elasticOut(t: number, period: number): number {
-  if (t <= 0 || t >= 1) return Math.min(1, Math.max(0, t));
-  return Math.pow(2, -10 * t) * Math.sin(((t - period / 4) * Math.PI * 2) / period) + 1;
-}
 
 /** cocos2d's CCEaseInOut at `rate`. */
 export function easeInOut(t: number, rate: number): number {

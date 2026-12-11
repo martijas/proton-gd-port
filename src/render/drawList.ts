@@ -2213,7 +2213,21 @@ export function blendChannelOf(channel: number, base: number, objectId: number):
 }
 
 /** Which colour slot a sprite follows, once the object's swap flag is applied. */
-function slotOf(record: ObjectRecord, type: ChildRecord["ct"] | undefined): "B" | "D" | "K" {
+/**
+ * A beast's slots. Its animated sprite is the object's main sprite, tinted by
+ * the main colour (key 21 over its default), and its colour limbs by the
+ * colour sprite's; the table's colour type and swap flag describe the still
+ * frame, not the animation, so neither applies. BlackSludge (919) is the one
+ * beast the table marks Detail with the swap set: run through slotOf, its body
+ * took the detail slot, which it has no colour for, and was drawn white.
+ * [GameObject::updateMainColor :173105-173113 (the main sprite, the main
+ *  mode); objectFromVector :184352-184363 (key 21 → +952, whatever the
+ *  sprite); customSetup 919 :179229 (default main 1010)]
+ */
+const ENTITY_BODY_SLOT = "B";
+const ENTITY_COLOUR_SLOT = "D";
+
+export function slotOf(record: ObjectRecord, type: ChildRecord["ct"] | undefined): "B" | "D" | "K" {
   const base = type ?? "B";
   if (base === "K") return "K";
   // `sw` inverts which of the two channels the sprite follows. It is set on 473
@@ -2438,12 +2452,12 @@ function emit(
 
   // Its batches. The whole animated sprite of a beast takes the main colour,
   // and the limb the game makes its colour sprite the detail colour.
-  const mainSlot = plan ? slotOf(record, undefined) : slotOf(record, record.ct);
+  const mainSlot = plan ? ENTITY_BODY_SLOT : slotOf(record, record.ct);
   const colourSprite = record.txt || plan ? null : colourSpriteOf(record);
   const hasColour =
     colourSprite !== null || (entityColour !== null && (entityColour.detailTags.size > 0 || entityColour.child !== null));
   // A beast's colour limbs take the slot the record's swap gives the detail.
-  const colourSlot = plan ? slotOf(record, "D") : "D";
+  const colourSlot = plan ? ENTITY_COLOUR_SLOT : "D";
   const mainBlend = blendFor(channelFor(mainSlot));
   const colourBlend = hasColour ? blendFor(channelFor(colourSlot)) : BLEND_NEVER;
   const varies = (channel: number): boolean => channel >= 0 && variable.has(channel);
@@ -2628,8 +2642,8 @@ function emit(
     // colour type the table gives it. [customSetup setDefaultMainColorMode
     //  (1010) for 918, 919, 1327, 1328, 1584 and 2012, e.g. :177567 (1584),
     //  :179229 (919), traced for every id; setObjectColor colours them]
-    const body = slotOf(record, undefined);
-    const detail = slotOf(record, "D");
+    const body = ENTITY_BODY_SLOT;
+    const detail = ENTITY_COLOUR_SLOT;
     for (let i = 0; i < plan.slots.length; i++) {
       const limb = plan.slots[i];
       const isColour = entityColour.detailTags.has(limb.tag);

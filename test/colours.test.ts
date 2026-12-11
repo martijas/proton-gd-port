@@ -932,6 +932,35 @@ test("a beast's body takes its main colour and the limb the game makes its colou
   ]);
 });
 
+test("the Black Sludge's body follows key 21 even though the table marks it Detail with the swap set", () => {
+  // The shipped record is { ct: "D", sw: 1, bc: 1010 } and no dc: run through
+  // the swap, the body took the detail slot, had no colour for it and was
+  // drawn white — the white sludge along The Challenge's floor, whose key 21
+  // is 2. [GameObject::updateMainColor :173105-173113; objectFromVector
+  //  :184352-184363]
+  const header = makeHeader();
+  header.colors.set(2, entry(2, { r: 94, g: 0, b: 0 }));
+  const table = ColorTable.resolve(header);
+  const sludge: ObjectRecord = {
+    ...baseOnly,
+    f: "a.png",
+    bc: 1010,
+    ct: "D",
+    sw: 1,
+    ent: "BlackSludge",
+    ch: [
+      { f: "b.png", dx: 6, dy: 6.5, z: 1, ct: "K" },
+      { f: "b.png", dx: -7, dy: 3, z: 1, ct: "K" },
+    ],
+  };
+  delete (sludge as { dc?: number }).dc;
+  const level: Level = { header: makeHeader(), objects: [{ ...object(919, {}, { baseColor: 2 }), index: 0 }], lengthUnits: 1000 };
+  const list = DrawList.build(level, () => sludge, atlas(), table, undefined, new Map([["BlackSludge", beastEntity("BlackSludge")]]));
+  const drawn = drawnSprites(list, liveWith(table));
+  assert.ok(drawn.length > 0);
+  for (const d of drawn) assert.deepEqual(d.rgb, [94, 0, 0], "channel 2, not white");
+});
+
 test("GJBeast01's colour sprite is an extra sprite on limb 1, just above it", () => {
   // [AnimatedGameObject::setupChildSprites :307071-307086: addCustomColorChild
   //  "GJBeast01_03_001.png" on limb 1 at z 1, at its centre]

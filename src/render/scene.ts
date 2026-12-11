@@ -26,7 +26,7 @@ import { easedValue } from "../triggers/easing";
 import { Camera, corridorArt, turnPoint } from "./camera";
 import { GRADIENT_SLOT, GradientPainter } from "./gradients";
 import { applyHsv, CHANNEL, ColorTable, describeChannel, playerChannelColours, type Rgb } from "./colors";
-import { DrawList, linkedExitOffset, objectChannels, type DrawListStats, type LiveScene } from "./drawList";
+import { DrawList, linkedExitOffset, objectChannels, slotOf, type DrawListStats, type LiveScene } from "./drawList";
 import { batchZ, drawLayerRuns, drawParticleRuns, parentMode, type CountedRuns } from "./batchNodes";
 import { CircleWaves, completeEffectWaves, shownOpacity, spawnEffectWaves, SPIDER_DASH_SLOT, wavesFor, type WaveContext, type WaveScene } from "./circleWaves";
 import { ShaderBand, bandUniforms, newBandUniforms, type BandScene } from "./post";
@@ -51,6 +51,7 @@ import { EFFECT_FRAMES, type EffectArt } from "./effects";
 import { HardStreak, StreakBlend } from "./hardStreak";
 import { GhostTrail, type GhostPlayer } from "./ghostTrail";
 import { SpiderDashes } from "./spiderDash";
+import { SpiderJumpLooks } from "./playerFlash";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { fetchAsset } from "../assets/paths";
 import type { ParticleFile } from "../assets/miscTypes";
@@ -92,6 +93,15 @@ function groundLineFor(index: number, atlas: AtlasSet): GroundLine | null {
   };
 }
 
+/**
+ * Whether an object has a sprite on its detail colour — the colour sprite
+ * (+748) its getColor reads — once the record's swap flag is applied, as the
+ * draw list applies it.
+ */
+function colourSpriteSlot(record: ObjectRecord): boolean {
+  return (record.ch ?? []).some((c) => slotOf(record, c.ct) === "D");
+}
+
 export class Scene {
   readonly camera = new Camera();
   private batch: SpriteBatch | null = null;
@@ -120,6 +130,8 @@ export class Scene {
   readonly ghosts = new GhostTrail();
   /** The gusts the spider leaves when it jumps (spiderDash.ts). */
   private readonly spiderDashes = new SpiderDashes();
+  /** The white flash and the spider's pop a spider jump gives the player (playerFlash.ts). */
+  private readonly spiderLooks = new SpiderJumpLooks();
   /** The level's sheets, which the spider's gust is drawn from. */
   private sheetAtlas: AtlasSet | null = null;
   /** The bands' blend, made when the level's first tick sees the player's colours. */
@@ -459,6 +471,7 @@ export class Scene {
     this.list?.reset();
     this.waves.clear();
     this.spiderDashes.clear();
+    this.spiderLooks.clear();
     this.live = sim
       ? { colors: sim.triggers.colors, triggers: sim.triggers, playerDead: () => sim.state.dead, pulse: () => this.pulse }
       : null;
@@ -690,6 +703,7 @@ export class Scene {
       for (const w of sim.waves) {
         if (this.mods.noDeathEffect && w.cause === "death") continue;
         for (const made of wavesFor(w, ctx)) this.waves.add(made);
+        if (w.cause === "spiderDash") this.spiderLooks.add(w.player, sim.tick / TICK_RATE);
         if (w.cause === "spiderDash" && ctx.playerShown(w.player) && !this.mods.hidePlayer) {
           const jump = { x: w.x, y: w.y, x2: w.x2, y2: w.y2, reversed: w.variant === "reversed", lowDetail: this.lowDetail };
           this.spiderDashes.add(jump, sim.tick / TICK_RATE, ctx.playerColour(w.player, SPIDER_DASH_SLOT), this.sheetAtlas);
@@ -831,7 +845,7 @@ export class Scene {
         // object's own otherwise. [PlayerObject::ringJump :159983-159987;
         //  GameObject::spawnDefaultPickupParticle :622192]
         const channels = objectChannels(o, record);
-        const slot = record.ch?.some((c) => c.ct === "D") ? "D" : (record.ct ?? "B");
+        const slot = colourSpriteSlot(record) ? "D" : slotOf(record, record.ct);
         if (slot === "K") return { r: 0, g: 0, b: 0 };
         return applyHsv(colours.get(slot === "D" ? channels.detail : channels.base), slot === "D" ? o.detailHsv : o.baseHsv);
       },
@@ -847,7 +861,7 @@ export class Scene {
         if (!o) return detail ? -1 : 255;
         const record = render?.(o.id);
         // The colour sprite (+748) is the child the detail colour is on.
-        if (detail && !record?.ch?.some((c) => c.ct === "D")) return -1;
+        if (detail && !(record && colourSpriteSlot(record))) return -1;
         const channels = record ? objectChannels(o, record) : { base: o.baseColor ?? 0, detail: o.detailColor ?? 0 };
         const channel = detail ? channels.detail : channels.base;
         const alpha = channel > 0 && colours ? colours.get(channel).a : 1;
@@ -926,6 +940,7 @@ export class Scene {
     for (const trail of this.trails) trail.reset();
     this.ghosts.reset();
     this.spiderDashes.clear();
+    this.spiderLooks.clear();
     this.playerParticles.reset();
     this.list?.reset();
   }
@@ -1660,8 +1675,12 @@ export class Scene {
     }
     const seconds = sim.tick / TICK_RATE;
     const options = this.live?.triggers.visual.options;
+    // A spider jump's flash and pop, on the same clock as its gust.
+    const looks = this.spiderLooks;
+    const lookAt = this.frameSeconds + this.afterlife;
     if (!options?.hidePlayer1) {
-      const n = this.player.build(state, p1, p2, seconds);
+      const look = looks.active(1, lookAt) ? looks.look(1, p1, p2, lookAt) : undefined;
+      const n = this.player.build(state, p1, p2, seconds, look);
       if (n > 0) this.batch.draw(this.player.data, n);
     }
     if (second && !options?.hidePlayer2) {
@@ -1670,7 +1689,9 @@ export class Scene {
       // game builds it from the same two lookups in the opposite order.
       // [gdp GJBaseGameLayer's player setup, gd-ida-decomp.cpp:417905-417918
       //  for player 1 and :417963-417976 for player 2]
-      const n = this.mods.sameDualColour ? this.player.build(second, p1, p2, seconds) : this.player.build(second, p2, p1, seconds);
+      const [c1, c2] = this.mods.sameDualColour ? [p1, p2] : [p2, p1];
+      const look = looks.active(2, lookAt) ? looks.look(2, c1, c2, lookAt) : undefined;
+      const n = this.player.build(second, c1, c2, seconds, look);
       if (n > 0) this.batch.draw(this.player.data, n);
     }
   }
