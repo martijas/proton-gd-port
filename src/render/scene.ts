@@ -52,6 +52,7 @@ import { HardStreak, StreakBlend } from "./hardStreak";
 import { GhostTrail, type GhostPlayer } from "./ghostTrail";
 import { SpiderDashes } from "./spiderDash";
 import { SpiderJumpLooks } from "./playerFlash";
+import { SwingFires } from "./swingFire";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { fetchAsset } from "../assets/paths";
 import type { ParticleFile } from "../assets/miscTypes";
@@ -132,6 +133,8 @@ export class Scene {
   private readonly spiderDashes = new SpiderDashes();
   /** The white flash and the spider's pop a spider jump gives the player (playerFlash.ts). */
   private readonly spiderLooks = new SpiderJumpLooks();
+  /** The swing's thrusters, one set per player (swingFire.ts). */
+  private readonly swingFires = new SwingFires();
   /** The level's sheets, which the spider's gust is drawn from. */
   private sheetAtlas: AtlasSet | null = null;
   /** The bands' blend, made when the level's first tick sees the player's colours. */
@@ -472,6 +475,7 @@ export class Scene {
     this.waves.clear();
     this.spiderDashes.clear();
     this.spiderLooks.clear();
+    this.restartSwingFires();
     this.live = sim
       ? { colors: sim.triggers.colors, triggers: sim.triggers, playerDead: () => sim.state.dead, pulse: () => this.pulse }
       : null;
@@ -492,6 +496,7 @@ export class Scene {
   setEffects(supplied: { art: EffectArt; texture: WebGLTexture } | null): void {
     this.effects = supplied?.art ?? null;
     this.effectsTexture = supplied?.texture ?? null;
+    this.player.setEffects(this.effects);
     void this.loadPlayerParticles();
   }
 
@@ -697,6 +702,10 @@ export class Scene {
       this.middlegroundDrift.step(after.x - before.x, 0, zoom, speeds.mgSpeedX, 0, scenery.middlegroundWidth(zoom));
     }
     this.trackStreaks(sim);
+    // The swing's thrusters go on, swap and go out with the tick that did it.
+    this.swingFires.of(1).step(p, sim.tick / TICK_RATE);
+    if (sim.state2) this.swingFires.of(2).step(sim.state2, sim.tick / TICK_RATE);
+    else this.swingFires.of(2).clear();
     // The circles this tick's step made.
     if (sim.waves.length > 0) {
       const ctx = this.waveContext(sim);
@@ -941,8 +950,26 @@ export class Scene {
     this.ghosts.reset();
     this.spiderDashes.clear();
     this.spiderLooks.clear();
+    this.restartSwingFires();
     this.playerParticles.reset();
     this.list?.reset();
+  }
+
+  /**
+   * Puts the swing's thrusters back as a reset leaves them: cleared, then lit
+   * at once from the restored player, as loading the player's state runs
+   * toggleSwingMode and shows the back flame and the burning side straight
+   * away. Without this a platformer's start hold, which runs no ticks, drew
+   * the swing with no flames. [gdp :153324 (toggleSwingMode on load);
+   * toggleSwingMode :152613-152623]
+   */
+  private restartSwingFires(): void {
+    this.swingFires.clear();
+    const sim = this.sim;
+    if (!sim) return;
+    const seconds = sim.tick / TICK_RATE;
+    this.swingFires.of(1).step(sim.state, seconds);
+    if (sim.state2) this.swingFires.of(2).step(sim.state2, seconds);
   }
 
   /**
@@ -1640,7 +1667,7 @@ export class Scene {
     const strong = playerChannelColours(colours ? colours.iconColour(1) : DEFAULT_ICON_1, colours ? colours.iconColour(2) : DEFAULT_ICON_2);
     this.playerParticles.tint(strong.p1, strong.p2);
     const state = this.interpolated(sim.state, alpha);
-    return this.playerParticles.update(state, this.lastDelta, state.flipped);
+    return this.playerParticles.update(state, this.lastDelta, state.flipped, this.swingFires.of(1).burning);
   }
 
   /**
@@ -1680,7 +1707,7 @@ export class Scene {
     const lookAt = this.frameSeconds + this.afterlife;
     if (!options?.hidePlayer1) {
       const look = looks.active(1, lookAt) ? looks.look(1, p1, p2, lookAt) : undefined;
-      const n = this.player.build(state, p1, p2, seconds, look);
+      const n = this.player.build(state, p1, p2, seconds, look, this.swingFires.of(1).look(lookAt));
       if (n > 0) this.batch.draw(this.player.data, n);
     }
     if (second && !options?.hidePlayer2) {
@@ -1691,7 +1718,7 @@ export class Scene {
       //  for player 1 and :417963-417976 for player 2]
       const [c1, c2] = this.mods.sameDualColour ? [p1, p2] : [p2, p1];
       const look = looks.active(2, lookAt) ? looks.look(2, c1, c2, lookAt) : undefined;
-      const n = this.player.build(second, c1, c2, seconds, look);
+      const n = this.player.build(second, c1, c2, seconds, look, this.swingFires.of(2).look(lookAt));
       if (n > 0) this.batch.draw(this.player.data, n);
     }
   }

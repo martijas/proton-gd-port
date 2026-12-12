@@ -24,6 +24,8 @@ import { TICK_RATE, type PlayerState } from "../physics/types";
 import { frameQuad } from "./frameQuad";
 import { playerChannelColours, type Rgb } from "./colors";
 import type { PlayerLook } from "./playerFlash";
+import type { EffectArt } from "./effects";
+import { FLAME_ORDER, SWING_FLAMES, type SwingFireLook } from "./swingFire";
 
 /** The most instances one player can need: the spider's limbs, three layers each. */
 const MAX_SPRITES = 96;
@@ -111,6 +113,25 @@ const UPRIGHT_WHEN_ROTATED: ReadonlySet<GameMode> = new Set<GameMode>(["cube", "
  *  gameplay outside the cube, ball and swing; rotation −90); the flame's
  *  container goes into it at init :162525-162527]
  */
+/**
+ * The modes whose art layer gravity does not turn over. updatePlayerArt gives
+ * +1164 a y scale of flipMod only outside the swing, the ball and the cube;
+ * the port still turns the cube and the ball over, as it always has, and
+ * leaves them for a change of their own. The swing it does not: its icon
+ * stays the right way up, and what eases when it flips is its tilt, which
+ * follows its velocity (updateShipRotation, in the physics), and its side
+ * thrusters (swingFire.ts).
+ * [gdp PlayerObject::updatePlayerArt :145431-145449 (v5 = 1 for byte 1972 or
+ *  1963, or isInNormalMode, leaves the scale y at 1.0); flipGravity
+ *  :151195-151207 (updatePlayerArt, then updateSwingFire)]
+ */
+const UPRIGHT_UNDER_GRAVITY: ReadonlySet<GameMode> = new Set<GameMode>(["swing"]);
+
+/** The y sign gravity gives a mode's art layer: −1 upside down, except in the modes above. */
+export function gravitySign(mode: GameMode, flipped: boolean): number {
+  return flipped && !UPRIGHT_UNDER_GRAVITY.has(mode) ? -1 : 1;
+}
+
 export function artLayer(mode: GameMode, rotated: boolean, sx: number, sy: number): Affine {
   if (!rotated) return affine(0, 0, 0, sx, sy);
   return affine(0, 0, -90, sx, UPRIGHT_WHEN_ROTATED.has(mode) ? sy : -sy);
@@ -176,6 +197,8 @@ export class PlayerRenderer {
   private anims: AnimSet | null = null;
   /** The level's sheets, which hold the dash's flame. */
   private atlas: AtlasSet | null = null;
+  /** The interface's packed page, which holds the swing's thrusters (fireBoost_001). */
+  private effects: EffectArt | null = null;
   private readonly entities = new Map<string, AnimEntity>();
   /** Icon page index to the texture unit it is bound to. */
   private units = new Map<number, number>();
@@ -240,15 +263,21 @@ export class PlayerRenderer {
     this.atlas = atlas;
   }
 
+  /** The packed page of loose art, bound for the level as for the menus (effects.ts). */
+  setEffects(art: EffectArt | null): void {
+    this.effects = art;
+  }
+
   /**
    * Builds the player's sprites. `seconds` drives the skeletal animations and
    * comes from the simulation's tick, so a replay animates identically.
    * Returns how many instances were written into `data`. `look`, when given,
    * is a spider jump's flash and pop (playerFlash.ts): the colours the icon
    * wears instead of `p1` and `p2`, which still decide the outline, and the
-   * spider's scale.
+   * spider's scale. `fire`, when given, is the swing's three thrusters as
+   * they stand (swingFire.ts), drawn under the icon.
    */
-  build(state: PlayerState, p1: Rgb, p2: Rgb, seconds: number, look?: PlayerLook): number {
+  build(state: PlayerState, p1: Rgb, p2: Rgb, seconds: number, look?: PlayerLook, fire?: SwingFireLook | null): number {
     this.at = 0;
     const icons = this.icons;
     if (!icons || state.dead) return 0;
@@ -257,7 +286,7 @@ export class PlayerRenderer {
       affine(state.x, state.y, state.rotation, 1, 1),
       // A mirror portal turns the player over with the level, in the batch
       // (SpriteBatch.setMirror), not here.
-      artLayer(state.mode, state.rotated, scale, scale * (state.flipped ? -1 : 1)),
+      artLayer(state.mode, state.rotated, scale, scale * gravitySign(state.mode, state.flipped)),
     );
     const glow = this.glow || p1.r + p1.g + p1.b < DARK_SUM;
     // The outline wears the strengthened colour 2, worked out from the icon's
@@ -277,6 +306,7 @@ export class PlayerRenderer {
 
     const vehicle = VEHICLES[state.mode];
     const skeletal = SKELETAL[state.mode];
+    if (fire && state.mode === "swing") this.drawSwingFire(fire, body);
     if (state.dashing) this.drawDashFlame(state, body);
     if (state.dashing && state.dashSpinRate !== 0 && !vehicle && !skeletal) {
       // The icon spins inside the player, which stays turned along the dash.
@@ -325,6 +355,28 @@ export class PlayerRenderer {
     const white = { r: 255, g: 255, b: 255 };
     if (this.writeSheetFrame(`playerDash2_${number}.png`, matrix, this.glowTint, 1, BLEND.ADD_SPRITE)) this.at++;
     if (this.writeSheetFrame(`playerDash2_outline_${number}.png`, matrix, white, DASH_OUTLINE_ALPHA, BLEND.NORMAL)) this.at++;
+  }
+
+  /**
+   * The swing's three thrusters, in the art layer under the icon, each hung
+   * from its nozzle (anchor 0.5, 1) at its own scale, untinted and drawn
+   * normally: nothing sets their colour or blend.
+   * [gdp PlayerFireBoostSprite::init :140543-140548; PlayerObject::init
+   *  :162292-162333 (added to +1164 at z −1; the icon is at z 1, :162205)]
+   */
+  private drawSwingFire(fire: SwingFireLook, body: Affine): void {
+    const art = this.effects?.quad("fireBoost_001");
+    if (!art) return;
+    // Hung from its top centre: the picture's centre is half its height below the anchor.
+    const quad = { cx: 0, cy: -art.h / 2, hw: art.w / 2, hh: art.h / 2, u0: art.u0, v0: art.v0, du: art.du, dv: art.dv, rotated: false };
+    const white = { r: 255, g: 255, b: 255 };
+    for (const name of FLAME_ORDER) {
+      const place = SWING_FLAMES[name];
+      const { sx, sy } = fire[name];
+      if (this.at >= MAX_SPRITES) return;
+      const matrix = compose(body, affine(place.x, place.y, place.rotation, sx, sy));
+      if (this.writeQuad(this.data, this.bytes, this.at, quad, art.unit, matrix, white, 1, BLEND.NORMAL)) this.at++;
+    }
   }
 
   /** `writeFrame` for a frame of the level's sheets rather than of an icon page. */

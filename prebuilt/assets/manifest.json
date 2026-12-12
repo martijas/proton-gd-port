@@ -652,8 +652,8 @@
   "strings.json": 49930,
   "ui/menu-bg.png": 17144,
   "ui/menu-ground.png": 10106,
-  "ui/ui-0.png": 315587,
-  "ui.json": 5968
+  "ui/ui-0.png": 317456,
+  "ui.json": 6091
  },
  "categories": {
   "anims": {
@@ -694,15 +694,15 @@
   },
   "ui": {
    "files": 3,
-   "bytes": 342837
+   "bytes": 344829
   }
  },
  "totals": {
   "files": 622,
-  "bytes": 154337913,
+  "bytes": 154339905,
   "warnBytes": 209715200,
   "failBytes": 230686720,
-  "headroomBytes": 107806087
+  "headroomBytes": 107804095
  },
  "have": {
   "levels": [

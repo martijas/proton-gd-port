@@ -415,6 +415,15 @@ export class ParticleEmitter {
   }
 
   /**
+   * Sets the emission angle outright, in cocos's degrees anticlockwise from
+   * the right, as CCParticleSystem::setAngle does for a system its owner
+   * turns by hand (the swing's sparks, playerParticles.ts).
+   */
+  aim(angle: number): void {
+    this.emitAngle = angle;
+  }
+
+  /**
    * A free or relative emitter's object scaled while it is on screen: its
    * sizes, spread and gravity-mode speed become the definition's times the
    * new scale (the last of x and y set). [ParticleGameObject::setScaleX/Y

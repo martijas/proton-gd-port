@@ -20,6 +20,9 @@ import { INSTANCE_FLOATS } from "../engine/gl/spriteBatch";
 import { ParticleEmitter, type BakedQuad, type ParticleDef } from "./particles";
 import type { EffectQuad } from "./effects";
 import type { Rgb } from "./colors";
+import { affine, apply, compose } from "../engine/math";
+import { artLayer } from "./player";
+import { SWING_FLAMES } from "./swingFire";
 
 /** The four the player itself uses, by their name in `particles.json`. */
 export const PLAYER_EFFECTS = {
@@ -27,7 +30,23 @@ export const PLAYER_EFFECTS = {
   land: "landEffect",
   shipDrag: "shipDragEffect",
   dash: "dashEffect",
+  /** The swing's sparks, one system at each side thruster. */
+  swingBurst: "swingBurstEffect",
 } as const;
+
+/**
+ * The swing's sparks: swingBurstEffect, made twice, grouped (position type
+ * 2), and recoloured from the plist's blue to orange (1, 0x3EC8C8C9 =
+ * 100/255, 0) at the start and red at the end. +445 sits on the lower
+ * thruster and +446 on the upper; only the burning side's runs (updateSwingFire resumes it and
+ * stops the other), and both stop when the flames go out. They go under the
+ * player with the dust (z 39).
+ * [gdp PlayerObject::init :162466-162491; addAllParticles :141873-141880;
+ *  (:162477, 1053345993 = 0x3EC8C8C9); updateSwingFire :151075-151104;
+ *  disableSwingFire :145116-145125]
+ */
+const SPARK_START: [number, number, number, number] = [1, Math.fround(100 / 255), 0, 1];
+const SPARK_END: [number, number, number, number] = [1, 0, 0, 1];
 
 /**
  * Where each effect sits, in units from the player's centre, with the sign
@@ -195,10 +214,16 @@ interface Slot {
   driftsAt: number;
   fallsAt: number;
   aimedAt: number;
-  /** Whether it should be emitting right now, given the player's state. */
-  on(state: PlayerState, landing: boolean): boolean;
+  /** Whether it should be emitting right now, given the player's state and the swing flame that burns. */
+  on(state: PlayerState, landing: boolean, burning: "upper" | "lower" | null): boolean;
   /** Where it sits relative to the player. */
   offset(state: PlayerState, flipped: boolean): { x: number; y: number };
+  /**
+   * Its emission angle, set every frame, for a system its owner turns by hand;
+   * one that has it also follows the player while switched off, as its
+   * particles are grouped with it.
+   */
+  aim?(state: PlayerState): number;
 }
 
 export class PlayerParticles {
@@ -253,6 +278,9 @@ export class PlayerParticles {
       // Exhaust comes out of the back of the ship for the same reason.
       wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => EXHAUST_MODES.has(s.mode) && !s.onGround, behindBody, true),
       dash,
+      // The swing's two spark systems, under the player with the dust.
+      sparks(file, "lower", 5),
+      sparks(file, "upper", 6),
     ];
     this.slots = built.filter((s): s is Slot => s !== null);
     this.land = land;
@@ -313,7 +341,7 @@ export class PlayerParticles {
    * their own lives rather than vanishing — or, worse, hanging there — the
    * moment the cube leaves the ground.
    */
-  update(state: PlayerState, dt: number, flipped: boolean): number {
+  update(state: PlayerState, dt: number, flipped: boolean, burning: "upper" | "lower" | null = null): number {
     this.count = 0;
     this.under = 0;
     const quad = this.quad;
@@ -342,6 +370,7 @@ export class PlayerParticles {
       this.wasFlipped = flipped;
       this.wasRotated = state.rotated;
       for (const slot of this.slots) {
+        if (slot.aim) continue;
         const fall = flipped ? -slot.fallsAt : slot.fallsAt;
         const aim = flipped ? -slot.aimedAt : slot.aimedAt;
         slot.emitter.def.gravityX = state.rotated ? fall : slot.driftsAt;
@@ -352,9 +381,17 @@ export class PlayerParticles {
 
     let budget = this.data.length / INSTANCE_FLOATS;
     for (const slot of this.slots) {
-      const on = slot.on(state, this.landFor > 0);
+      const on = slot.on(state, this.landFor > 0, burning);
       if (!on && slot.emitter.count === 0) continue;
-      if (on) {
+      if (slot.aim) {
+        // Moved and turned every frame, emitting or not: its particles are
+        // grouped with it. [PlayerObject::setPosition :144059-144080;
+        //  update :161264-161280]
+        const where = slot.offset(state, flipped);
+        slot.emitter.x = where.x;
+        slot.emitter.y = where.y;
+        slot.emitter.aim(slot.aim(state));
+      } else if (on) {
         // Only a running emitter follows the player. Particles keep the
         // position they were born at, so the ones already out stay put.
         const where = slot.offset(state, flipped);
@@ -392,6 +429,46 @@ function sameRgb(a: Rgb, b: Rgb): boolean {
 /** True for the modes that run along a surface rather than fly. */
 function grounded(mode: GameMode): boolean {
   return mode === "cube" || mode === "ball" || mode === "robot" || mode === "spider";
+}
+
+/**
+ * One of the swing's spark systems, on side flame `side`.
+ *
+ * It is moved every frame to its flame's nozzle (the flame's own position,
+ * through the art layer and the player, into the particle layer), and turned
+ * by hand against the player's rotation: (45 − r) − 180 for the lower one and
+ * (−r − 45) − 180 for the upper. Neither follows gravity, which does not turn
+ * the swing's art layer over.
+ *
+ * The game also adds 90 and −90 when the player is reversed, but only
+ * together with the reverse portal's x mirror of the art layer
+ * (updatePlayerArt :145430-145433), which moves the nozzles and flames to the
+ * front. This port draws the art layer unmirrored, so the sparks keep the
+ * unreversed aim to stay with the flames they come out of.
+ * [gdp PlayerObject::setPosition :144059-144080; update :161264-161280]
+ */
+function sparks(file: ParticleFile, side: "upper" | "lower", index: number): Slot | null {
+  const effect = file.effects[PLAYER_EFFECTS.swingBurst];
+  if (!effect) return null;
+  const def = defFromPlist(effect);
+  def.positionType = 2;
+  def.startColor = [...SPARK_START];
+  def.endColor = [...SPARK_END];
+  const emitter = new ParticleEmitter(def, 0, 0, index);
+  const flame = SWING_FLAMES[side];
+  const slot = wrap(
+    emitter,
+    (s, _landing, burning) => s.mode === "swing" && !s.dead && burning === side,
+    (s) => {
+      const scale = s.mini ? MINI_SCALE : 1;
+      const body = compose(affine(s.x, s.y, s.rotation, 1, 1), artLayer("swing", s.rotated, scale, scale));
+      return apply(body, flame.x, flame.y);
+    },
+    false,
+  );
+  if (!slot) return null;
+  slot.aim = (s) => (side === "lower" ? 45 - s.rotation - 180 : -s.rotation - 45 - 180);
+  return slot;
 }
 
 function wrap(

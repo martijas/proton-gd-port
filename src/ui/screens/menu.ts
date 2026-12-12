@@ -16,7 +16,7 @@ import type { GameMode, Level, Speed } from "../../level/types";
 import { xSpeedFor } from "../../physics/constants";
 import { createSim } from "../../physics/index";
 import { TICK_RATE, type Sim } from "../../physics/types";
-import { clipFor } from "../../render/player";
+import { clipFor, gravitySign } from "../../render/player";
 import { MENU_CUBE_SECRETS } from "../../save/unlocks";
 import { FRAMES } from "../art";
 import { hostConfig } from "../../online/hostConfig";
@@ -502,7 +502,8 @@ export class MainMenuScreen implements Screen {
         iconId: r.icon,
         scale: s.mini ? 0.6 : 1,
         rotation: s.rotation,
-        flipY: s.flipped,
+        // The swing stays upright when gravity flips, as it does in a level.
+        flipY: gravitySign(r.mode, s.flipped) < 0,
         rider: r.mode === "ship" || r.mode === "ufo" ? r.cube : undefined,
         clip: entity ? clipFor(s, entity) : undefined,
         clipSeconds: r.clock,

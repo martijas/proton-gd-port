@@ -70,6 +70,9 @@ const WANTED: readonly string[] = [
   "streak_05_001", "streak_06_001", "streak_07_001",
   "streakb_01_001", "streakDWhite",
   "gravityLine_001",
+  // The swing's three thrusters (PlayerFireBoostSprite, fireBoost_001.png),
+  // a loose PNG the player draws behind its icon.
+  "fireBoost_001",
 ];
 
 /** Frames cut out of sheets the port does not ship, keyed by their frame name. */
