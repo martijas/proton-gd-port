@@ -18,6 +18,12 @@ export class GameLoop {
   lastFrameAt = 0;
   /** Frames delivered by requestAnimationFrame since `start`; a watchdog can tell whether rAF is alive. */
   rafFrames = 0;
+  /**
+   * The most frames a second requestAnimationFrame draws; 0 draws every one.
+   * A skipped frame is not lost time: the next one simulates the ticks it
+   * owes, so the game runs at the same speed, only drawn less often.
+   */
+  maxFps = 0;
 
   constructor(
     private readonly tick: () => void,
@@ -31,7 +37,9 @@ export class GameLoop {
     const frame = (now: number) => {
       if (!this.running) return;
       this.rafFrames++;
-      this.advance(now);
+      // Half a millisecond of slack, so a 60 Hz cap on a 60 Hz screen never
+      // skips a frame for timer jitter.
+      if (this.maxFps <= 0 || now - this.last >= 1000 / this.maxFps - 0.5) this.advance(now);
       this.raf = requestAnimationFrame(frame);
     };
     this.raf = requestAnimationFrame(frame);

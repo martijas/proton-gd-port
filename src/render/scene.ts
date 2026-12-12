@@ -187,20 +187,6 @@ export class Scene {
   portalGuide = true;
   /** The shader triggers' screen effects, which the settings screen can turn off. */
   effectsEnabled = true;
-  /**
-   * Ultra LDM (settings.ultraLdm): the level drawn off the flat copies of the
-   * sheets, the player off flat copies of its icon pages, plain backgrounds
-   * and grounds, and Low Detail Mode's fewer circles. Set through setUltra.
-   */
-  private ultra = false;
-  /**
-   * LDM's Performance and Ultra: no glow, no entry motion, the level's High
-   * Detail decoration left out (all three when a level is built), and the
-   * game's own Low Detail Mode cut to the circles.
-   */
-  lowDetail = false;
-  /** Counts sheet loads, so a slow one that a later switch overtook is dropped. */
-  private sheetLoads = 0;
   /** The mod menu's look switches; none of them changes what the player hits. */
   readonly mods = {
     hidePlayer: false,
@@ -225,19 +211,12 @@ export class Scene {
   private readonly stepView = { x: 0, y: 0, zoom: 1 };
   /** Skeletal entities this level's objects need, loaded before the bake. */
   private readonly entities = new Map<string, AnimEntity>();
-  /**
-   * Icon pages on the GPU, keyed by pageKey: the real page, or Ultra LDM's
-   * flat copy of it (which only the player in a level wears — the menus and
-   * the icon kit always show the real icons).
-   */
-  private iconTextures = new Map<string, WebGLTexture | null>();
+  private iconTextures = new Map<number, WebGLTexture | null>();
   /** Icon page uploads still loading, so a page is only ever uploaded once. */
-  private readonly iconUploads = new Map<string, Promise<void>>();
+  private readonly iconUploads = new Map<number, Promise<void>>();
   /** Pages whose image would not load. Not retried: the icon set keeps the failure too. */
-  private readonly failedPages = new Set<string>();
+  private readonly failedPages = new Set<number>();
   private boundPages: number[] = [];
-  /** Whether the bound pages are the flat copies. */
-  private boundFlat = false;
   /** The pages the players last needed, and the modes that answer was for. */
   private wantedPages: readonly number[] = [];
   private lastMode2: GameMode | null = null;
@@ -273,64 +252,20 @@ export class Scene {
 
   constructor(readonly gl: GlContext) {}
 
-  /**
-   * Uploads every sheet — the real art, or Ultra LDM's flat copy of it. Safe
-   * to call again after a context loss, and to switch between the two: only
-   * the sheets' own units change, the scenery's stay as they are.
-   */
-  async loadSheets(atlas: AtlasSet, ultra = this.ultra): Promise<void> {
+  /** Uploads every sheet once. Safe to call again after a context loss. */
+  async loadSheets(atlas: AtlasSet): Promise<void> {
     const gl = this.gl.gl;
     this.batch ??= new SpriteBatch(gl);
-    const load = ++this.sheetLoads;
-    // The sheets own the units below the scenery's; the background, the
-    // grounds and the icon pages are bound above them by others, and a swap
-    // must not reach them (the hd atlas lists more sheets than that, and the
-    // ones past it — the death explosion's — nothing draws).
-    const count = Math.min(atlas.atlases.length, MAX_SHEETS, SHEET_BACKGROUND);
-    if (atlas.atlases.length > count) {
-      console.warn(`${atlas.atlases.length} sheets but only ${count} texture units are used`);
+    const count = Math.min(atlas.atlases.length, MAX_SHEETS);
+    if (atlas.atlases.length > MAX_SHEETS) {
+      console.warn(`${atlas.atlases.length} sheets but only ${MAX_SHEETS} texture units are used`);
     }
-    const images = await Promise.all(Array.from({ length: count }, (_, i) => atlas.image(i, ultra)));
-    // A later switch started while these were loading: its sheets win.
-    if (load !== this.sheetLoads) return;
-    const fresh = images.map((image) => uploadTexture(gl, image));
-    for (let i = 0; i < count; i++) {
-      const old = this.textures[i];
-      this.textures[i] = fresh[i];
-      if (old) gl.deleteTexture(old);
-    }
-    this.ultra = ultra;
-    if (this.scenery) this.scenery.flat = ultra;
+    const images = await Promise.all(Array.from({ length: count }, (_, i) => atlas.image(i)));
+    this.textures = images.map((image) => uploadTexture(gl, image));
     this.batch.bindSheets(this.textures);
     this.scenery ??= new SceneryRenderer(gl);
-    this.scenery.flat = ultra;
     this.band ??= new ShaderBand(this.gl);
     void this.band.load();
-  }
-
-  /** Whether the level is drawn the Ultra LDM way. */
-  get ultraLdm(): boolean {
-    return this.ultra;
-  }
-
-  /**
-   * Switches Ultra LDM on or off: the sheets are swapped for their flat
-   * copies (or back), the player's flat icon pages are dropped when it goes
-   * off, and the player's pages are bound again on the next frame. The
-   * backgrounds and grounds follow at the next level load.
-   */
-  async setUltra(atlas: AtlasSet, on: boolean): Promise<void> {
-    await this.loadSheets(atlas, on);
-    if (this.ultra !== on) return;
-    if (!on) {
-      for (const [key, texture] of this.iconTextures) {
-        if (!key.startsWith("ultra:")) continue;
-        if (texture) this.gl.gl.deleteTexture(texture);
-        this.iconTextures.delete(key);
-      }
-      for (const key of [...this.failedPages]) if (key.startsWith("ultra:")) this.failedPages.delete(key);
-    }
-    this.boundPages = [];
   }
 
   /**
@@ -350,28 +285,25 @@ export class Scene {
    * Puts one icon page on the GPU, once. A second request while the first is
    * still loading shares it, so a page is never uploaded twice.
    */
-  private uploadPage(page: number, flat: boolean): Promise<void> {
+  private uploadPage(page: number): Promise<void> {
     const icons = this.icons;
-    const key = pageKey(page, flat);
-    if (!icons || this.iconTextures.has(key) || this.failedPages.has(key)) return Promise.resolve();
-    let pending = this.iconUploads.get(key);
+    if (!icons || this.iconTextures.has(page) || this.failedPages.has(page)) return Promise.resolve();
+    let pending = this.iconUploads.get(page);
     if (!pending) {
       pending = icons
-        .image(page, flat)
+        .image(page)
         .then((img) => {
-          // Ultra LDM was turned off while this one loaded: nobody wants it.
-          if (flat && !this.ultra) return;
-          this.iconTextures.set(key, uploadTexture(this.gl.gl, img));
+          this.iconTextures.set(page, uploadTexture(this.gl.gl, img));
         })
         // A page that will not load leaves that mode's player undrawn, which
         // is all there is to do without the image; it must not also throw from
         // a draw call that did not wait for it.
         .catch((e: unknown) => {
-          this.failedPages.add(key);
-          console.warn(`Icon page ${key} could not be loaded`, e);
+          this.failedPages.add(page);
+          console.warn(`Icon page ${page} could not be loaded`, e);
         })
-        .finally(() => this.iconUploads.delete(key));
-      this.iconUploads.set(key, pending);
+        .finally(() => this.iconUploads.delete(page));
+      this.iconUploads.set(page, pending);
     }
     return pending;
   }
@@ -387,14 +319,14 @@ export class Scene {
    * one's pages bound — a player drawing against a page it does not have,
    * which draws nothing at all.
    */
-  private bindUploaded(pages: readonly number[], flat: boolean): boolean {
+  private bindUploaded(pages: readonly number[]): boolean {
     const wanted = pages.length > 2 ? pages.slice(0, 2) : pages;
-    if (flat === this.boundFlat && samePages(wanted, this.boundPages)) return true;
+    if (samePages(wanted, this.boundPages)) return true;
     let ready = true;
     for (const page of wanted) {
-      if (this.iconTextures.has(pageKey(page, flat))) continue;
+      if (this.iconTextures.has(page)) continue;
       ready = false;
-      void this.uploadPage(page, flat);
+      void this.uploadPage(page);
     }
     if (!ready || !this.batch) return false;
     const gl = this.gl.gl;
@@ -402,13 +334,12 @@ export class Scene {
     const slots = [SHEET_PLAYER, SHEET_PLAYER_2];
     for (let i = 0; i < wanted.length; i++) {
       gl.activeTexture(gl.TEXTURE0 + slots[i]);
-      gl.bindTexture(gl.TEXTURE_2D, this.iconTextures.get(pageKey(wanted[i], flat)) ?? null);
+      gl.bindTexture(gl.TEXTURE_2D, this.iconTextures.get(wanted[i]) ?? null);
       units.set(wanted[i], slots[i]);
     }
     this.player.setUnits(units);
     this.iconUnits = units;
     this.boundPages = [...wanted];
-    this.boundFlat = flat;
     return true;
   }
 
@@ -421,8 +352,8 @@ export class Scene {
   async bindPages(pages: readonly number[]): Promise<ReadonlyMap<number, number>> {
     if (!this.icons || !this.batch) return this.iconUnits;
     const wanted = pages.slice(0, 2);
-    await Promise.all(wanted.map((p) => this.uploadPage(p, false)));
-    this.bindUploaded(wanted, false);
+    await Promise.all(wanted.map((p) => this.uploadPage(p)));
+    this.bindUploaded(wanted);
     return this.iconUnits;
   }
 
@@ -435,8 +366,7 @@ export class Scene {
   async preloadPlayerPages(modes: Iterable<GameMode>): Promise<void> {
     const pages = new Set<number>();
     for (const mode of modes) for (const page of this.player.pagesFor(mode)) pages.add(page);
-    const flat = this.ultra;
-    await Promise.all([...pages].map((p) => this.uploadPage(p, flat)));
+    await Promise.all([...pages].map((p) => this.uploadPage(p)));
   }
 
   /** Which unit each bound icon page is on right now. */
@@ -492,13 +422,6 @@ export class Scene {
   useSim(sim: Sim | null): void {
     this.sim = sim;
     this.forgetPlayerPages();
-    // Leaving a level in Ultra LDM: its player wore the flat pages, which the
-    // menus must not inherit. Forgetting what is bound makes the next menu
-    // that asks bind the real ones.
-    if (!sim && this.boundFlat) {
-      this.iconUnits = new Map();
-      this.boundFlat = false;
-    }
     // Forget which pages are bound: a level change rebinds the sheets, and the
     // icon units have to be claimed again after it.
     this.boundPages = [];
@@ -627,7 +550,6 @@ export class Scene {
     this.list = DrawList.build(level, render, atlas, this.colors, index?.movingGroups, this.entities, this.font, {
       orb: this.orbGuide,
       portal: this.portalGuide,
-      lowDetail: this.lowDetail,
     });
     this.player.setAtlas(atlas);
     this.sheetAtlas = atlas;
@@ -760,7 +682,7 @@ export class Scene {
         for (const made of wavesFor(w, ctx)) this.waves.add(made);
         if (w.cause === "spiderDash") this.spiderLooks.add(w.player, sim.tick / TICK_RATE);
         if (w.cause === "spiderDash" && ctx.playerShown(w.player) && !this.mods.hidePlayer) {
-          const jump = { x: w.x, y: w.y, x2: w.x2, y2: w.y2, reversed: w.variant === "reversed", lowDetail: this.lowDetail };
+          const jump = { x: w.x, y: w.y, x2: w.x2, y2: w.y2, reversed: w.variant === "reversed", lowDetail: false };
           this.spiderDashes.add(jump, sim.tick / TICK_RATE, ctx.playerColour(w.player, SPIDER_DASH_SLOT), this.sheetAtlas);
         }
       }
@@ -956,9 +878,13 @@ export class Scene {
     }
   }
 
-  /** Whether spawnParticle makes anything: particles on, and not the game's Low Detail Mode. [:431523-431525] */
+  /**
+   * Whether spawnParticle makes anything: particles on. The game's own Low
+   * Detail Mode would stop it too, but the port's Low Detail checkbox is not
+   * the game's (game.ts applyLowDetail), so that is never on. [:431523-431525]
+   */
   private get spawnsParticles(): boolean {
-    return this.particlesEnabled && !this.lowDetail;
+    return this.particlesEnabled;
   }
 
   /**
@@ -1051,7 +977,6 @@ export class Scene {
     if (coin) {
       // coinPickupEffect, a user coin's in white to grey at the effect's own
       // alphas. [:622603-622631]
-      if (this.lowDetail) return;
       const system = this.effectSystem("coinPickupEffect");
       if (!system) return;
       const d = system.def;
@@ -1070,7 +995,6 @@ export class Scene {
       this.spawnParticleGroup(sim, own, p.x, p.y, 0, 1);
       return;
     }
-    if (this.lowDetail) return;
     // spawnDefaultPickupParticle: glassDestroy01 (the small coin's
     // coinPickupEffect, at 0.6 of its size) from its colour at its opacity to
     // its colour clear. [:622129-622200]
@@ -1108,12 +1032,11 @@ export class Scene {
     const view = this.stepView;
     return {
       // The game's Low Detail Mode (GameManager +669, "performanceMode"),
-      // which leaves out most of the circles. The port's Light intensity only
-      // turns off particles and shaders, so this follows Performance and
-      // Ultra, the ones that go as far as the game's.
+      // which leaves out most of the circles. The port has no switch for it,
+      // so it is off, as the game's is unless the player turns it on.
       // [gdp GameManager +669, saved as "performanceMode" :118927, :119711;
       //  SupportLayer::onLowDetail :372726-372742]
-      performanceMode: this.lowDetail,
+      performanceMode: false,
       playerColour: (which, slot) => {
         // Player 2 wears the pair the other way round. [gdp spawnPlayer2's
         //  colours, gd-ida-decomp.cpp:417963-417976]
@@ -2018,7 +1941,7 @@ export class Scene {
     // cube, still alive under the level, kept swapping in a random icon's page
     // and the player drew nothing for seconds at a time. When the right pages
     // are already bound this returns at once.
-    this.bindUploaded(this.playerPages(state.mode, second ? second.mode : null), this.ultra);
+    this.bindUploaded(this.playerPages(state.mode, second ? second.mode : null));
     // The icon wears the colours as chosen, not the level's P1 and P2, which
     // are strengthened copies; only its outline is strengthened, which the
     // renderer works out from the pair. [gdp createPlayer :417905-417930]
@@ -2099,7 +2022,7 @@ export class Scene {
     const state = { ...(want.which === 1 ? this.interpolated(raw, alpha) : raw), dead: false };
     const second = sim.state2;
     // The pages are not in yet: try again next frame.
-    if (!this.bindUploaded(this.playerPages(sim.state.mode, second ? second.mode : null), this.ultra)) return;
+    if (!this.bindUploaded(this.playerPages(sim.state.mode, second ? second.mode : null))) return;
     const [p1, p2] = this.playerIconColours();
     const [c1, c2] = want.which === 2 && !this.mods.sameDualColour ? [p2, p1] : [p1, p2];
     const n = this.player.build(state, c1, c2, sim.tick / TICK_RATE, undefined, null);
@@ -2224,11 +2147,6 @@ function hueColour(turn: number): Rgb {
 function layerName(layer: number): string {
   for (const [name, n] of Object.entries(SHADER_LAYER)) if (n === layer) return name === "MAX" ? "Max" : name;
   return String(layer);
-}
-
-/** An icon page's key in the upload caches: the real page or its flat copy. */
-function pageKey(page: number, flat: boolean): string {
-  return flat ? `ultra:${page}` : String(page);
 }
 
 /** Whether two short page lists name the same pages in the same order. */

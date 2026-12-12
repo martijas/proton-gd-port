@@ -28,7 +28,7 @@ import { countsAsJump, NO_INPUT, TICK_RATE, type Sim, type SimSnapshot } from ".
 import { Scene } from "../render/scene";
 import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
-import { lowDetailExtrasOn, sheetRes, ultraLdmOn, type LevelProgress } from "../save/schema";
+import { LOW_DETAIL_FPS, lowDetailOn, TEXTURE_RES, type LevelProgress } from "../save/schema";
 import { SaveStore } from "../save/store";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
 import { FRAMES, UiArt } from "../ui/art";
@@ -158,10 +158,6 @@ export class Game {
   strings!: Strings;
   icons!: IconSet;
   private atlas!: AtlasSet;
-  /** The Ultra LDM state last asked of the scene, so a switch is only started once. */
-  private ultraAsked = false;
-  /** A reload for other sheets is on its way; asked once. */
-  private reloading = false;
   private objects!: ObjectData;
   private readonly uiInput: UiInput;
 
@@ -226,10 +222,7 @@ export class Game {
     // couple of megabytes ahead of the forty the sheets cost.
     onProgress?.("Loading the interface");
     const host = loadHostConfig();
-    // Settled before the atlas exists, so the loop (already running) never
-    // takes the saved Ultra LDM for a switch and loads its sheets twice.
-    this.ultraAsked = ultraLdmOn(this.save.get().settings);
-    this.atlas = await AtlasSet.load(sheetRes(this.save.get().settings));
+    this.atlas = await AtlasSet.load(TEXTURE_RES[this.save.get().settings.textureQuality]);
     const art = await UiArt.load(this.atlas);
     this.ui = new UiRenderer(this.gl, art);
     await this.ui.load(["bigFont", "goldFont", "chatFont"]);
@@ -241,7 +234,7 @@ export class Game {
     this.uiInput.attach(this.canvas);
 
     onProgress?.("Loading art");
-    await this.scene.loadSheets(this.atlas, this.ultraAsked);
+    await this.scene.loadSheets(this.atlas);
     this.scene.useScenery(await Scenery.load());
     await this.scene.loadPlayer();
 
@@ -266,7 +259,6 @@ export class Game {
 
     this.scene.particlesEnabled = this.save.get().settings.particles;
     this.scene.effectsEnabled = this.save.get().settings.shaders;
-    this.scene.lowDetail = lowDetailExtrasOn(this.save.get().settings);
     this.scene.orbGuide = this.save.get().settings.orbGuide;
     this.scene.portalGuide = !this.save.get().settings.disablePortalGuide;
 
@@ -853,7 +845,7 @@ export class Game {
     // frozen frame is drawn where the player actually is rather than sliding
     // back and forth between the last two ticks.
     const alpha = this.stepping ? frameAlpha : 1;
-    this.gl.resize();
+    this.applyLowDetail();
     this.view = viewportFor(this.gl.gl.drawingBufferWidth, this.gl.gl.drawingBufferHeight);
     this.uiInput.setViewport(this.view);
     this.scene.camera.setAspect(this.view.width, this.view.height);
@@ -885,6 +877,19 @@ export class Game {
     this.mods.frame();
   }
 
+  /**
+   * Low Detail Mode's savings for a browser, on top of the particles and
+   * shader effects its box turns off: the picture drawn at the screen's base
+   * resolution (a high-DPI screen otherwise draws up to four times the
+   * pixels), and at most LOW_DETAIL_FPS frames a second on a faster screen.
+   * Neither changes how the level plays: the simulation keeps its own steps.
+   */
+  private applyLowDetail(): void {
+    const low = lowDetailOn(this.save.get().settings);
+    this.gl.resize(low ? 1 : 2);
+    this.loop.maxFps = low ? LOW_DETAIL_FPS : 0;
+  }
+
   /** The mod menu's switches that the loop, the sound and the renderer read, set once a frame. */
   private applyMods(): void {
     const mods = this.mods;
@@ -897,29 +902,6 @@ export class Game {
     this.loop.timeScale = speed * Math.max(1, warp);
     this.audio?.setMusicSpeed(mods.on("speedhackMusic") ? speed : 1);
     const settings = this.save.get().settings;
-    // Ultra LDM follows its setting however it changed. Its sheets are the hd
-    // ones whatever Texture Quality says, so a switch that changes which
-    // resolution is loaded waits for the page to load again (the Support page
-    // does that); one that keeps it swaps the sheets here, on the spot.
-    const ultra = ultraLdmOn(settings);
-    this.scene.lowDetail = lowDetailExtrasOn(settings);
-    // The settings now want other sheets than the ones loaded — the Support
-    // page and Video Options reload for their own changes, but a save reset or
-    // a save from elsewhere can get here too — and the menus draw off the same
-    // sheets, so only a fresh load puts things right.
-    if (this.atlas && sheetRes(settings) !== this.atlas.res) {
-      if (!this.reloading && typeof window !== "undefined") {
-        this.reloading = true;
-        this.save.flush();
-        window.location.reload();
-      }
-    } else if (ultra !== this.ultraAsked && this.atlas) {
-      this.ultraAsked = ultra;
-      void this.scene.setUltra(this.atlas, ultra).catch((e: unknown) => {
-        console.warn("Ultra LDM's sheets could not be loaded", e);
-        this.say("Ultra LDM couldn't be loaded.");
-      });
-    }
     this.scene.particlesEnabled = settings.particles && !mods.on("noParticles");
     this.scene.effectsEnabled = settings.shaders && !mods.on("noShaders");
     this.scene.orbGuide = settings.orbGuide;
