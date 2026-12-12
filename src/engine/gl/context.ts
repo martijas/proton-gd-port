@@ -5,6 +5,19 @@
 // buffer would only cost bandwidth, and an opaque drawing buffer lets the
 // browser skip compositing the page behind it.
 
+/**
+ * The browser would not give the game WebGL2: its graphics acceleration is
+ * off, blocklisted, or the graphics driver is broken (on Linux, a driver
+ * updated without a restart does it). The page says so rather than that the
+ * game failed (main.ts).
+ */
+export class NoGraphicsError extends Error {
+  constructor() {
+    super("This browser cannot open WebGL2.");
+    this.name = "NoGraphicsError";
+  }
+}
+
 export interface GlSize {
   /** Drawing-buffer size in device pixels. */
   width: number;
@@ -33,7 +46,7 @@ export class GlContext {
       preserveDrawingBuffer: false,
       powerPreference: "high-performance",
     });
-    if (!gl) throw new Error("This browser cannot open WebGL2.");
+    if (!gl) throw new NoGraphicsError();
     this.gl = gl;
 
     canvas.addEventListener("webglcontextlost", (e) => {

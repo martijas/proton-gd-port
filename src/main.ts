@@ -3,6 +3,7 @@
 // Builds the one Game, shows the loading screen while it decodes its art, and
 // hands over to the menu. Everything after that is the screen stack's.
 
+import { NoGraphicsError } from "./engine/gl/context";
 import { Game } from "./game/game";
 import { LoadingScreen, MainMenuScreen } from "./ui/screens/menu";
 
@@ -48,8 +49,10 @@ async function main(): Promise<void> {
 void main().catch((e: unknown) => {
   console.error(e);
   fail(
-    e instanceof Error && e.message.includes("could not be loaded")
-      ? "Some of the game's files are missing. Try reloading."
-      : "The game could not start. Try reloading.",
+    e instanceof NoGraphicsError
+      ? "Your browser's graphics acceleration is off or not working. Turn on hardware acceleration in the browser's settings, or restart your computer, then reload."
+      : e instanceof Error && e.message.includes("could not be loaded")
+        ? "Some of the game's files are missing. Try reloading."
+        : "The game could not start. Try reloading.",
   );
 });
