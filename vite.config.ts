@@ -4,6 +4,8 @@ import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import { builtPath, GD_OUT } from "./tools/paths";
+// @ts-ignore plain JavaScript, shared with server/serve.mjs
+import { handleRobtopTunnel } from "./server/tunnel.mjs";
 
 // The build lands in GD_OUT (tools/paths.ts), which is served as plain static
 // files. assets/ inside that folder is a copy of the committed prebuilt/assets
@@ -48,6 +50,28 @@ function devFolders(): Plugin {
 }
 
 /** Puts host-config.json next to the page, where the game reads it at start. */
+/**
+ * In dev, answers /api/robtop-server itself, with the same tunnel `npm start`
+ * uses, so online levels load with nothing else running. GD_DEV_API hands
+ * /api to another server instead (a Proton Catalog, say). Before this, dev
+ * always handed /api to localhost:3000, and online levels broke whenever no
+ * Proton Catalog was there, or something else was.
+ */
+const DEV_API = process.env.GD_DEV_API;
+function devTunnel(): Plugin {
+  return {
+    name: "dev-tunnel",
+    apply: "serve",
+    configureServer(server) {
+      if (DEV_API) return;
+      server.middlewares.use((req, res, next) => {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        if (!handleRobtopTunnel(req, res, url)) next();
+      });
+    },
+  };
+}
+
 function hostConfig(): Plugin {
   return {
     name: "host-config",
@@ -155,17 +179,17 @@ function manualMacroSave(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [cleanScripts(), manualMacroSave(), devFolders(), hostConfig(), copyAssets()],
+  plugins: [cleanScripts(), manualMacroSave(), devFolders(), devTunnel(), hostConfig(), copyAssets()],
   root: here,
   base: "./",
   publicDir: false,
   // The debug page reads official levels straight from the real install in dev.
-  // Online levels go through /api/robtop-server, which dev hands to whatever
-  // serves it on GD_DEV_API (by default a Proton Catalog on its usual port).
+  // Online levels go through /api/robtop-server, which dev answers itself
+  // (devTunnel) unless GD_DEV_API names another server to hand /api to.
   server: {
     port: 5199,
     allowedHosts: ["pd.ngrok.dev"],
-    proxy: { "/api": process.env.GD_DEV_API || "http://localhost:3000" },
+    proxy: DEV_API ? { "/api": DEV_API } : undefined,
     // Solves and manualmacro.html write these while pages are open; a write must not reload them.
     watch: { ignored: ["**/test/macros/**", "**/test/deadends/**", "**/test/_*"] },
   },

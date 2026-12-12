@@ -36,6 +36,7 @@ function corsHeaders(request) {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Expose-Headers": "X-Upstream-Status",
     Vary: "Origin",
   };
 }
@@ -58,10 +59,18 @@ async function tunnel(request, endpoint, cors) {
       signal: AbortSignal.timeout(15_000),
     });
     const text = await upstream.text();
-    if (!upstream.ok) return fail(502, OFFLINE, cors);
+    // A refusal is an HTML page (Cloudflare's) or "error code: …", not a reply.
+    // Its status goes back in a header and to the Worker's logs, so a relay
+    // that RobTop's side has started turning away says so.
+    const refused = !upstream.ok || text.trimStart().startsWith("<") || text.startsWith("error code");
+    if (refused) {
+      console.error(`${endpoint}: upstream ${upstream.status} ${text.slice(0, 120)}`);
+      return fail(502, OFFLINE, { ...cors, "X-Upstream-Status": String(upstream.status) });
+    }
     return new Response(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...cors } });
-  } catch {
-    return fail(502, OFFLINE, cors);
+  } catch (e) {
+    console.error(`${endpoint}: ${e}`);
+    return fail(502, OFFLINE, { ...cors, "X-Upstream-Status": "unreachable" });
   }
 }
 

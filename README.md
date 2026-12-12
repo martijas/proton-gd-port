@@ -71,7 +71,7 @@ Players can see both settings under Settings > Server, but can't change them.
 ## Commands
 
 ```
-npm run dev       dev server on :5199 (/api is passed to GD_DEV_API, default http://localhost:3000)
+npm run dev       dev server on :5199 (answers /api/robtop-server itself; GD_DEV_API hands /api elsewhere)
 npm run build     writes index.html, the debug pages, js/ and a copy of prebuilt/assets into GD_OUT
 npm run assets    rebuilds prebuilt/assets/ from the install in GD_RESOURCES
 npm start         serves GD_OUT with the level-server tunnel
