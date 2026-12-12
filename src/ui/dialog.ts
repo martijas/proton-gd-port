@@ -87,6 +87,12 @@ export function parseDialogText(text: string): DialogChar[] {
   let i = 0;
   while (i < text.length) {
     if (text[i] === "<") {
+      // <iNNN> and <sNNN> (and their ends) shake and size the text in the game; here they are only left out of it.
+      const effect = /^<\/?[is]\d*>/.exec(text.slice(i));
+      if (effect) {
+        i += effect[0].length;
+        continue;
+      }
       const tag = /^<(c([a-z])|\/c|d(\d{3}))>/.exec(text.slice(i));
       if (tag) {
         if (tag[2]) tint = DIALOG_COLOURS[tag[2]] ?? WHITE;

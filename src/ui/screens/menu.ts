@@ -22,6 +22,7 @@ import { FRAMES } from "../art";
 import { hostConfig } from "../../online/hostConfig";
 import { news } from "../../online/news";
 import { NEWS_ACHIEVEMENT } from "../../save/unlocks";
+import { picture } from "../pictures";
 import { backArrow, label, openLink, spriteButton, type ArtLookup } from "../chrome";
 import type { Tint } from "../draw";
 import { UI_COLOURS } from "../render";
@@ -100,15 +101,32 @@ function shaded(c: Tint, by: number): Tint {
  * Where the loading screen puts its pieces, from the window's centre: the bar
  * 60 under it, the tip 100 under it in gold at 0.7, wrapped at 440 before
  * scaling with 28 between lines, and the cocos2d-x mark in the bottom-right
- * corner at 0.6. [2209 LoadingLayer::init]
+ * corner at 0.6, RobTop's logo 80 over the title and fmod's mark 20 over
+ * cocos2d-x's, at 0.6 too. [2209 LoadingLayer::init]
  */
-export const LOADING_LAYOUT = { barDy: -60, tipDy: -100, tipScale: 0.7, tipWidth: 440, tipLine: 28, cocosRight: 34, cocosY: 13, cocosScale: 0.6 };
+export const LOADING_LAYOUT = {
+  barDy: -60,
+  tipDy: -100,
+  tipScale: 0.7,
+  tipWidth: 440,
+  tipLine: 28,
+  cocosRight: 34,
+  cocosY: 13,
+  cocosScale: 0.6,
+  robtopDy: 80,
+  fmodDy: 20,
+  fmodScale: 0.6,
+};
+
+/** The loading screen's two marks that are pictures of their own, not on the interface page. */
+export const LOADING_PICTURES = { robtop: "RobTopLogoBig_001", fmod: "fmodLogo" } as const;
 
 /**
  * What the game shows while it decodes 142 MiB of art: the logo over the
  * blue sky, a bar, and one of the game's own loading tips picked the way the
- * game picks them. The RobTop logo over the title and the fmod mark over
- * cocos2d-x's are not drawn: the interface page has no room left for them.
+ * game picks them, with RobTop's logo over the title and the fmod and
+ * cocos2d-x marks in the corner. The first two come from the launch sheet as
+ * pictures of their own (the interface page is full), and appear once fetched.
  * [2209 LoadingLayer::init, updateProgress]
  */
 export class LoadingScreen implements Screen {
@@ -138,6 +156,15 @@ export class LoadingScreen implements Screen {
     out.push({ kind: "backdrop", tint: UI_COLOURS.menuBlue, groundTint: UI_COLOURS.menuBlue, offset: 0, groundTop: -1000 });
     out.push({ kind: "sprite", x: cx, y: cy, frame: FRAMES.logo, scale: Math.min(1, (view.width - 40) / logoWidth) });
     out.push({ kind: "sprite", x: view.width - L.cocosRight, y: L.cocosY, frame: FRAMES.cocosLogo, scale: L.cocosScale });
+    const placed = (name: string, x: number, y: number, scale: number): void => {
+      const pic = picture(name);
+      if (!pic) return;
+      const w = pic.w * scale;
+      const h = pic.h * scale;
+      out.push({ kind: "image", rect: { x: x - w / 2, y: y - h / 2, w, h }, image: pic.image });
+    };
+    placed(LOADING_PICTURES.robtop, cx, cy + L.robtopDy, 1);
+    placed(LOADING_PICTURES.fmod, view.width - L.cocosRight, L.cocosY + L.fmodDy, L.fmodScale);
     out.push({
       kind: "progress",
       x: cx,

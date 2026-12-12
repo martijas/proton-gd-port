@@ -28,7 +28,7 @@ import { countsAsJump, NO_INPUT, TICK_RATE, type Sim, type SimSnapshot } from ".
 import { Scene } from "../render/scene";
 import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
-import { LOW_DETAIL_FPS, lowDetailOn, TEXTURE_RES, type LevelProgress } from "../save/schema";
+import { gvOn, LOW_DETAIL_FPS, lowDetailOn, TEXTURE_RES, type LevelProgress } from "../save/schema";
 import { SaveStore } from "../save/store";
 import { DeathTrackerRun } from "../deathTracker/run";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
@@ -713,6 +713,11 @@ export class Game {
 
   private notice: { text: string; until: number } | null = null;
 
+  /** The button the pointer is holding down, for a screen whose button moves while held. */
+  get heldButton(): string | null {
+    return this.uiInput.heldId;
+  }
+
   /** The object table, for a screen that runs a player of its own. */
   get objectTable(): ObjectData["table"] {
     return this.objects.table;
@@ -764,7 +769,7 @@ export class Game {
     const w = Math.min(300, view.width - 40);
     const h = 48;
     const y = view.height - slide * (h + 8);
-    const text = describeAchievement(id, facts, (n) => this.levelName(n));
+    const text = describeAchievement(id, facts, (n) => this.levelName(n), true);
     const reward = rewardLabel(facts.reward);
     const out: Widget[] = [
       { kind: "panel", rect: rect(view.width / 2 - w / 2, y, w, h), frame: FRAMES.panelDark, alpha: 0.95 },
@@ -879,8 +884,9 @@ export class Game {
     else this.save.set((save) => void (save.totals.jumps += n));
   }
 
-  /** Practice lays a checkpoint by itself after a stretch on the ground. */
+  /** Practice lays a checkpoint by itself after a stretch on the ground, while Auto-Checkpoints (0027) is ticked. */
   private autoCheckpoint(sim: Sim): void {
+    if (!gvOn(this.save.get().settings, "0027")) return;
     if (sim.state.dead || sim.state.finished) return;
     if (!sim.state.onGround) {
       this.groundedSince = 0;

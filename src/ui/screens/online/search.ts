@@ -28,6 +28,7 @@ import { TextField } from "../../textField";
 import { rect, type UiViewport } from "../../viewport";
 import type { Widget } from "../../widgets";
 import { ConfirmScreen } from "../alert";
+import { notInPort } from "../../notInPort";
 import { LevelBrowserScreen } from "./browser";
 import { ListBrowserScreen } from "./lists";
 import { showInfo } from "./popups";
@@ -41,7 +42,7 @@ const PLACEHOLDER: Tint = { r: 120, g: 170, b: 240 };
  * Hyped button's fire is a particle sprite, drawn as a picture of its own
  * because it is on no interface sheet.
  */
-export const QUICK: ReadonlyArray<{ id: string; text: string; icon: string; scale: number; iconScale: number; type?: number; soon?: string; picture?: boolean }> = [
+export const QUICK: ReadonlyArray<{ id: string; text: string; icon: string; scale: number; iconScale: number; type?: number; picture?: boolean }> = [
   { id: "q:downloads", text: "Downloads", icon: "GJ_sDownloadIcon_001.png", scale: 0.43, iconScale: 1.1, type: LIST_TYPE.downloads },
   { id: "q:likes", text: "Likes", icon: "GJ_sLikeIcon_001.png", scale: 0.5, iconScale: 1.1, type: LIST_TYPE.likes },
   { id: "q:hyped", text: "Hyped", icon: "particle_228_001", scale: 0.5, iconScale: 1.1, type: LIST_TYPE.hyped, picture: true },
@@ -49,8 +50,9 @@ export const QUICK: ReadonlyArray<{ id: string; text: string; icon: string; scal
   { id: "q:recent", text: "Recent", icon: "GJ_sRecentIcon_001.png", scale: 0.5, iconScale: 1.1, type: LIST_TYPE.recent },
   { id: "q:magic", text: "Magic", icon: "GJ_sMagicIcon_001.png", scale: 0.5, iconScale: 1.1, type: LIST_TYPE.magic },
   { id: "q:awarded", text: "Awarded", icon: "GJ_sStarsIcon_001.png", scale: 0.5, iconScale: 1.1, type: LIST_TYPE.awarded },
-  { id: "q:followed", text: "Followed", icon: FRAMES.followIcon, scale: 0.5, iconScale: 0.7125, soon: "Following creators isn't in this version yet." },
-  { id: "q:friends", text: "Friends", icon: "GJ_sFriendsIcon_001.png", scale: 0.5, iconScale: 1.1, soon: "Friends aren't in this version yet." },
+  // Followed and Friends need an account: dead ends with no type.
+  { id: "q:followed", text: "Followed", icon: FRAMES.followIcon, scale: 0.5, iconScale: 0.7125 },
+  { id: "q:friends", text: "Friends", icon: "GJ_sFriendsIcon_001.png", scale: 0.5, iconScale: 1.1 },
 ];
 
 /** The faces in the game's order, and the value each sends. Index 6 is demon. */
@@ -332,10 +334,6 @@ export class SearchScreen implements Screen {
     }
     this.field.blur();
     const game = this.game;
-    const say = (text: string): true => {
-      game.say(text);
-      return true;
-    };
     switch (id) {
       case "back":
         game.audio.ui("back");
@@ -345,7 +343,10 @@ export class SearchScreen implements Screen {
         this.search();
         return true;
       case "user":
-        if (this.lists) return say("Searching lists by creator isn't in this version yet.");
+        if (this.lists) {
+          notInPort(game);
+          return true;
+        }
         this.searchUser();
         return true;
       case "clearText":
@@ -386,7 +387,10 @@ export class SearchScreen implements Screen {
     }
     const quick = QUICK.find((q) => q.id === id);
     if (quick) {
-      if (quick.type === undefined) return say(quick.soon ?? "This isn't in this version yet.");
+      if (quick.type === undefined) {
+        notInPort(game);
+        return true;
+      }
       this.open(quick.text, quick.type, "");
       return true;
     }

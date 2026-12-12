@@ -134,7 +134,9 @@ const NEW_IN_2209: readonly { sheet: string; frame: string }[] = [
 /** The speakers' portraits the secret rooms' dialogs use: 1 The Guard, 2 The Keymaster, 3 The Gatekeeper, up to 7; and Scratch's faces at the Tower door (8, 10, 12, 13) [2209 LevelPage::onTheTower]. */
 export const DIALOG_ICONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13,
   // Scratch (11, 26) and the Diamond Shopkeeper (40-42) for Options' Practice Music Sync. [2209 GameSettingsLayer::showPracticeMusicSyncUnlockInfo]
-  11, 26, 40, 41, 42];
+  11, 26, 40, 41, 42,
+  // The Keymaster (4, 17) and Scratch (10, 14, 26, 52) at Versus. [2209 CreatorLayer::onMultiplayer]
+  14, 17, 52];
 
 /** How To Play's pages, each with a picture. [2209 TutorialLayer::loadPage] */
 export const TUTORIAL_PAGES = 5;

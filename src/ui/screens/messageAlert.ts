@@ -11,7 +11,7 @@ import { label, NO_ART, shade } from "../chrome";
 import type { Screen } from "../screen";
 import type { UiViewport } from "../viewport";
 import type { Widget } from "../widgets";
-import { alertButton, alertLayout, richLineCount, richText, type RichTextOptions } from "./alert";
+import { alertButton, alertLayout, alertTextSpan, richLineCount, richText, type RichTextOptions } from "./alert";
 
 /** The alert text's line height. [2209 FLAlertLayer::init: TextArea line 20] */
 const LINE = 20;
@@ -25,14 +25,7 @@ export interface MessageOptions {
   button?: string;
 }
 
-/**
- * The lines' worth of height the panel grows by: the TextArea measures from
- * the first line to the last, so one line fewer than it shows.
- * [2209 FLAlertLayer::init: TextArea height + 120, at least 140]
- */
-export function alertTextSpan(lines: number): number {
-  return Math.max(0, lines - 1);
-}
+export { alertTextSpan };
 
 /** A message and an OK. Escape, Enter and Space close it too. */
 export class MessageAlertScreen implements Screen {

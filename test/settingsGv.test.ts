@@ -31,11 +31,11 @@ test("a ticked box is kept and comes back after a reload", () => {
   assert.equal(again.musicOffsetMs, -35);
 });
 
-test("unticking takes the box out of the save", () => {
+test("unticking is kept in the save", () => {
   const s = defaultSave().settings;
   setGv(s, "0052", true);
   setGv(s, "0052", false);
-  assert.deepEqual(s.gv, {});
+  assert.deepEqual(s.gv, { "0052": false });
   setGv(s, "0026", false);
   assert.equal(s.autoRetry, false);
 });
@@ -51,7 +51,7 @@ test("an old save without the boxes loads with every one off", () => {
 
 test("junk in the boxes is dropped", () => {
   const s = migrate({ version: 2, settings: { gv: { "0052": true, "0053": false, abc: true, "0026": true }, musicOffsetMs: "x" } }).settings;
-  assert.deepEqual(s.gv, { "0052": true });
+  assert.deepEqual(s.gv, { "0052": true, "0053": false });
   assert.equal(s.musicOffsetMs, 0);
 });
 
@@ -63,4 +63,17 @@ test("the level hears what the Options changed", () => {
   stop();
   store.settingsChanged("0145");
   assert.deepEqual(heard, ["0040"]);
+});
+
+test("a new save has the game's first-load boxes ticked, and unticking one is kept", async () => {
+  const { defaultSettings, gvOn, setGv } = await import("../src/save/schema");
+  const { migrate } = await import("../src/save/store");
+  const s = defaultSettings();
+  for (const key of ["0002", "0027", "0043", "0044", "0046"]) assert.equal(gvOn(s, key), true, key);
+  assert.equal(gvOn(s, "0052"), false);
+  setGv(s, "0027", false);
+  assert.equal(gvOn(s, "0027"), false);
+  const save = migrate(null);
+  save.settings = s;
+  assert.equal(gvOn(migrate(JSON.parse(JSON.stringify(save))).settings, "0027"), false);
 });

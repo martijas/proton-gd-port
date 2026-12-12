@@ -23,6 +23,7 @@ import {
   LIST_CELL_H,
   loadingCircle,
   NO_INTERNET,
+  profileHit,
   scrolled,
   shortStat,
   tableBack,
@@ -31,6 +32,7 @@ import {
   tableMessage,
   viewButton,
 } from "./common";
+import { notInPort } from "../../notInPort";
 import { showInfo, TextEntryPopup } from "./popups";
 
 /** The list bar's fill: orange while levels are left, blue once all are beaten. [2209 LevelListCell::loadFromList] */
@@ -81,8 +83,11 @@ export function listRow(art: ArtLookup, list: OnlineList, width: number, index: 
   out.push(label(art, list.name, nx, ny, { scale: nameScale, anchorX: 0 }));
   const nameW = art.measure?.("bigFont", list.name, { scale: nameScale }).width ?? 100;
   if (list.version > 1) out.push(label(art, `Rev. ${list.version}`, nx + nameW + 6, ny - 1, { font: "goldFont", scale: 0.4, anchorX: 0 }));
+  // "By" and the creator, a button to their profile. [2209 LevelListCell::loadFromList: onViewProfile]
   const by = `By ${list.author || "-"}`;
-  out.push(label(art, by, nx + 2, ny - 21, { font: "goldFont", scale: art.fit?.("goldFont", by, 140, 0.7) ?? 0.7, anchorX: 0 }));
+  const byScale = art.fit?.("goldFont", by, 140, 0.7) ?? 0.7;
+  out.push(label(art, by, nx + 2, ny - 21, { font: "goldFont", scale: byScale, anchorX: 0 }));
+  if (list.author) out.push(profileHit(art, `profile:${list.id}`, by, nx + 2, ny - 21, byScale));
 
   // The bar of levels beaten.
   const total = list.levels.length;
@@ -242,11 +247,15 @@ export class ListBrowserScreen implements Screen {
         );
         return true;
     }
+    if (id.startsWith("profile:")) {
+      notInPort(game);
+      return true;
+    }
     if (id.startsWith("list:")) {
       const list = this.result?.lists.find((l) => l.id === Number(id.slice(5)));
       if (list) {
         game.audio.ui("play");
-        game.stack.push(new LevelBrowserScreen(game, list.name, listLevelsSource(list)));
+        game.stack.push(new LevelBrowserScreen(game, list.name, { ...listLevelsSource(list), list }));
       }
       return true;
     }

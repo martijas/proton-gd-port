@@ -2,8 +2,9 @@
 // chest side by side on a blue window, with the free chest in the corner.
 //
 // The chests' timers come from the game's servers, and until they have come
-// the game shows both chests closed with no timer under them, and a tap on
-// one does nothing. This port never has them, so that is how it stays.
+// the game shows both chests closed with no timer under them. This port has
+// no timed chests, so both stay closed, and a tap on one, like a tap on the
+// free chest, says the port's one line for what it doesn't have.
 //
 // [2209 RewardsPage::init: shade 150, a GJ_square02 340x220, the label 32
 //  below its top, a rewardCorner 145 and 85 out from the centre at each
@@ -32,6 +33,9 @@ const CLOSED = { small: "chest_01_01_001", big: "chest_02_01_001" } as const;
 
 /** The free chest breathes between full size and a tenth over, half a second each way, CCEaseInOut at rate 2. [2209 RewardsPage::init] */
 const FREE_PULSE = { seconds: 0.5, grow: 0.1 };
+
+/** The page's buttons that lead to what the port doesn't have. */
+export const REWARD_BUTTONS = ["chest:small", "chest:big", "free"] as const;
 
 export class RewardsScreen implements Screen {
   readonly name = "rewards";
@@ -79,9 +83,8 @@ export class RewardsScreen implements Screen {
       this.game.stack.pop();
       return true;
     }
-    // A chest that is not ready does nothing anyone can see. [2209 RewardsPage::onReward]
-    if (id === "chest:small" || id === "chest:big") return true;
-    if (id === "free") {
+    // The timed chests and the free chest. [2209 RewardsPage::onReward, onFreeStuff]
+    if (REWARD_BUTTONS.includes(id as (typeof REWARD_BUTTONS)[number])) {
       notInPort(this.game);
       return true;
     }

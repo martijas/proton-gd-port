@@ -360,7 +360,7 @@ export class UiRenderer {
         // Rows are drawn by `draw`, under the list's own clip; the list itself draws nothing.
         return;
       case "image":
-        this.image(w);
+        this.image(w.pressedBy !== undefined && w.pressedBy === heldId ? { ...w, rect: grown(w.rect, PRESS_SCALE) } : w);
         return;
     }
   }

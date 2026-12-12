@@ -1,9 +1,9 @@
 // Key bindings: the list of actions and their keys, the popup that catches a
 // new key, and the small popup with Export, Import and Reset.
 //
-// Opened from Options' Keys button. Only the Gameplay and Practice tabs are
-// here: the game's Editor, Tools and View tabs bind the level editor's keys,
-// and the port has no editor. The bindings themselves live in the save
+// Opened from Options' Keys button. The game's Editor, Tools and View tabs
+// bind the level editor's keys; the port has no editor, so those tabs are
+// drawn where the game has them and say so when pressed. The bindings themselves live in the save
 // (`keybinds`) and are read through src/input/keybinds.ts.
 //
 // [2209 KeybindingsLayer::init, setupTabs, buildContentForTab, actionsToShow;
@@ -37,6 +37,7 @@ import { TextField } from "../textField";
 import { rect, type UiViewport } from "../viewport";
 import { listMetrics, type Widget } from "../widgets";
 import { ConfirmScreen, richText } from "./alert";
+import { notInPort } from "../notInPort";
 
 function artOf(game: Game): ArtLookup {
   return game.ui?.art ?? NO_ART;
@@ -67,11 +68,18 @@ function chip(art: ArtLookup, id: string, x: number, y: number, text: string, op
   };
 }
 
-const TABS: readonly (Tab & { actions?: KeybindTab })[] = [
+/** [2209 KeybindingsLayer::setupTabs: Gameplay, Practice, Editor, Tools, View, then search] */
+const TABS: readonly (Tab & { actions?: KeybindTab; editor?: true })[] = [
   { id: "gameplay", label: "Gameplay", actions: "gameplay" },
   { id: "practice", label: "Practice", actions: "practice" },
+  { id: "editor", label: "Editor", editor: true },
+  { id: "tools", label: "Tools", editor: true },
+  { id: "view", label: "View", editor: true },
   { id: "search", icon: FRAMES.searchIcon },
 ];
+
+/** The tabs for the level editor's keys, which the port doesn't have: pressed as `tab:<id>`, they say so. */
+export const KEYBIND_EDITOR_TABS: readonly string[] = TABS.filter((t) => t.editor).map((t) => t.id);
 
 /**
  * Where the list and the search bar sit. The list fills the panel under the
@@ -104,7 +112,7 @@ export class KeybindingsScreen implements Screen {
   readonly ticksBelow = false;
   /** The Options popup hides while this is up. [2209 GameSettingsLayer::toggleVisibility(false)] */
   readonly hidesOpener = true;
-  private tab = remembered.tab;
+  private tab = TABS[remembered.tab]?.editor ? 0 : remembered.tab;
   private scroll = 0;
   private field: TextField | null = null;
 
@@ -207,7 +215,8 @@ export class KeybindingsScreen implements Screen {
     }
     if (id.startsWith("tab:")) {
       const i = TABS.findIndex((t) => t.id === id.slice(4));
-      if (i >= 0) this.showTab(i);
+      if (i >= 0 && TABS[i].editor) notInPort(this.game);
+      else if (i >= 0) this.showTab(i);
       return true;
     }
     if (id === "settings") {

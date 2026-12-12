@@ -25,6 +25,21 @@ const CUT: readonly { sheet: string; frame: string }[] = [
   { sheet: "GJ_ShopSheet", frame: "chest_02_01_001.png" },
   // The fire on the search page's Hyped button. [2209 LevelSearchLayer::init: SearchButton "particle_228_001.png"]
   { sheet: "GJ_ParticleSheet", frame: "particle_228_001.png" },
+  // The loading screen's RobTop logo over the title and fmod's mark over cocos2d-x's.
+  // [2209 LoadingLayer::init: GJ_LaunchSheet "RobTopLogoBig_001.png", "fmodLogo.png"]
+  { sheet: "GJ_LaunchSheet", frame: "RobTopLogoBig_001.png" },
+  { sheet: "GJ_LaunchSheet", frame: "fmodLogo.png" },
+  // The icon kit's way into the shop. [2209 GJGarageLayer::init: "shopRope_001.png"]
+  { sheet: "GJ_GameSheet03", frame: "shopRope_001.png" },
+  // The end screen's level leaderboard button. [2209 EndLevelLayer::customSetup: "GJ_levelLeaderboardBtn_001.png"]
+  { sheet: "GJ_GameSheet03", frame: "GJ_levelLeaderboardBtn_001.png" },
+  // My Levels' New button, its lists toggle and the folder button.
+  // [2209 LevelBrowserLayer::init: "GJ_newBtn_001.png", "GJ_viewListsBtn_001.png", "gj_folderBtn_001.png"]
+  { sheet: "GJ_GameSheet03", frame: "GJ_newBtn_001.png" },
+  { sheet: "GJ_GameSheet03", frame: "GJ_viewListsBtn_001.png" },
+  { sheet: "GJ_GameSheet03", frame: "gj_folderBtn_001.png" },
+  // The saved levels' select-all toggle. [2209 GJSelectionStrip::init: "threadBtn_selectAll_001.png"]
+  { sheet: "GJ_GameSheet04", frame: "threadBtn_selectAll_001.png" },
 ];
 
 const SUFFIXES = [

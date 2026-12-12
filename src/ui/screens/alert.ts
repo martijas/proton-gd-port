@@ -93,7 +93,12 @@ export interface RichTextOptions {
  * against the width divided by the scale. The rounding is why the game keeps
  * "Visit Newgrounds to find awesome music?" on one line of a 300-wide alert
  * when its drawn width is a little over the limit.
- * [2209 MultilineBitmapFont::stringWithMaxWidth: iVar6 = (int)(width + scale * advance)]
+ *
+ * A line ends at the character that brings it to the limit, not past it, so
+ * what stays on a line is strictly narrower than the limit; only the text's
+ * very last character is let through, since the game checks for the end
+ * first. [2209 MultilineBitmapFont::stringWithMaxWidth: iVar6 = (int)(width +
+ *  scale * advance); the end of the string, then `param_2 <= width` breaks]
  */
 export function wrapRich(art: ArtLookup, text: string, opts: RichTextOptions): TintedChar[][] {
   const font = opts.font ?? "chatFont";
@@ -120,18 +125,21 @@ export function wrapRich(art: ArtLookup, text: string, opts: RichTextOptions): T
     } else paragraph.push(c);
   }
   paragraphs.push(paragraph);
-  for (const p of paragraphs) {
-    if (limit === undefined || width(p) <= limit) {
+  // Whether a run fits: narrower than the limit, the text's last character aside.
+  const fits = (run: TintedChar[], last: boolean): boolean => width(last ? run.slice(0, -1) : run) < (limit ?? Infinity);
+  paragraphs.forEach((p, pi) => {
+    const lastParagraph = pi === paragraphs.length - 1;
+    if (limit === undefined || fits(p, lastParagraph)) {
       lines.push(p);
-      continue;
+      return;
     }
     // Words, each with the space before it, so a line keeps its own spacing.
     let line: TintedChar[] = [];
     let word: TintedChar[] = [];
-    const place = (): void => {
+    const place = (end: boolean): void => {
       if (word.length === 0) return;
       const candidate = line.length === 0 ? word.filter((c, i) => i > 0 || c.ch !== " ") : [...line, ...word];
-      if (line.length === 0 || width(candidate) <= limit) {
+      if (line.length === 0 || fits(candidate, end && lastParagraph)) {
         line = candidate;
       } else {
         lines.push(line);
@@ -140,12 +148,12 @@ export function wrapRich(art: ArtLookup, text: string, opts: RichTextOptions): T
       word = [];
     };
     for (const c of p) {
-      if (c.ch === " ") place();
+      if (c.ch === " ") place(false);
       word.push(c);
     }
-    place();
+    place(true);
     lines.push(line);
-  }
+  });
   return lines;
 }
 
@@ -235,6 +243,15 @@ export function alertLayout(view: UiViewport, width: number, textLines: number, 
 /** The alert text's line height at its own scale of 1. [2209 FLAlertLayer::init: TextArea line 20] */
 const ALERT_LINE = 20;
 
+/**
+ * The lines' worth of height the panel grows by: the TextArea measures from
+ * the first line to the last, so one line fewer than it shows.
+ * [2209 FLAlertLayer::init: TextArea height + 120, at least 140]
+ */
+export function alertTextSpan(lines: number): number {
+  return Math.max(0, lines - 1);
+}
+
 export interface ConfirmOptions {
   title: string;
   /** May carry `<cX>` colour tags. */
@@ -266,7 +283,8 @@ export class ConfirmScreen implements Screen {
     const width = this.opts.width ?? 300;
     const textOpts: RichTextOptions = { font: "chatFont", scale: 1, maxWidth: (width - 60) * 1.1, lineHeight: ALERT_LINE, align: "center" };
     const lines = richLineCount(art, this.opts.text, textOpts);
-    const at = alertLayout(view, width, lines, [alertButtonWidth(art, this.opts.cancel), alertButtonWidth(art, this.opts.ok)]);
+    // The panel grows with the TextArea's height, (lines - 1) * 20. [2209 FLAlertLayer::init]
+    const at = alertLayout(view, width, alertTextSpan(lines), [alertButtonWidth(art, this.opts.cancel), alertButtonWidth(art, this.opts.ok)]);
     const cx = view.width / 2;
     const titleScale = art.fit?.("goldFont", this.opts.title, width - 30, 0.9) ?? 0.9;
     return [

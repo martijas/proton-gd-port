@@ -36,6 +36,8 @@ import { TextField } from "../textField";
 import { rect, type Rect, type UiViewport } from "../viewport";
 import { shifted, type Widget } from "../widgets";
 import { countCoins, countStars, countUserCoins } from "./menu";
+import { notInPort } from "../notInPort";
+import { picture } from "../pictures";
 
 /** A tab: one of the nine kinds, the special page (trails, ship fire, extras), or the death effects. */
 export type KitTab = IconKind | "special" | "death";
@@ -573,6 +575,8 @@ export class IconKitScreen implements Screen {
   overlayPages: number[] = [];
   private field: TextField | null = null;
   private wasFocused = false;
+  /** How far the shop's sign has slid down while held, 0 to 1 of SHOP_ROPE.drop. */
+  private ropeDrop = 0;
 
   constructor(private readonly game: Game) {}
 
@@ -588,7 +592,12 @@ export class IconKitScreen implements Screen {
     this.game.save.flush();
   }
 
-  update(): void {
+  update(dt = 0): void {
+    // The shop's sign slides down while held and back up when let go.
+    // [2209 CCMenuItemSpriteExtra::selected / unselected, animation type 1]
+    const held = this.game.heldButton === "shop";
+    const step = dt / SHOP_ROPE.seconds;
+    this.ropeDrop = held ? Math.min(1, this.ropeDrop + step) : Math.max(0, this.ropeDrop - step);
     // The field closing — Enter, a tap elsewhere — is where the name is kept. [2209 GJGarageLayer::textInputClosed]
     const focused = this.field?.focused ?? false;
     if (this.wasFocused && !focused) this.commitName();
@@ -704,7 +713,11 @@ export class IconKitScreen implements Screen {
       glowColour: look.glowColour,
     });
 
-    // The paint pot, and the stats top right.
+    // The shop's sign hanging from the top, the shards button over the paint
+    // pot, and the stats top right. The port has no shop and no shards page,
+    // so the first two say so. [2209 GJGarageLayer::init, onShop, onShards]
+    out.push(...shopRope(cx + SHOP_ROPE.x, h + SHOP_ROPE.y, SHOP_ROPE.drop * easeInOut(this.ropeDrop)));
+    out.push(...spriteButton(art, "shards", 30, h - 80, FRAMES.shards));
     out.push(...spriteButton(art, "paint", 30, h - 120, FRAMES.paint));
     out.push(...this.statWidgets(view));
 
@@ -949,6 +962,10 @@ export class IconKitScreen implements Screen {
       this.pages.set(this.tab, Number(id.slice(4)));
       return true;
     }
+    if (id === "shop" || id === "shards") {
+      notInPort(this.game);
+      return true;
+    }
     if (id === "paint") {
       this.game.stack.push(new ColourPage(this.game, this));
       return true;
@@ -995,6 +1012,41 @@ export class IconKitScreen implements Screen {
     if (code === "ArrowRight") return this.tab !== "special" && this.count(this.tab) > PER_PAGE && this.onPress("next");
     return false;
   }
+}
+
+/**
+ * Where the shop's rope hangs, from the top centre: its middle 135 left of
+ * centre and 25 under the top, so most of the rope runs off the screen.
+ * Held, it slides 15 down over 0.3 s, eased in and out, and back when let
+ * go, rather than swelling as most buttons do.
+ * [2209 GJGarageLayer::init: shopRope_001 at (w/2 - 135, top - 25),
+ *  useAnimationType 1, offset (0, -15), 0.3 s each way;
+ *  CCMenuItemSpriteExtra::selected: CCMoveTo in CCEaseInOut 1.5]
+ */
+export const SHOP_ROPE = { x: -135, y: -25, frame: "shopRope_001", drop: 15, seconds: 0.3 } as const;
+
+/** cocos2d's CCEaseInOut at rate 1.5, which the sign's slide uses. */
+function easeInOut(t: number): number {
+  const u = t * 2;
+  return u < 1 ? 0.5 * u ** 1.5 : 1 - 0.5 * (2 - u) ** 1.5;
+}
+
+/**
+ * The rope with its sign, a loose picture (its sheet is not in the packed
+ * interface page), and the area a tap takes. The frame's trim is put back:
+ * the art sits 1 right and 1.5 down of the frame's middle.
+ * [GJ_GameSheet03-hd.plist shopRope_001: spriteOffset {2,-3}]
+ */
+function shopRope(x: number, y: number, drop = 0): Widget[] {
+  const pic = picture(SHOP_ROPE.frame);
+  const w = pic?.w ?? 72;
+  const h = pic?.h ?? 113;
+  const px = x + 1;
+  const py = y - 1.5;
+  const out: Widget[] = [];
+  if (pic) out.push({ kind: "image", rect: rect(px - w / 2, py - drop - h / 2, w, h), image: pic.image });
+  out.push(hit("shop", rect(px - w / 2, py - h / 2, w, h)));
+  return out;
 }
 
 // --- the info window -------------------------------------------------------

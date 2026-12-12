@@ -134,7 +134,7 @@ export type Widget =
    * A picture that is not on any atlas page, stretched over `rect`: the news
    * feed's downloaded images. Drawn on a borrowed unit in a draw call of its own.
    */
-  | { kind: "image"; rect: Rect; image: TexImageSource; alpha?: number };
+  | { kind: "image"; rect: Rect; image: TexImageSource; alpha?: number; /** Grows while this button is held, like a sprite's. */ pressedBy?: string };
 
 /** Widgets a pointer can land on. */
 function pressable(w: Widget): w is Extract<Widget, { id: string }> {

@@ -9,13 +9,15 @@
 //  onRemoveAllFavorites, onSearch, onClearSearch, onFavorites, onSaved]
 
 import type { Game } from "../../../game/game";
-import { LIST_TYPE, OnlineError, searchLevels, type LevelQuery, type OnlineLevel } from "../../../online/api";
+import { LIST_TYPE, OnlineError, searchLevels, type LevelQuery, type OnlineLevel, type OnlineList } from "../../../online/api";
 import { OFFLINE } from "../../../online/robtop";
 import { FRAMES } from "../../art";
-import { corners, gradient, NO_ART, sizeOf, spriteButton, type ArtLookup } from "../../chrome";
+import { corners, gradient, label, NO_ART, sizeOf, spriteButton, TRANSPARENT, type ArtLookup } from "../../chrome";
+import { picture } from "../../pictures";
+import { notInPort } from "../../notInPort";
 import { UI_COLOURS } from "../../render";
 import type { Screen } from "../../screen";
-import type { UiViewport } from "../../viewport";
+import { rect, type UiViewport } from "../../viewport";
 import type { Widget } from "../../widgets";
 import { ConfirmScreen } from "../alert";
 import {
@@ -26,6 +28,7 @@ import {
   levelRow,
   loadingCircle,
   NO_INTERNET,
+  profileHit,
   scrolled,
   songLine,
   tableBack,
@@ -35,6 +38,7 @@ import {
   type PageState,
 } from "./common";
 import { OnlineLevelScreen } from "./info";
+import { listFaceFrame } from "./lists";
 import { showInfo, TextEntryPopup } from "./popups";
 
 interface Page {
@@ -45,7 +49,14 @@ interface Page {
 
 /** Where a browser's levels come from. */
 export type LevelSource =
-  | { kind: "query"; query: LevelQuery; /** For a list of ids, the order to show them in. */ order?: readonly number[] }
+  | {
+      kind: "query";
+      query: LevelQuery;
+      /** For a list of ids, the order to show them in. */
+      order?: readonly number[];
+      /** A player's level list, shown as the game's list page. [2209 LevelListLayer] */
+      list?: OnlineList;
+    }
   | { kind: "saved" }
   | { kind: "favourites" };
 
@@ -207,7 +218,7 @@ export class LevelBrowserScreen implements Screen {
     }
     const type = this.source.kind === "query" ? this.source.query.type : -1;
     // A search in a local list shows in the title. [2209 LevelBrowserLayer::getSearchTitle: "%s (%s)"]
-    const title = titleFor(this.source, this.title);
+    const title = this.list ? " " : titleFor(this.source, this.title);
     out.push(...tableFront(art, view, this.local && this.find ? `${title} (${this.find})` : title));
     const sprite = labelFor(type);
     if (sprite) out.push(tableLabel(view, sprite));
@@ -218,14 +229,69 @@ export class LevelBrowserScreen implements Screen {
 
     const perPage = page?.perPage ?? 10;
     const paged: PageState | null = page && !this.loading ? { offset: this.page * perPage, perPage, total: page.total, page: this.page + 1 } : null;
-    out.push(
-      ...browserChrome(art, view, {
-        paged,
-        busy: this.loading,
-        noRefresh: this.local || type === LIST_TYPE.ids || type === 14,
-      }),
-    );
+    const chrome = browserChrome(art, view, {
+      paged,
+      busy: this.loading,
+      noRefresh: this.local || type === LIST_TYPE.ids || type === 14,
+    });
+    // A list page has its own info button. [2209 LevelListLayer::init]
+    out.push(...(this.list ? chrome.filter((w) => !(w.kind === "button" && w.id === "info") && !(w.kind === "sprite" && w.pressedBy === "info")) : chrome));
     if (this.local) out.push(...this.savedButtons(view, page));
+    if (this.list) out.push(...this.listButtons(view, this.list));
+    return out;
+  }
+
+  private get list(): OnlineList | null {
+    return this.source.kind === "query" ? (this.source.list ?? null) : null;
+  }
+
+  /**
+   * A list page's top: the list's face, its name and "By" its creator (a
+   * button to their profile), centred together; the buttons down the right
+   * 41 apart: refresh, the list's comments, like, copy and favourite; and the
+   * list's info bottom left.
+   * [2209 LevelListLayer::init, a list that isn't the player's: the name
+   *  bigFont limited to 240 at 0.8 at (W/2, top - 20); "By %s" goldFont
+   *  limited to 90 at 0.8, 10 after it, onViewProfile; the face at 0.8 10
+   *  before the name, 1 lower, the featured coin behind it; all moved
+   *  (faceW - byW) / 2; GJ_updateBtn, GJ_infoBtn, GJ_like2Btn,
+   *  GJ_duplicateBtn at 0.8 and the heart x1.1 from (right - 25, top - 25)
+   *  down; GJ_infoIcon x1.2 at (30, 30), onListInfo]
+   */
+  private listButtons(view: UiViewport, list: OnlineList): Widget[] {
+    const art = this.art;
+    const w = view.width;
+    const h = view.height;
+    const out: Widget[] = [];
+    const nameScale = art.fit?.("bigFont", list.name, 240, 0.8) ?? 0.8;
+    const nameW = art.measure?.("bigFont", list.name, { scale: nameScale }).width ?? 100;
+    const by = `By ${list.author || "-"}`;
+    const byScale = art.fit?.("goldFont", by, 90, 0.8) ?? 0.8;
+    const byW = art.measure?.("goldFont", by, { scale: byScale }).width ?? 60;
+    const face = listFaceFrame(list.face);
+    const faceW = sizeOf(art, face, 0.8).w || 24;
+    const shift = (faceW - byW) / 2;
+    const nameX = w / 2 + shift;
+    const y = h - 20;
+    const faceX = nameX - nameW / 2 - faceW / 2 - 10;
+    if (list.featured) out.push({ kind: "sprite", x: faceX, y: y - 1 - 4.8, frame: FRAMES.featuredCoin, scale: 0.8 });
+    out.push({ kind: "sprite", x: faceX, y: y - 1, frame: face, scale: 0.8 });
+    out.push(label(art, list.name, nameX, y, { scale: nameScale }));
+    const byX = nameX + nameW / 2 + 10;
+    out.push(label(art, by, byX, y, { font: "goldFont", scale: byScale, anchorX: 0 }));
+    if (list.author) out.push(profileHit(art, "listProfile", by, byX, y, byScale));
+
+    const column: Array<[string, string, number]> = [
+      ["listRefresh", "GJ_updateBtn_001.png", 0.8],
+      ["listComments", "GJ_infoBtn_001.png", 0.8],
+      ["listLike", "GJ_like2Btn_001.png", 0.8],
+      ["listCopy", "GJ_duplicateBtn_001.png", 0.8],
+    ];
+    column.forEach(([id, frame, scale], i) => {
+      out.push(...spriteButton(art, id, w - 25, h - 25 - i * 41, frame, { scale, enabled: id !== "listRefresh" || !this.loading }));
+    });
+    out.push(...spriteButton(art, "listFavourite", w - 25, h - 25 - 4 * 41, "gj_heartOff_001.png", { sizeMult: 1.1 }));
+    out.push(...spriteButton(art, "listInfo", 30, 30, FRAMES.infoIcon, { sizeMult: 1.2 }));
     return out;
   }
 
@@ -242,6 +308,26 @@ export class LevelBrowserScreen implements Screen {
     const dw = sizeOf(art, "GJ_deleteBtn_001.png").w || 40;
     const d = dw / 2 + 4;
     out.push(...spriteButton(art, "deleteAll", w - d, d, "GJ_deleteBtn_001.png"));
+    // Saved lists, above delete all. [2209 LevelBrowserLayer::init: GJ_viewListsBtn at 0.8, (2, 52) from it, onSavedMode]
+    out.push(...spriteButton(art, "savedLists", w - d + 2, d + 52, "GJ_viewListsBtn_001.png", { scale: 0.8 }));
+    // The folder, under the page button's place, with its number.
+    // [2209 LevelBrowserLayer::init: gj_folderBtn x1.2 at the page button + (0, -35), "0" bigFont on it 0.5 above its middle]
+    const fx = w - 23;
+    const fy = h / 2 + 122 - 35;
+    out.push(...spriteButton(art, "folder", fx, fy, "gj_folderBtn_001.png", { sizeMult: 1.2 }));
+    out.push(label(art, "0", fx, fy + 0.5, { scale: 0.55 }));
+    // Choosing several levels at once, at the table's bottom left.
+    // [2209 LevelBrowserLayer::init: GJSelectionStrip at (W/2 - 150, H/2 - 121.5), its
+    //  threadBtn_selectAll at 0.715 x1.4]
+    const pic = picture("threadBtn_selectAll_001");
+    if (pic) {
+      const sw = pic.w * 0.715;
+      const sh = pic.h * 0.715;
+      const sx = w / 2 - 150;
+      const sy = h / 2 - 121.5;
+      out.push({ kind: "image", rect: rect(sx - sw / 2, sy - sh / 2, sw, sh), image: pic.image, pressedBy: "selectAll" });
+      out.push({ kind: "button", id: "selectAll", rect: rect(sx - (sw * 1.4) / 2, sy - (sh * 1.4) / 2, sw * 1.4, sh * 1.4), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+    }
     const fav = this.source.kind === "favourites";
     out.push(...spriteButton(art, "heart", d, d + 50, fav ? "gj_heartOff_001.png" : "gj_heartOn_001.png", { sizeMult: 1.1 }));
     out.push(...spriteButton(art, "find", 24, h / 2 + 122 - 30, FRAMES.find, { sizeMult: 1.2 }));
@@ -335,6 +421,33 @@ export class LevelBrowserScreen implements Screen {
       case "deleteAll":
         this.confirmDeleteAll();
         return true;
+      case "savedLists":
+      case "folder":
+      case "selectAll":
+        notInPort(game);
+        return true;
+    }
+    switch (id) {
+      case "listRefresh":
+        if (!this.loading) this.load();
+        return true;
+      case "listInfo": {
+        // [2209 GJLevelList::showListInfo: the description, then "List ID"]
+        const list = this.list;
+        if (list) showInfo(game, "List Info", `${list.description || "(No description provided)"}\n\nList ID: <cy>${list.id}</c>`, 300);
+        return true;
+      }
+      case "listProfile":
+      case "listComments":
+      case "listLike":
+      case "listCopy":
+      case "listFavourite":
+        notInPort(game);
+        return true;
+    }
+    if (id.startsWith("profile:")) {
+      notInPort(game);
+      return true;
     }
     if (id.startsWith("view:")) {
       const level = this.current()?.levels.find((l) => l.id === Number(id.slice(5)));

@@ -28,6 +28,7 @@ import { DialogScreen } from "../dialog";
 import { countUserCoins } from "./menu";
 import { GUARD, GUARD_LINES, line, LockLines } from "./secrets/doors";
 import { VAULT_USER_COINS, VaultScreen } from "./secrets/vault";
+import { notInPort } from "../notInPort";
 
 type SaveData = ReturnType<Game["save"]["get"]>;
 
@@ -277,7 +278,8 @@ const gv = (id: string, text: string, info?: string): OptionEntry => ({ kind: "g
 /**
  * Every box, tab by tab, in the game's order, with its own label and info.
  * The editor's boxes are kept and saved though the port has no editor, so
- * the tab reads as the game's. Hide Mod Buttons (0235) is for moderators.
+ * the tab reads as the game's. Hide Mod Buttons (0235) is for moderators,
+ * so it stays out.
  * [2209 GameSettingsLayer::setupTabs, buildTabContent]
  */
 export const OPTIONS_TABS: readonly OptionsTab[] = [
@@ -410,6 +412,7 @@ export const OPTIONS_TABS: readonly OptionsTab[] = [
       gv("0095", "Do Not...", "Does not do anything... Well, nothing useful."),
       gv("0167", "Confirm Exit", "Adds an extra confirmation window when exiting levels."),
       gv("0168", "Fast\nMenu", "Makes transitions between menu pages faster."),
+      gv("0192", "Disable Auto-Save\nPlatformer", "Stops the game from automatically saving checkpoints on platformer levels. Existing saves are kept until you clear them."),
     ],
   },
 ];
@@ -443,6 +446,26 @@ export function optionPosition(cx: number, cy: number, slot: number): { x: numbe
 
 /** [2209 GameSettingsLayer::addToggle -> createToggleValueControlAdvanced(0.7, 0.35, …, (8, 0))] */
 const OPTION_BOX = { scale: 0.7, textScale: 0.35, textWidth: 140, info: { dx: -17, dy: 15, scale: 0.5 } } as const;
+
+/**
+ * Options' buttons for parts of the game the port doesn't have: the saved
+ * songs folder, the editor's button-bar steppers and Clear Plat. Saves. Each
+ * says so when pressed. [2209 GameSettingsLayer::addSpecialContent]
+ */
+export const OPTION_DEAD_ENDS = {
+  savedSongsIn: 38,
+  clearPlat: { dx: 44, up: 26, scale: 0.475, h: 25 },
+  steppers: {
+    up: 28,
+    rows: [
+      { id: "buttonsPerRow", text: "Buttons\nPer Row:", labelDx: -172, valueDx: -65, value: 6, arrow: FRAMES.arrowPink },
+      { id: "buttonRows", text: "Button\nRows:", labelDx: 20, valueDx: 115, value: 2, arrow: FRAMES.arrowGreenRight },
+    ],
+  },
+} as const;
+
+/** What Options' dead-end buttons are pressed as. */
+export const OPTION_DEAD_END_IDS = ["savedSongs", "clearPlatSaves", "buttonsPerRow:down", "buttonsPerRow:up", "buttonRows:down", "buttonRows:up"] as const;
 
 /** The info popup's width. [2209 InfoAlertButton::activate: FLAlertLayer width 430] */
 export const OPTION_INFO_W = 430;
@@ -584,7 +607,38 @@ export class OptionsScreen implements Screen {
       // tab keeps its folder in. [2209 GameSettingsLayer::onCustomButton -1003]
       out.push(textButton(art, "keys", cx + TABBED.w / 2 - 38, cy - TABBED.h / 2 + 30, "Keys", 48, { frame: FRAMES.buttonRed, font: "goldFont", height: 25, maxScale: 0.55 }));
     }
-    if (tab === "audio" && this.page === 0) out.push(...this.offsetControl(view));
+    if (tab === "audio" && this.page === 0) {
+      out.push(...this.offsetControl(view));
+      // The saved-songs folder, which only the menu's Options has. [2209 addSpecialContent: tag -1001, sizeMult 1.2, 38 in from the bottom-right corner]
+      if (!this.inLevel) out.push(...spriteButton(art, "savedSongs", cx + TABBED.w / 2 - OPTION_DEAD_ENDS.savedSongsIn, cy - TABBED.h / 2 + OPTION_DEAD_ENDS.savedSongsIn, FRAMES.savedSongs, { sizeMult: 1.2 }));
+    }
+    if (tab === "editor" && this.page === 0) out.push(...this.editorSteppers(view));
+    if (tab === "other" && this.page === 1) {
+      // [2209 addSpecialContent: ButtonSprite("Clear Plat. Saves", 0, 0, 0.475, false, goldFont, GJ_button_05, 25), tag -1004]
+      const c = OPTION_DEAD_ENDS.clearPlat;
+      const text = "Clear Plat. Saves";
+      const width = art.measure?.("goldFont", text, { scale: c.scale }).width ?? 112;
+      out.push(textButton(art, "clearPlatSaves", cx + c.dx, cy - TABBED.h / 2 + c.up, text, width, { frame: FRAMES.buttonGrey, height: c.h, maxScale: c.scale }));
+    }
+    return out;
+  }
+
+  /**
+   * The Editor tab's two steppers, for the editor's button bar. The port has
+   * no editor, so they show the game's starting values and their arrows say so.
+   * [2209 addSpecialContent; onButtonsPerRow 6..12, onButtonRows 2..3]
+   */
+  private editorSteppers(view: UiViewport): Widget[] {
+    const art = artOf(this.game);
+    const cx = view.width / 2;
+    const y = view.height / 2 - TABBED.h / 2 + OPTION_DEAD_ENDS.steppers.up;
+    const out: Widget[] = [];
+    for (const s of OPTION_DEAD_ENDS.steppers.rows) {
+      out.push(label(art, s.text, cx + s.labelDx, y - 1, { font: "goldFont", scale: 0.45, anchorX: 0, align: "left" }));
+      out.push(label(art, String(s.value), cx + s.valueDx, y, { font: "goldFont", scale: 0.85 }));
+      out.push(...spriteButton(art, `${s.id}:down`, cx + s.valueDx - 32, y - 2, s.arrow, { scale: 0.6, sizeMult: 2 }));
+      out.push(...spriteButton(art, `${s.id}:up`, cx + s.valueDx + 32, y - 2, s.arrow, { scale: 0.6, sizeMult: 2, flipX: true }));
+    }
     return out;
   }
 
@@ -648,6 +702,10 @@ export class OptionsScreen implements Screen {
     }
     if (id === "keys") {
       this.game.stack.push(new KeybindingsScreen(this.game));
+      return true;
+    }
+    if ((OPTION_DEAD_END_IDS as readonly string[]).includes(id)) {
+      notInPort(this.game);
       return true;
     }
     if (id === "offsetField") {
@@ -956,13 +1014,11 @@ export class VideoOptionsScreen implements Screen {
         return true;
       case "borderless":
         if (!this.fullscreen) return true;
-        this.game.say("Borderless isn't in this version yet.");
+        notInPort(this.game);
         return true;
       case "fix":
-        this.game.say("That isn't in this version yet.");
-        return true;
       case "advanced":
-        this.game.say("Advanced graphics aren't in this version yet.");
+        notInPort(this.game);
         return true;
       case "resDown":
       case "resUp": {
@@ -999,7 +1055,7 @@ export class VideoOptionsScreen implements Screen {
         return;
       }
     }
-    if (this.resolution !== this.resolutionStart) this.game.say("Window size isn't in this version yet.");
+    if (this.resolution !== this.resolutionStart) notInPort(this.game);
     this.game.stack.pop();
   }
 
@@ -1183,29 +1239,49 @@ abstract class SettingsDropDown implements Screen {
 }
 
 /**
- * The account page. Progress here is kept with the player's sign-in, so it
- * shows the game's signed-in page with Save in place of the cloud buttons.
- * [gdp AccountLayer::customSetup :409330, updatePage :409200]
+ * The account page as the game draws it for a player who isn't logged in:
+ * Log in, Help and Register. The port has no RobTop accounts, so Log in and
+ * Register say so; Help tells the player how their progress is kept here.
+ * The game's Save, Load and More only show once logged in, so they are not
+ * drawn. [2209 AccountLayer::customSetup: the title in goldFont 0.8 at
+ * cy + 87, the text bigFont 0.4 hanging 17 under it, ButtonSprites 160 wide
+ * at cy + 30, 30 - 45 and 30 - 90; updatePage]
  */
+export const ACCOUNT_LAYOUT = {
+  titleY: 87,
+  textDrop: 17,
+  /** The TextArea's first line sits on its anchor, so the two lines' middle is half a line (14) under it. [meas settings-account.png: lines at cy + 69.6 and + 55.7] */
+  textMid: -7,
+  textScale: 0.4,
+  buttonW: 160,
+  login: 30,
+  help: -15,
+  register: -60,
+} as const;
+
+/** The account page's buttons for what the port doesn't have. */
+export const ACCOUNT_DEAD_ENDS = ["login", "register"] as const;
+
 export class AccountScreen extends SettingsDropDown {
   readonly name = "account";
 
   build(view: UiViewport): Widget[] {
     const art = artOf(this.game);
+    const L = ACCOUNT_LAYOUT;
     const cx = view.width / 2;
     const cy = view.height / 2;
     const out = dropDown(art, view, "Account");
-    out.push(label(art, "Signed in", cx, cy + 87, { font: "goldFont", scale: 0.8 }));
-    out.push(label(art, "Your progress saves automatically.", cx, cy + 75, { scale: 0.4, anchorY: 1, align: "center" }));
-    out.push(textButton(art, "save", cx, cy + 30, "Save", 160));
-    out.push(textButton(art, "accountHelp", cx, cy - 15, "Help", 160));
+    out.push(label(art, "Not logged in", cx, cy + L.titleY, { font: "goldFont", scale: 0.8 }));
+    out.push(label(art, "Create an account to back up\nand load your data from the cloud", cx, cy + L.titleY - L.textDrop + L.textMid, { scale: L.textScale, align: "center" }));
+    out.push(textButton(art, "login", cx, cy + L.login, "Log in", L.buttonW));
+    out.push(textButton(art, "accountHelp", cx, cy + L.help, "Help", L.buttonW));
+    out.push(textButton(art, "register", cx, cy + L.register, "Register", L.buttonW));
     return out;
   }
 
   onPress(id: string): boolean {
-    if (id === "save") {
-      this.game.save.flush();
-      this.game.say("Saved.");
+    if ((ACCOUNT_DEAD_ENDS as readonly string[]).includes(id)) {
+      notInPort(this.game);
       return true;
     }
     if (id === "accountHelp") {

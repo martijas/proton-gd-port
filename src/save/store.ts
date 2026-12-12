@@ -103,12 +103,12 @@ function mergeSettings(raw: unknown, base: Settings): Settings {
   };
 }
 
-/** The ticked Options boxes: four-digit ids set to true, nothing else. Empty for a save from before they were kept. */
+/** The Options boxes set so far: four-digit ids to true or false. Empty for a save from before they were kept. */
 function mergeGv(raw: unknown): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   if (!isObject(raw)) return out;
   for (const [key, on] of Object.entries(raw)) {
-    if (GV_KEY.test(key) && on === true && !(key in GV_FIELDS)) out[key] = true;
+    if (GV_KEY.test(key) && typeof on === "boolean" && !(key in GV_FIELDS)) out[key] = on;
   }
   return out;
 }

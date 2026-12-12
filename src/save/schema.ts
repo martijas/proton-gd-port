@@ -104,8 +104,8 @@ export interface Settings {
   practiceButtons: { x: number; y: number; opacity: number };
   /**
    * Every other Options box, by the game variable it sets ("0052", "0172"
-   * ...): ticked is true, and a box never touched is absent, which reads as
-   * off. The boxes the port already kept a field for (GV_FIELDS) live in that
+   * ...): true or false once set, and absent for a box never touched, which
+   * reads as the game's first-load value (GV_FIRST_LOAD). The boxes the port already kept a field for (GV_FIELDS) live in that
    * field instead. Read with `gvOn`. [2209 GameSettingsLayer::valueDidChange
    * -> GameManager::setGameVariable]
    */
@@ -141,11 +141,22 @@ export const GV_FIELDS = {
   "0095": "doNot",
 } as const satisfies Record<string, keyof Settings>;
 
+/**
+ * The game variables a new save starts with ticked; every other one starts
+ * off. ("0026", Auto-Retry, is among them, but lives in its own field.)
+ * [2209 GameManager::firstLoad]
+ */
+export const GV_FIRST_LOAD: ReadonlySet<string> = new Set([
+  "0001", "0002", "0023", "0027", "0036", "0037", "0038", "0043", "0044",
+  "0046", "0117", "0118", "0121", "0158", "0184", "0200", "0202",
+]);
+
 /** Whether an Options box is ticked, by its game variable ("0052"). [2209 GameManager::getGameVariable] */
 export function gvOn(s: Settings, key: string): boolean {
   const field = (GV_FIELDS as Record<string, keyof Settings>)[key];
   if (field) return s[field] === true;
-  return s.gv?.[key] === true;
+  const set = s.gv?.[key];
+  return set === undefined ? GV_FIRST_LOAD.has(key) : set;
 }
 
 /** Ticks or unticks an Options box, by its game variable. [2209 GameManager::setGameVariable] */
@@ -156,8 +167,7 @@ export function setGv(s: Settings, key: string, on: boolean): void {
     return;
   }
   s.gv ??= {};
-  if (on) s.gv[key] = true;
-  else delete s.gv[key];
+  s.gv[key] = on;
 }
 
 /** A game variable's id as the save keeps it: four digits. */

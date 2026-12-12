@@ -135,6 +135,19 @@ export const CODE_SECRETS: readonly string[] = [
  */
 export const LEVEL_SELECT_COIN = "geometry.ach.secret04";
 
+/**
+ * What the game says about the achievements a code or a hidden coin earns,
+ * once earned and before. [2209 AchievementManager::addManualAchievements:
+ *  the achieved and unachieved descriptions]
+ */
+const FOUND = { earned: "Found the secret", unearned: "A secret is required" } as const;
+export const SECRET_DESCRIPTIONS: Readonly<Record<string, { earned: string; unearned: string }>> = {
+  ...Object.fromEntries(CODE_SECRETS.map((id) => [id, FOUND])),
+  "geometry.ach.secret06": { earned: "Stole the Vault Keepers coin", unearned: FOUND.unearned },
+  "geometry.ach.secret07": { earned: "Stole the Vault Keepers icon", unearned: FOUND.unearned },
+  [LEVEL_SELECT_COIN]: { earned: "Found the hidden coin", unearned: "A hidden treasure is required" },
+};
+
 function menuSecret(id: string): boolean {
   return Object.values(MENU_CUBE_SECRETS).includes(id) || id === NEWS_ACHIEVEMENT || CODE_SECRETS.includes(id) || id === LEVEL_SELECT_COIN;
 }
@@ -271,10 +284,13 @@ export function achievementProgress(id: string, facts: AchievementFacts, p: Prog
 
 /**
  * A sentence for an achievement, built from what is known about it. The
- * game's own titles are not in either reading of the binary.
+ * game's own titles are not in either reading of the binary. `earned` picks
+ * the game's own wording for after rather than before, where it has one.
  */
-export function describeAchievement(id: string, facts: AchievementFacts, levelName: (id: number) => string): string {
+export function describeAchievement(id: string, facts: AchievementFacts, levelName: (id: number) => string, earned = false): string {
   if (id === NEAR_MISS) return "Crash at 95% to 99% in normal mode";
+  const secret = SECRET_DESCRIPTIONS[id];
+  if (secret) return earned ? secret.earned : secret.unearned;
   for (const [cube, secret] of Object.entries(MENU_CUBE_SECRETS)) {
     if (secret === id) return `Tap cube ${cube} as it runs past on the main menu`;
   }

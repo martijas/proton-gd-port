@@ -10,19 +10,21 @@
 //  setupProgressBars, addProgressBar; InfoLayer::init, setupCommentsBrowser]
 
 import type { Game } from "../../../game/game";
-import { downloadLevel, lengthName, levelComments, OnlineError, type CommentPage, type Downloaded, type OnlineLevel } from "../../../online/api";
+import { downloadLevel, lengthName, levelComments, LIST_TYPE, OnlineError, type CommentPage, type Downloaded, type LevelComment, type OnlineLevel } from "../../../online/api";
 import { OFFLINE } from "../../../online/robtop";
 import { FRAMES } from "../../art";
-import { corners, gradient, label, listRowTint, NO_ART, popup, shade, sizeOf, spriteButton, type ArtLookup } from "../../chrome";
+import { corners, gradient, label, listRowTint, NO_ART, popup, shade, sizeOf, spriteButton, TRANSPARENT, type ArtLookup } from "../../chrome";
 import type { Tint } from "../../draw";
 import { UI_COLOURS } from "../../render";
 import type { Screen } from "../../screen";
 import { rect, type UiViewport } from "../../viewport";
 import type { Widget } from "../../widgets";
 import { ConfirmScreen, richText } from "../alert";
+import { notInPort } from "../../notInPort";
 import { IconKitScreen } from "../iconKit";
 import { openDeathTracker } from "../deathTracker";
 import {
+  AUTHOR_UNREGISTERED,
   coinOffsets,
   coinTint,
   faceWidgets,
@@ -36,6 +38,7 @@ import {
   TABLE_FILL,
 } from "./common";
 import { showInfo } from "./popups";
+import { LevelBrowserScreen } from "./browser";
 
 export type LevelTarget =
   /** A level already described by a list. */
@@ -141,11 +144,34 @@ export class OnlineLevelScreen implements Screen {
       const titleW = art.measure?.("bigFont", level.name, { scale: titleScale }).width ?? 0;
       out.push(label(art, tag, cx + titleW / 2 + 3, titleY - 0.5, { font: "goldFont", scale: 0.6, anchorX: 0 }));
     }
+    // "By" and the creator, a button to their profile when they have an
+    // account, with the "view profile" hint after it until one has been seen.
+    // [2209 LevelInfoLayer::init: "By %s" goldFont limited to 300 at 0.8, 26
+    //  under the name, a CCMenuItemSpriteExtra to onViewProfile, disabled and
+    //  0x5affff for no account; GJ_viewProfileTxt at (labelW/2 + 48, -1) from
+    //  it unless the level has over 40000 objects]
     const by = `By ${level.author || "-"}`;
-    out.push(label(art, by, cx, titleY - 26, { font: "goldFont", scale: art.fit?.("goldFont", by, 300, 0.8) ?? 0.8 }));
-    if (level.objects > 40000) {
-      const byW = art.measure?.("goldFont", by, { scale: art.fit?.("goldFont", by, 300, 0.8) ?? 0.8 }).width ?? 0;
-      out.push({ kind: "sprite", x: cx + byW / 2 + 6, y: titleY - 27, frame: "highObjectIcon_001.png", originX: 0 });
+    const byScale = art.fit?.("goldFont", by, 300, 0.8) ?? 0.8;
+    const byY = titleY - 26;
+    const byW = art.measure?.("goldFont", by, { scale: byScale }).width ?? 0;
+    out.push(label(art, by, cx, byY, { font: "goldFont", scale: byScale, tint: level.author ? undefined : AUTHOR_UNREGISTERED }));
+    if (level.author) {
+      const bh = 22 * byScale;
+      out.push({ kind: "button", id: "profile", rect: rect(cx - byW / 2, byY - bh / 2, byW, bh), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+    }
+    // A copied level has the copy mark after the name instead of the hint,
+    // and the many-objects mark 18 further on.
+    // [2209 LevelInfoLayer::init: collaborationIcon_001 anchored (0, 0.5) at
+    //  (labelW/2 + 6, -1) when the level has an original]
+    let markX = cx + byW / 2 + 6;
+    if (level.original) {
+      out.push({ kind: "sprite", x: markX, y: byY - 1, frame: "collaborationIcon_001.png", originX: 0 });
+      markX += 18;
+    }
+    if (level.objects > 40000 || level.original) {
+      if (level.objects > 40000) out.push({ kind: "sprite", x: markX, y: byY - 1, frame: "highObjectIcon_001.png", originX: 0 });
+    } else if (level.author) {
+      out.push({ kind: "sprite", x: cx + byW / 2 + 48, y: byY - 1, frame: "GJ_viewProfileTxt_001.png" });
     }
 
     // The play button, with the spinner over it until the level is here.
@@ -159,10 +185,21 @@ export class OnlineLevelScreen implements Screen {
     out.push(...this.bars(level, cx));
     out.push(...this.songWidget(level, cx, 45));
 
-    // Bottom left: the level's numbers, and the favourite heart.
+    // Bottom left: the level's numbers, the favourite heart and the level's
+    // options above them. A daily, weekly or event level has no heart.
+    // [2209 LevelInfoLayer::init: GJ_infoIcon at (left + 30, bottom + 30)
+    //  x1.2, the heart 38 right of it x1.1, GJ_optionsBtn at 0.6 at (30, 70);
+    //  the heart, folder, list and move buttons hidden when the level is a
+    //  daily]
     out.push(...spriteButton(art, "levelInfo", 30, 30, FRAMES.infoIcon, { sizeMult: 1.2 }));
-    const fav = this.game.save.isFavourite(level.id);
-    out.push(...spriteButton(art, "favourite", 68, 30, fav ? "gj_heartOn_001.png" : "gj_heartOff_001.png", { sizeMult: 1.1 }));
+    const daily = this.special !== null;
+    if (!daily) {
+      const fav = this.game.save.isFavourite(level.id);
+      out.push(...spriteButton(art, "favourite", 68, 30, fav ? "gj_heartOn_001.png" : "gj_heartOff_001.png", { sizeMult: 1.1 }));
+    }
+    out.push(...spriteButton(art, "levelOptions", 30, 70, "GJ_optionsBtn_001.png", { scale: 0.6 }));
+    if (!daily) out.push(...this.savedColumn(w));
+    out.push(...this.cloneButton(level, h));
     // Top right: the rope to the icon kit. [2209 LevelInfoLayer::init: (W-85, H-25), x1.2]
     out.push(...spriteButton(art, "garage", w - 85, h - 25 - 8, "garageRope_001.png", { sizeMult: 1.2, originY: 0.5 }));
     return out;
@@ -216,8 +253,11 @@ export class OnlineLevelScreen implements Screen {
 
   /**
    * The buttons down the right, 50 apart from the top corner: delete for a
-   * saved level, refresh, and the level's description and comments.
-   * [2209 LevelInfoLayer::init: (right - 30, top - 30), then 50 down]
+   * saved level, refresh, the level's description and comments, then its
+   * leaderboard, like, and rating its stars (unrated) and its demon (a demon).
+   * [2209 LevelInfoLayer::init: (right - 30, top - 30), then 50 down;
+   *  GJ_levelLeaderboardBtn, GJ_like2Btn, GJ_starBtn when the level has no
+   *  stars, GJ_rateDiffBtn when it is a demon]
    */
   private sideColumn(level: OnlineLevel, w: number, h: number): Widget[] {
     const art = this.art;
@@ -230,7 +270,63 @@ export class OnlineLevelScreen implements Screen {
     out.push(...spriteButton(art, "update", w - 30, y, "GJ_updateBtn_001.png", { enabled: !this.fetching }));
     y -= 50;
     out.push(...spriteButton(art, "infoLayer", w - 30, y, "GJ_infoBtn_001.png"));
+    const more: Array<[string, string]> = [
+      ["leaderboard", "GJ_levelLeaderboardBtn_001.png"],
+      ["like", "GJ_like2Btn_001.png"],
+    ];
+    if (level.stars === 0) more.push(["rateStars", "GJ_starBtn_001.png"]);
+    if (level.demon) more.push(["rateDemon", "GJ_rateDiffBtn_001.png"]);
+    for (const [id, frame] of more) {
+      y -= 50;
+      out.push(...spriteButton(art, id, w - 30, y, frame));
+    }
     return out;
+  }
+
+  /**
+   * The saved level's own buttons right of the song: add to a list, its
+   * folder with the folder's number on it, and move it to the top or the
+   * bottom of the saved levels.
+   * [2209 LevelInfoLayer::init: gj_folderBtn at 0.8 x1.2 at (W - 73, 80),
+   *  "%i" bigFont limited to 24 at 0.55 on it, 1 above its middle;
+   *  GJ_listAddBtn at 0.9 35 above it; edit_leftBtn at 0.9 x1.1 turned 90
+   *  at (W - 73, 55), and flipped and turned -90 30 under it]
+   */
+  private savedColumn(w: number): Widget[] {
+    const art = this.art;
+    const x = w - 73;
+    const out: Widget[] = [];
+    out.push(...spriteButton(art, "addToList", x, 115, "GJ_listAddBtn_001.png", { scale: 0.9 }));
+    out.push(...spriteButton(art, "folder", x, 80, "gj_folderBtn_001.png", { scale: 0.8, sizeMult: 1.2 }));
+    out.push(label(art, "0", x, 80 + 0.8, { scale: Math.min(0.55, 0.8 * 0.55) }));
+    // Turned a quarter, the arrow's box is its height across. The port turns
+    // with y up, so the game's 90 is -90 here.
+    const arrow = sizeOf(art, "edit_leftBtn_001.png", 0.9);
+    const hit = (id: string, y: number): Widget => ({
+      kind: "button",
+      id,
+      rect: rect(x - (arrow.h * 1.1) / 2, y - (arrow.w * 1.1) / 2, arrow.h * 1.1, arrow.w * 1.1),
+      label: { text: "", scale: 0 },
+      tint: TRANSPARENT,
+    });
+    out.push({ kind: "sprite", x, y: 55, frame: "edit_leftBtn_001.png", scale: 0.9, rotation: -90, pressedBy: "moveToTop" }, hit("moveToTop", 55));
+    out.push({ kind: "sprite", x, y: 25, frame: "edit_leftBtn_001.png", scale: 0.9, rotation: 90, flipY: true, pressedBy: "moveToBottom" }, hit("moveToBottom", 25));
+    return out;
+  }
+
+  /**
+   * Copying the level into the editor, on the left: free to copy shows the
+   * plain button; otherwise the locked one, which takes no press when the
+   * level can't be copied at all.
+   * [2209 LevelInfoLayer::init: at (left + 30, ((H - 51) + 92) / 2) for a
+   *  player who neither made the level nor moderates; tryCloneLevel;
+   *  GJ_duplicateBtn for password 1, GJ_duplicateLockedBtn otherwise,
+   *  enabled unless the password is 0]
+   */
+  private cloneButton(level: OnlineLevel, h: number): Widget[] {
+    const copy = level.copy ?? this.download?.info.copy ?? 0;
+    const frame = copy === 1 ? "GJ_duplicateBtn_001.png" : "GJ_duplicateLockedBtn_001.png";
+    return spriteButton(this.art, "clone", 30, (h - 51 + 92) / 2, frame, { enabled: copy !== 0 });
   }
 
   /**
@@ -354,11 +450,25 @@ export class OnlineLevelScreen implements Screen {
       case "garage":
         game.stack.push(new IconKitScreen(game));
         return true;
+      // The account, editor and server parts of the page.
+      case "profile":
+      case "leaderboard":
+      case "like":
+      case "rateStars":
+      case "rateDemon":
+      case "clone":
+      case "levelOptions":
+      case "addToList":
+      case "folder":
+      case "moveToTop":
+      case "moveToBottom":
+        notInPort(game);
+        return true;
     }
     if (!level) return false;
     switch (id) {
       case "infoLayer":
-        game.stack.push(new LevelDetailsScreen(game, level));
+        game.stack.push(new LevelDetailsScreen(game, level, () => this.levelInfoText(level)));
         return true;
       case "levelInfo":
         showInfo(game, "Level Info", this.levelInfoText(level), 300);
@@ -415,6 +525,62 @@ export class OnlineLevelScreen implements Screen {
   }
 }
 
+/**
+ * The comment order and view buttons left of the list, top down: most liked,
+ * most recent, the extended and the small view. Each is a 32-wide
+ * GJ_button_01 with its icon, at 0.7; the order in use is on GJ_button_02.
+ * [2209 InfoLayer::init: a menu at (W/2 - 195, H/2 + 145 - 110), items
+ *  aligned down with 4 between; getSpriteButton: ButtonSprite 32 x 32, the
+ *  icon offset (0, -0.5), (0, -1), (0, -1), (0, -1.5);
+ *  updateCommentModeButtons]
+ */
+export function commentModeColumn(art: ArtLookup, cx: number, cy: number, mostLiked: boolean): Widget[] {
+  const scale = 0.7;
+  const size = 32 * scale;
+  const items: Array<{ id: string; icon: string; dy: number; on: boolean }> = [
+    { id: "sortLikes", icon: FRAMES.likes, dy: -0.5, on: mostLiked },
+    { id: "sortRecent", icon: "GJ_timeIcon_001.png", dy: -1, on: !mostLiked },
+    { id: "extended", icon: "GJ_extendedIcon_001.png", dy: -1, on: false },
+    { id: "smallMode", icon: "GJ_smallModeIcon_001.png", dy: -1.5, on: false },
+  ];
+  const total = items.length * size + (items.length - 1) * 4;
+  const top = cy + 145 - 110 + total / 2;
+  const out: Widget[] = [];
+  items.forEach((it, i) => {
+    const y = top - size / 2 - i * (size + 4);
+    out.push({ kind: "button", id: it.id, rect: rect(cx - 195 - size / 2, y - size / 2, size, size), frame: it.on ? "GJ_button_02" : "GJ_button_01", label: { text: "", scale: 0 } });
+    out.push({ kind: "sprite", x: cx - 195, y: y + it.dy * scale, frame: it.icon, scale, pressedBy: it.id });
+  });
+  return out;
+}
+
+/**
+ * One comment: the name (a button to the profile), the age and best, the
+ * text, the likes as a button to like it, and the "..." for more.
+ * [2209 CommentCell::loadFromComment: the name onViewProfile; the likes
+ *  icon onLike x2; "..." bigFont at 0.4, opacity 120, onMoreOptions x1.6 at
+ *  (w - 10, h - 7) in the small cell]
+ */
+function commentRow(art: ArtLookup, c: LevelComment, i: number): Widget[] {
+  const w = COMMENTS.w;
+  const h = COMMENT_H;
+  const row: Widget[] = [{ kind: "fill", rect: rect(0, 0, w, h), frame: FRAMES.white, tint: listRowTint(i) }];
+  const name = c.author || "-";
+  row.push(label(art, name, 6, h - 9, { font: "goldFont", scale: 0.45, anchorX: 0 }));
+  if (c.author) {
+    const nw = art.measure?.("goldFont", name, { scale: 0.45 }).width ?? 40;
+    row.push({ kind: "button", id: `cprofile:${i}`, rect: rect(6, h - 16, nw, 14), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+  }
+  const pct = c.percent > 0 ? `${c.percent}%` : "";
+  row.push(label(art, `${c.age}${pct ? `  ${pct}` : ""}`, w - 22, h - 9, { font: "chatFont", scale: 0.45, anchorX: 1, tint: { r: 230, g: 200, b: 160 } }));
+  row.push(label(art, "...", w - 10, h - 7, { scale: 0.4, alpha: 120 / 255 }));
+  row.push({ kind: "button", id: `cmore:${i}`, rect: rect(w - 18, h - 13, 16, 12), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+  row.push(label(art, c.text, 6, 10, { font: "chatFont", scale: art.fit?.("chatFont", c.text, w - 60, 0.55) ?? 0.55, anchorX: 0 }));
+  row.push(...spriteButton(art, `clike:${i}`, w - 40, 10, c.likes < 0 ? FRAMES.dislikes : FRAMES.likes, { scale: 0.4, sizeMult: 2 }));
+  row.push(label(art, String(c.likes), w - 32, 10, { scale: 0.3, anchorX: 0 }));
+  return row;
+}
+
 /** A comment row's height. [2209 CustomListView::getCellHeight: 7, the small comment cell, 36] */
 const COMMENT_H = 36;
 /** The comment list. [2209 InfoLayer::setupCommentsBrowser: 340 wide, 53 under the middle] */
@@ -444,6 +610,8 @@ export class LevelDetailsScreen implements Screen {
   constructor(
     private readonly game: Game,
     private readonly level: OnlineLevel,
+    /** The level's numbers for the info button, as the level page shows them. */
+    private readonly infoText?: () => string,
   ) {}
 
   enter(): void {
@@ -481,8 +649,35 @@ export class LevelDetailsScreen implements Screen {
     const level = this.level;
     const nameY = cy + 145 - 20;
     out.push(label(art, level.name, cx, nameY, { scale: art.fit?.("bigFont", level.name, 300, 1) ?? 1 }));
+    // "By" and the creator, a button to their profile. [2209 InfoLayer::init: onMore]
     const by = `By ${level.author || "-"}`;
-    out.push(label(art, by, cx, nameY - 26, { font: "goldFont", scale: art.fit?.("goldFont", by, 300, 0.8) ?? 0.8 }));
+    const byScale = art.fit?.("goldFont", by, 300, 0.8) ?? 0.8;
+    out.push(label(art, by, cx, nameY - 26, { font: "goldFont", scale: byScale, tint: level.author ? undefined : AUTHOR_UNREGISTERED }));
+    const byW = art.measure?.("goldFont", by, { scale: byScale }).width ?? 100;
+    if (level.author) {
+      out.push({ kind: "button", id: "profile", rect: rect(cx - byW / 2, nameY - 26 - 11 * byScale, byW, 22 * byScale), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+    }
+    // A copied level's "Original", 70 right of the name's end, opens the
+    // level it was copied from.
+    // [2209 InfoLayer::init: ButtonSprite "Original" bigFont 0.45, GJ_button_01,
+    //  25 high, at 0.8, x1.2, at the "By" label + (its width / 2 + 70, 0);
+    //  onOriginal searches the original's id]
+    if (level.original) {
+      const textW = art.measure?.("bigFont", "Original", { scale: 0.45 }).width ?? 60;
+      const bw = (textW + 8) * 0.8;
+      const bh = 25 * 0.8;
+      const ox = cx + byW / 2 + 70;
+      const oy = nameY - 26;
+      out.push({ kind: "button", id: "original", rect: rect(ox - bw / 2, oy - bh / 2, bw, bh), frame: FRAMES.button, label: { text: "Original", scale: 0.45 * 0.8 } });
+    }
+    // The level's numbers top right, posting a comment bottom right and
+    // reporting the level bottom left.
+    // [2209 InfoLayer::init: GJ_infoIcon x2 at (W/2 + 220 - 17, H/2 + 145 - 17);
+    //  GJ_chatBtn x1.5 at (W/2 + 220 - 10, H/2 - 145 + 10); GJ_reportBtn x1.5
+    //  at (W/2 - 220 + 10, H/2 - 145 + 10)]
+    out.push(...spriteButton(art, "levelInfo", cx + 220 - 17, cy + 145 - 17, FRAMES.infoIcon, { sizeMult: 2 }));
+    out.push(...spriteButton(art, "comment", cx + 220 - 10, cy - 145 + 10, "GJ_chatBtn_001.png", { sizeMult: 1.5 }));
+    out.push(...spriteButton(art, "report", cx - 220 + 10, cy - 145 + 10, "GJ_reportBtn_001.png", { sizeMult: 1.5 }));
     out.push({ kind: "panel", rect: rect(cx - 170, cy + 52 - 27.5, 340, 55), frame: FRAMES.squareTight, tint: { r: 0, g: 0, b: 0 }, alpha: 0.4 });
     const desc = level.description || "(No description provided)";
     out.push(label(art, desc, cx, cy + 52, { font: "chatFont", scale: 0.8, maxWidth: 324.5 / 0.8, align: "center" }));
@@ -492,16 +687,7 @@ export class LevelDetailsScreen implements Screen {
     out.push({ kind: "fill", rect: list, frame: FRAMES.white, tint: TABLE_FILL });
     const comments = this.result?.comments ?? [];
     if (comments.length > 0 && !this.loading) {
-      const rows = comments.map((c, i): Widget[] => {
-        const row: Widget[] = [{ kind: "fill", rect: rect(0, 0, COMMENTS.w, COMMENT_H), frame: FRAMES.white, tint: listRowTint(i) }];
-        row.push(label(art, c.author || "-", 6, COMMENT_H - 9, { font: "goldFont", scale: 0.45, anchorX: 0 }));
-        const pct = c.percent > 0 ? `${c.percent}%` : "";
-        row.push(label(art, `${c.age}${pct ? `  ${pct}` : ""}`, COMMENTS.w - 6, COMMENT_H - 9, { font: "chatFont", scale: 0.45, anchorX: 1, tint: { r: 230, g: 200, b: 160 } }));
-        row.push(label(art, c.text, 6, 10, { font: "chatFont", scale: art.fit?.("chatFont", c.text, COMMENTS.w - 60, 0.55) ?? 0.55, anchorX: 0 }));
-        row.push({ kind: "sprite", x: COMMENTS.w - 40, y: 10, frame: c.likes < 0 ? FRAMES.dislikes : FRAMES.likes, scale: 0.4 });
-        row.push(label(art, String(c.likes), COMMENTS.w - 32, 10, { scale: 0.3, anchorX: 0 }));
-        return row;
-      });
+      const rows = comments.map((c, i): Widget[] => commentRow(art, c, i));
       out.push({ kind: "list", id: "comments", rect: list, rowSize: COMMENT_H, rows, scroll: this.scroll });
     }
     // [2209 InfoLayer::init: "No comments" or "No Internet connection!" in
@@ -524,18 +710,39 @@ export class LevelDetailsScreen implements Screen {
         out.push(label(art, count, view.width - 7, view.height - 2, { font: "goldFont", scale: 0.4, anchorX: 1, anchorY: 1 }));
       }
     }
-    // Sort: most liked, or most recent.
-    const off: Tint = { r: 125, g: 125, b: 125 };
-    out.push(...spriteButton(art, "sortLikes", cx + 195, cy + 70, FRAMES.likes, { scale: 0.7, sizeMult: 1.5, tint: this.mostLiked ? undefined : off }));
-    out.push(...spriteButton(art, "sortRecent", cx + 195, cy + 38, FRAMES.length, { scale: 0.7, sizeMult: 1.5, tint: this.mostLiked ? off : undefined }));
+    out.push(...commentModeColumn(art, cx, cy, this.mostLiked));
     return out;
   }
 
   onPress(id: string): boolean {
+    if (/^c(profile|like|more):/.test(id)) {
+      notInPort(this.game);
+      return true;
+    }
     switch (id) {
       case "close":
         this.game.stack.pop();
         return true;
+      case "levelInfo":
+        if (this.infoText) showInfo(this.game, "Level Info", this.infoText(), 300);
+        else notInPort(this.game);
+        return true;
+      case "profile":
+      case "comment":
+      case "report":
+      case "extended":
+      case "smallMode":
+        notInPort(this.game);
+        return true;
+      case "original": {
+        // [2209 InfoLayer::onOriginal: a search for the original's id]
+        const original = this.level.original;
+        if (original) {
+          this.game.audio.ui("play");
+          this.game.stack.push(new LevelBrowserScreen(this.game, "Online Levels", { kind: "query", query: { type: LIST_TYPE.search, str: String(original) } }));
+        }
+        return true;
+      }
       case "refreshComments":
         if (!this.loading) this.load();
         return true;

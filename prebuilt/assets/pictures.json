@@ -24,6 +24,54 @@
    "w": 26,
    "h": 32,
    "pxPerUnit": 2
+  },
+  "RobTopLogoBig_001": {
+   "image": "pictures/RobTopLogoBig_001.png",
+   "w": 292,
+   "h": 103,
+   "pxPerUnit": 2
+  },
+  "fmodLogo": {
+   "image": "pictures/fmodLogo.png",
+   "w": 180,
+   "h": 48,
+   "pxPerUnit": 2
+  },
+  "shopRope_001": {
+   "image": "pictures/shopRope_001.png",
+   "w": 144,
+   "h": 226,
+   "pxPerUnit": 2
+  },
+  "GJ_levelLeaderboardBtn_001": {
+   "image": "pictures/GJ_levelLeaderboardBtn_001.png",
+   "w": 92,
+   "h": 93,
+   "pxPerUnit": 2
+  },
+  "GJ_newBtn_001": {
+   "image": "pictures/GJ_newBtn_001.png",
+   "w": 107,
+   "h": 108,
+   "pxPerUnit": 2
+  },
+  "GJ_viewListsBtn_001": {
+   "image": "pictures/GJ_viewListsBtn_001.png",
+   "w": 92,
+   "h": 92,
+   "pxPerUnit": 2
+  },
+  "gj_folderBtn_001": {
+   "image": "pictures/gj_folderBtn_001.png",
+   "w": 69,
+   "h": 55,
+   "pxPerUnit": 2
+  },
+  "threadBtn_selectAll_001": {
+   "image": "pictures/threadBtn_selectAll_001.png",
+   "w": 57,
+   "h": 54,
+   "pxPerUnit": 2
   }
  }
 }

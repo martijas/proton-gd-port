@@ -28,6 +28,7 @@ import { clock, label, NO_ART, sizeOf, spriteButton, TRANSPARENT, type ArtLookup
 import type { Tint } from "../draw";
 import { NewBestPopup, OrbReward } from "../newBest";
 import { notInPort } from "../notInPort";
+import { picture, type Picture } from "../pictures";
 import { trackCompletion, trackDeath, trackPause } from "../../deathTracker/play";
 import { deathMarkerWidgets } from "../../render/deathMarkers";
 import { UI_COLOURS } from "../render";
@@ -277,6 +278,42 @@ export function pauseCoinBadge(o: { official: boolean; verified: boolean; taken:
 export function rewardColumn(count: number): { offset: number; step: number } {
   if (count >= 3) return { offset: 16, step: -34 };
   return { offset: count === 2 ? 5 : 0, step: -38 };
+}
+
+/**
+ * The end screen's corner buttons: the death tracker's skull top left for a
+ * classic level, and the level leaderboard's cup top right for a level from
+ * the servers (not the game's own, nor the editor's).
+ * [2209 EndLevelLayer::customSetup: GJ_levelLeaderboardBtn_001 at (178, 115)
+ *  from the layer's centre, classic when the level type is neither 1 nor 2,
+ *  platformer when it is not 1; sideBtn_death_001 classic only]
+ */
+export function endCornerButtons(o: { platformer: boolean; online: boolean }): { deathTracker: boolean; leaderboard: boolean } {
+  return { deathTracker: !o.platformer, leaderboard: o.online };
+}
+
+/** The leaderboard's cup: too big for the interface page, so a loose picture. [tools/assets/pictures.ts] */
+export const LEADERBOARD_PICTURE = "GJ_levelLeaderboardBtn_001";
+
+/**
+ * The cup's frame is trimmed: its untrimmed size is 46 x 47.5 and the picture
+ * sits half a unit under that box's middle. [GJ_GameSheet03-hd.plist:
+ * spriteSize {92,93}, spriteSourceSize {92,95}, spriteOffset {0,-1}]
+ */
+const LEADERBOARD_FRAME = { w: 46, h: 47.5, offsetY: -0.5 };
+
+/**
+ * A loose picture as a button, pressed over its untrimmed size and growing
+ * while held like every button in the game; drawn once it has loaded.
+ */
+function pictureButton(id: string, pic: Picture | null, x: number, y: number, frame: { w: number; h: number; offsetY: number }): Widget[] {
+  const out: Widget[] = [];
+  if (pic) {
+    const py = y + frame.offsetY;
+    out.push({ kind: "image", rect: rect(x - pic.w / 2, py - pic.h / 2, pic.w, pic.h), image: pic.image, pressedBy: id });
+  }
+  out.push({ kind: "button", id, rect: rect(x - frame.w / 2, y - frame.h / 2, frame.w, frame.h), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+  return out;
 }
 
 /** The coins' gap on the end screen. [2209 EndLevelLayer::customSetup] */
@@ -1506,7 +1543,10 @@ export class CompleteScreen implements Screen {
     // The death tracker's skull, top left, for a classic level.
     // Its menu is a child of the layer, so it rests 5 up with the rest.
     // [2209 EndLevelLayer::customSetup: sideBtn_death_001 opposite the leaderboard (178, 115 from the layer's centre)]
-    if (!platformer) out.push(...spriteButton(art, "endDeathTracker", cx - 178, cy + 115, FRAMES.sideDeath));
+    // The level leaderboard's cup, top right, for a level from the servers.
+    const corners = endCornerButtons({ platformer, online: !!run?.online });
+    if (corners.deathTracker) out.push(...spriteButton(art, "endDeathTracker", cx - 178, cy + 115, FRAMES.sideDeath));
+    if (corners.leaderboard) out.push(...pictureButton("endLeaderboard", picture(LEADERBOARD_PICTURE), cx + 178, cy + 115, LEADERBOARD_FRAME));
     return out;
   }
 
@@ -1591,6 +1631,11 @@ export class CompleteScreen implements Screen {
     if (id === "endDeathTracker") {
       // [2209 EndLevelLayer::onDeathTracker]
       (PAUSE_SIDE_HOOKS.deathTracker ?? notInPort)(this.game);
+      return true;
+    }
+    if (id === "endLeaderboard") {
+      // The level's leaderboard needs a RobTop account. [2209 EndLevelLayer::onLevelLeaderboard]
+      notInPort(this.game);
       return true;
     }
     if (id === "again") {

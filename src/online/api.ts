@@ -38,6 +38,17 @@ export interface OnlineLevel {
   objects: number;
   version: number;
   song: OnlineSong;
+  /**
+   * Whether it can be copied, from a download (lists don't say): 0 no, 1 free
+   * to copy, 2 behind a passcode. [2209 LevelInfoLayer::init: password 1 shows
+   *  GJ_duplicateBtn, anything else the locked one, enabled unless 0]
+   */
+  copy?: 0 | 1 | 2;
+  /**
+   * The level this one was copied from, when it isn't its own original.
+   * [2209 GJGameLevel::m_originalLevel, key 30; InfoLayer::init "Original"]
+   */
+  original?: number;
 }
 
 export interface LevelPage {

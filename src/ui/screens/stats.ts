@@ -195,7 +195,7 @@ export class AchievementsScreen implements Screen {
         id: a.id,
         done,
         progress: achievementProgress(a.id, a, p) ?? 0,
-        text: describeAchievement(a.id, a, (id) => this.game.levelName(id)),
+        text: describeAchievement(a.id, a, (id) => this.game.levelName(id), done === true),
         reward: a.reward,
       });
     }

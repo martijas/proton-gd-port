@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { GameOptionsScreen, LinkListScreen, OPTIONS_TABS, optionPages, optionPosition, OptionsScreen, SUPPORT_LINKS, TUTORIAL_PAGES, TutorialScreen, VideoOptionsScreen } from "../src/ui/screens/settings";
 import { defaultSave, gvOn, type SaveV1 } from "../src/save/schema";
+import { NOT_IN_PORT } from "../src/ui/notInPort";
 import type { Screen } from "../src/ui/screen";
 import { viewportFor } from "../src/ui/viewport";
 import type { Widget } from "../src/ui/widgets";
@@ -161,7 +162,7 @@ test("graphics shows the window size and the quality, and says what it cannot ch
   assert.ok(page.some((t) => /^\d+x\d+$/.test(t)), "a window size is shown");
 
   screen.onPress("advanced");
-  assert.deepEqual(said, ["Advanced graphics aren't in this version yet."]);
+  assert.deepEqual(said, [NOT_IN_PORT]);
   screen.onPress("qualityUp");
   const after = texts(screen.build(viewportFor(752, 418)));
   assert.ok(after.includes("Auto"), "the arrows step Auto, Low, Medium, High");

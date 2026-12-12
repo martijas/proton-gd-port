@@ -11,7 +11,7 @@ import { faceFrame, lengthName, type OnlineLevel } from "../../../online/api";
 import { awardedOrbs, baseOrbs } from "../../../game/orbs";
 import type { LevelProgress } from "../../../save/schema";
 import { FRAMES } from "../../art";
-import { label, listRowTint, sizeOf, spriteButton, tableRect, TABLE, type ArtLookup } from "../../chrome";
+import { label, listRowTint, sizeOf, spriteButton, tableRect, TABLE, TRANSPARENT, type ArtLookup } from "../../chrome";
 import type { Tint } from "../../draw";
 import { rect, type Rect, type UiViewport } from "../../viewport";
 import type { Widget } from "../../widgets";
@@ -134,6 +134,17 @@ function faceColumn(art: ArtLookup, level: OnlineLevel, progress: LevelProgress,
 }
 
 /**
+ * The invisible button over a creator's gold name, left-aligned at (x, y):
+ * the game makes the label itself the button. [2209 LevelCell::loadCustomLevelCell,
+ *  LevelListCell::loadFromList: CCMenuItemSpriteExtra over "By %s"]
+ */
+export function profileHit(art: ArtLookup, id: string, text: string, x: number, y: number, scale: number): Widget {
+  const w = art.measure?.("goldFont", text, { scale }).width ?? 100;
+  const h = 26 * scale;
+  return { kind: "button", id, rect: rect(x, y - h / 2, w, h), label: { text: "", scale: 0 }, tint: TRANSPARENT };
+}
+
+/**
  * One level in a list, laid out at the origin of a row `width` wide. Only View
  * and the author's name take a tap, so a drag that starts on a row scrolls.
  * [2209 LevelCell::loadCustomLevelCell, normal mode]
@@ -156,10 +167,12 @@ export function levelRow(art: ArtLookup, level: OnlineLevel, width: number, inde
     out.push(label(art, `${Math.floor(progress.best)}%`, afterX, nameY - 1, { font: "goldFont", scale: 0.6, anchorX: 0 }));
   }
 
-  // "By" and the author, a button that would open their profile.
+  // "By" and the author, a button to their profile when they have an account.
+  // [2209 LevelCell::loadCustomLevelCell: onViewProfile, disabled for no account]
   const by = `By ${level.author || "-"}`;
   const byScale = art.fit?.("goldFont", by, 140, 0.7) ?? 0.7;
   out.push(label(art, by, nameX + 2, nameY - 22, { font: "goldFont", scale: byScale, anchorX: 0, tint: level.author ? undefined : AUTHOR_UNREGISTERED }));
+  if (level.author) out.push(profileHit(art, `profile:${level.id}`, by, nameX + 2, nameY - 22, byScale));
 
   // The song, with the NCS badge before it.
   let songX = nameX + 2;

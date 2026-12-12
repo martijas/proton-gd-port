@@ -140,7 +140,14 @@ export function levelFrom(k: Map<string, string>, authors: Map<number, string>, 
     objects: int(k.get("45")),
     version: int(k.get("5")),
     song: songFrom(k, songs),
+    ...originalOf(k),
   };
+}
+
+/** Key 30, the level this one was copied from; left out when there is none. */
+function originalOf(k: Map<string, string>): { original?: number } {
+  const original = int(k.get("30"));
+  return original > 0 && original !== int(k.get("1")) ? { original } : {};
 }
 
 /** `1~|~id~|~2~|~name~|~…`, joined by `~:~`. */
@@ -370,7 +377,21 @@ export async function downloadLevel(id: number): Promise<RawDownload | null> {
   }
   const authorName = await authorFor(int(k.get("6")), printable(k.get("2") ?? "", 40));
   const authors = new Map<number, string>([[int(k.get("6")), authorName]]);
-  return { level: levelFrom(k, authors, songs), data, capacity: k.get("36") ?? "" };
+  return { level: { ...levelFrom(k, authors, songs), copy: copyKind(k.get("27")) }, data, capacity: k.get("36") ?? "" };
+}
+
+/**
+ * Key 27, the copy passcode, base64 of the digits XORed with "26364": 0 for
+ * none, 1 for free to copy, anything else a passcode. [2209 GJGameLevel::m_password]
+ */
+export function copyKind(v: string | undefined): 0 | 1 | 2 {
+  if (!v || v === "0") return 0;
+  const key = "26364";
+  const raw = base64Text(v);
+  const text = Array.from(raw, (c, i) => String.fromCharCode(c.charCodeAt(0) ^ key.charCodeAt(i % key.length))).join("");
+  const n = /^\d+$/.test(text) ? parseInt(text, 10) : 0;
+  if (n === 0) return 0;
+  return n === 1 ? 1 : 2;
 }
 
 /**
