@@ -4473,6 +4473,16 @@ export class SimImpl implements Sim, PlayerWorld {
     this.practice = on;
   }
 
+  objectDestroyed(index: number): boolean {
+    const o = this.objs;
+    if (index < 0 || index >= o.n) return false;
+    const slot = o.slot[index];
+    if (slot < 0) return false;
+    const s = this.objState[slot];
+    if ((s & ST_DESTROYED) !== 0) return true;
+    return o.kind[index] === K_COLLECTIBLE && (s & ST_ACT_P1) !== 0;
+  }
+
   coinsTaken(): number[] {
     const out: number[] = [];
     for (const i of this.secretCoins) {

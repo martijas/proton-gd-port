@@ -1055,6 +1055,7 @@ export interface TriggerSnapshot {
   groupM: Float64Array;
   groupSpin: Float64Array;
   groupScale: Float64Array;
+  poseScale: Float64Array;
   groupAlpha: Float32Array;
   groupEnabled: Int8Array;
   fired: Uint8Array;
@@ -1113,6 +1114,8 @@ export class TriggerRuntime {
   private groupM: Float64Array;
   private groupSpin: Float64Array;
   private groupScale: Float64Array;
+  /** groupScale as the sprites take it in place: see scaleGroup's Only Move. */
+  private poseScale: Float64Array;
   private groupAlpha: Float32Array;
   private groupEnabled: Int8Array;
   private fired: Uint8Array;
@@ -1410,6 +1413,7 @@ export class TriggerRuntime {
     this.groupM = new Float64Array(g * M);
     this.groupSpin = new Float64Array(g);
     this.groupScale = new Float64Array(g * 2);
+    this.poseScale = new Float64Array(g * 2);
     this.groupAlpha = new Float32Array(g);
     this.groupEnabled = new Int8Array(g);
     this.visuals = opts.visuals !== false;
@@ -1540,6 +1544,8 @@ export class TriggerRuntime {
       this.groupM[i * M + 5] = 0;
       this.groupScale[i * 2] = 1;
       this.groupScale[i * 2 + 1] = 1;
+      this.poseScale[i * 2] = 1;
+      this.poseScale[i * 2 + 1] = 1;
       this.groupAlpha[i] = 1;
       this.groupEnabled[i] = 1;
     }
@@ -1552,6 +1558,7 @@ export class TriggerRuntime {
     this.groupM = this.groupM.slice();
     this.groupSpin = this.groupSpin.slice();
     this.groupScale = this.groupScale.slice();
+    this.poseScale = this.poseScale.slice();
     this.groupAlpha = this.groupAlpha.slice();
     this.groupEnabled = this.groupEnabled.slice();
     this.fired = this.fired.slice();
@@ -1591,6 +1598,7 @@ export class TriggerRuntime {
       groupM: this.groupM,
       groupSpin: this.groupSpin,
       groupScale: this.groupScale,
+      poseScale: this.poseScale,
       groupAlpha: this.groupAlpha,
       groupEnabled: this.groupEnabled,
       fired: this.fired,
@@ -1662,6 +1670,7 @@ export class TriggerRuntime {
     this.groupM = s.groupM;
     this.groupSpin = s.groupSpin;
     this.groupScale = s.groupScale;
+    this.poseScale = s.poseScale;
     this.groupAlpha = s.groupAlpha;
     this.groupEnabled = s.groupEnabled;
     this.fired = s.fired;
@@ -1777,6 +1786,34 @@ export class TriggerRuntime {
 
   groupScaleOf(group: number, axis: 0 | 1): number {
     return group >= 0 && group < this.index.groupCount ? this.groupScale[group * 2 + axis] : 1;
+  }
+
+  /**
+   * The turn (degrees clockwise) and the x and y scale an object's groups
+   * have given it, into `out` [0..2]: what the game's processRotationActions
+   * and processTransformActions add to each object's own rotation and scale.
+   * A Rotate or Scale trigger with no centre object turns or scales each
+   * object where it stands, which moves nothing and so leaves objectTransform's
+   * affine as it was; the draw list puts this on the sprites then. An object
+   * that keeps its angle (fixedAngle) gets no turn. False when there is none.
+   * [gdp GJBaseGameLayer::processRotationActions :439948-440032 (no main
+   *  object: the objects only spin), processTransformActions :440221,
+   *  :440265-440490 (updateCustomScaleX/Y on each object)]
+   */
+  groupPose(objectIndex: number, out: Float64Array): boolean {
+    out[0] = 0;
+    out[1] = 1;
+    out[2] = 1;
+    const o = this.level.objects[objectIndex];
+    if (!o || o.groups.length === 0 || !this.motion) return false;
+    const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
+    for (const g of o.groups) {
+      if (!this.movedGroups.has(g)) continue;
+      if (turns) out[0] += this.groupSpin[g];
+      out[1] *= this.poseScale[g * 2];
+      out[2] *= this.poseScale[g * 2 + 1];
+    }
+    return out[0] !== 0 || out[1] !== 1 || out[2] !== 1;
   }
 
   groupAlphaOf(group: number): number {
@@ -2734,7 +2771,7 @@ export class TriggerRuntime {
         const sy = (c.scaleY - 1) * now + 1;
         const psx = (c.scaleX - 1) * prev + 1;
         const psy = (c.scaleY - 1) * prev + 1;
-        this.scaleGroup(c.group, c.centre, safeRatio(sx, psx), safeRatio(sy, psy));
+        this.scaleGroup(c.group, c.centre, safeRatio(sx, psx), safeRatio(sy, psy), 0, c.onlyMove);
         break;
       }
       case "alpha": {
@@ -3081,7 +3118,7 @@ export class TriggerRuntime {
    * the game gets by decomposing each object's scale/rotation/skew.
    * [gdp processTransformActions :440221, :440265-440490]
    */
-  private scaleGroup(group: number, centre: number, sx: number, sy: number, along = 0): void {
+  private scaleGroup(group: number, centre: number, sx: number, sy: number, along = 0, onlyMove = false): void {
     if (group <= 0 || group >= this.index.groupCount) return;
     if (sx === 1 && sy === 1) return;
     if (along !== 0) {
@@ -3096,6 +3133,14 @@ export class TriggerRuntime {
     this.groupScale[group * 2] *= sx;
     this.groupScale[group * 2 + 1] *= sy;
     const pivot = this.mainObject(centre);
+    // Only Move with no centre object scales nothing in place (and carries
+    // nothing), so the sprites keep their size. groupScale, which the sim's
+    // hitboxes read, is left as it was. [gdp processTransformActions
+    //  :440482 (`else if ( !v94 && !v30 )`)]
+    if (!(onlyMove && pivot < 0)) {
+      this.poseScale[group * 2] *= sx;
+      this.poseScale[group * 2 + 1] *= sy;
+    }
     if (pivot >= 0) {
       const o = this.pivotAt(pivot);
       const at = group * M;
@@ -4619,6 +4664,7 @@ export class TriggerRuntime {
     if (flag(spec, 154)) sy = 1 / sy;
     c.scaleX = sx;
     c.scaleY = sy;
+    c.onlyMove = flag(spec, 133);
     if (sx === 1 && sy === 1) return;
     this.fork();
     this.commands = [...this.commands, c];

@@ -47,6 +47,13 @@ export interface Command {
   appliedAngle: number;
   /** Rotate: leave the objects' own rotation alone and only orbit them. */
   lockRotation: boolean;
+  /**
+   * Scale: Only Move (key 133). The objects are only carried about the
+   * centre, never scaled, so with no centre nothing happens.
+   * [gdp TransformTriggerGameObject::customObjectSetup :303268-303271 (+1652);
+   *  processTransformActions :440246 (v94), :440455-440482]
+   */
+  onlyMove: boolean;
   /** Scale targets, reached at progress 1. */
   scaleX: number;
   scaleY: number;
@@ -129,6 +136,7 @@ export function newCommand(kind: CommandKind, group: number): Command {
     angle: 0,
     appliedAngle: 0,
     lockRotation: false,
+    onlyMove: false,
     scaleX: 1,
     scaleY: 1,
     appliedScaleX: 0,

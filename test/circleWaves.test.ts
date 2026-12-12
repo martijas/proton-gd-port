@@ -706,7 +706,7 @@ test("the circles' runs go among the batches and the particle systems' by z, a t
   const sprites = runsOf([-20, 2], [2, 2]);
   sprites.layerRuns[4] = 2;
   const calls: string[] = [];
-  const collect = (buffer: 0 | 1 | 2, count: number, start: number): void => {
+  const collect = (buffer: 0 | 1 | 2 | 3, count: number, start: number): void => {
     calls.push(`${buffer} ${start}+${count}`);
   };
   drawLayerRuns(sprites, particles, 4, collect, undefined, circles);

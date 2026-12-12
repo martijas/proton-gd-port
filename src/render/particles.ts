@@ -1015,6 +1015,11 @@ interface Placed {
   builtIn: { p: BuiltInParticle; record: ObjectRecord } | null;
   /** A one-shot system a Spawn Particle trigger made: it stays where it was put and goes once it is empty. */
   spawned?: boolean;
+  /**
+   * A one-shot system from one of the game's effect files (spawnEffect): as
+   * `spawned`, but with no object whose opacity it wears.
+   */
+  effect?: boolean;
 }
 
 /** A Spawn Particle trigger's system, waiting for the next update to start it. */
@@ -1296,6 +1301,53 @@ export class ParticleField {
     this.pending.push({ object, x, y, rotation, scaleX, scaleY });
   }
 
+  /**
+   * One of the game's effect files spawned once where something happened,
+   * as GJBaseGameLayer::spawnParticle makes one: grouped (position type 2),
+   * removed once it is empty, a child of the object layer at `z`. `colours`
+   * replaces its start and end colours (setStartColor / setEndColor), and
+   * `scale` is loadScaledDefaults's factor. `object` is what it was spawned
+   * for; it draws with the systems at its z after those there before it.
+   * The caller asks Low Detail Mode first: spawnParticle makes nothing
+   * under it.
+   * [gdp GJBaseGameLayer::spawnParticle :431511-431528 (null under +669;
+   *  setPositionType 2, setAutoRemoveOnFinish, addChild to +2508 at z);
+   *  CCParticleSystem::loadScaledDefaults :846625-846642]
+   */
+  spawnEffect(
+    object: LevelObject,
+    def: ParticleDef,
+    quad: BakedQuad,
+    x: number,
+    y: number,
+    z = 0,
+    colours: { start: readonly number[]; end: readonly number[] } | null = null,
+    scale = 1,
+  ): void {
+    const emitter = new ParticleEmitter({ ...def, positionType: 2, duration: Math.max(def.duration, 0) }, x, y, 0x20000 + this.spawnSeed++);
+    if (colours) emitter.setColours(colours.start, colours.end);
+    emitter.restart();
+    emitter.follow(x, y, 0, 1, 1, false);
+    if (scale !== 1) emitter.rescale(scale);
+    this.spawned.push({
+      object,
+      emitter,
+      quad,
+      z,
+      layer: slotOfZ(z),
+      // After every system already at its z: cocos breaks a tie by arrival.
+      order: 0x7fffffff,
+      claimed: true,
+      animations: 0,
+      seenScaleX: 1,
+      seenScaleY: 1,
+      builtIn: null,
+      spawned: true,
+      effect: true,
+    });
+    this.reorder();
+  }
+
   private startSpawned(r: SpawnRequest, scene: ParticleScene): void {
     let found = this.spawnDefs.get(r.object.index);
     if (found === undefined) {
@@ -1390,7 +1442,7 @@ export class ParticleField {
     for (const e of this.drawOrder) {
       const emitter = e.emitter;
       if (e.spawned) {
-        customOpacity(e.object, emitter, scene);
+        if (!e.effect) customOpacity(e.object, emitter, scene);
         budget = emitter.step(dt, budget);
         if (!emitter.running && emitter.count === 0) {
           spent = true;

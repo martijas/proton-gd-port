@@ -53,6 +53,9 @@ import { GhostTrail, type GhostPlayer } from "./ghostTrail";
 import { SpiderDashes } from "./spiderDash";
 import { SpiderJumpLooks } from "./playerFlash";
 import { SwingFires } from "./swingFire";
+import { PickupAnims, pickupCopy, type PickupObject } from "./pickupAnims";
+import { objectFlag, OBJECT_KEY } from "../level/decode";
+import type { ParticleDef, BakedQuad } from "./particles";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { fetchAsset } from "../assets/paths";
 import type { ParticleFile } from "../assets/miscTypes";
@@ -131,6 +134,16 @@ export class Scene {
   readonly ghosts = new GhostTrail();
   /** The gusts the spider leaves when it jumps (spiderDash.ts). */
   private readonly spiderDashes = new SpiderDashes();
+  /** The copies a destroyed pickup leaves where it was (pickupAnims.ts). */
+  private readonly pickups = new PickupAnims();
+  /** The sim tick whose collect and break events were last looked at. */
+  private destroyTick = -1;
+  /**
+   * Whether the run's level already owned the coin with this number (key 12)
+   * before this run, which gives its pickup the dull look; none known, none
+   * owned. [gdp GJBaseGameLayer::hasUniqueCoin :420798-420863]
+   */
+  coinOwned: ((coin: number) => boolean) | null = null;
   /** The white flash and the spider's pop a spider jump gives the player (playerFlash.ts). */
   private readonly spiderLooks = new SpiderJumpLooks();
   /** The swing's thrusters, one set per player (swingFire.ts). */
@@ -475,9 +488,17 @@ export class Scene {
     this.waves.clear();
     this.spiderDashes.clear();
     this.spiderLooks.clear();
+    this.pickups.clear();
+    this.destroyTick = sim ? sim.tick : -1;
     this.restartSwingFires();
     this.live = sim
-      ? { colors: sim.triggers.colors, triggers: sim.triggers, playerDead: () => sim.state.dead, pulse: () => this.pulse }
+      ? {
+          colors: sim.triggers.colors,
+          triggers: sim.triggers,
+          playerDead: () => sim.state.dead,
+          pulse: () => this.pulse,
+          destroyed: (o) => sim.objectDestroyed(o),
+        }
       : null;
     if (sim) this.colors = sim.triggers.colors;
   }
@@ -567,6 +588,8 @@ export class Scene {
   async setLevel(level: Level, render: (id: number) => ObjectRecord | undefined, atlas: AtlasSet, sim?: Sim | null): Promise<DrawListStats> {
     const started = performance.now();
     this.level = level;
+    this.pickups.forgetLevel();
+    this.effectSystems.clear();
     this.useSim(sim ?? null);
     // A new level builds its players afresh, and their bands' blend with them.
     this.streakBlend = null;
@@ -720,6 +743,7 @@ export class Scene {
       }
     }
     this.spawnCompleteWaves(sim);
+    this.spawnDestroyEffects(sim);
     this.spawnTriggerParticles(sim);
     this.syncSceneryArt();
   }
@@ -780,32 +804,209 @@ export class Scene {
         trig.objectTransform(anchor, m);
         angle += level.objects[anchor].rotation + m[6];
       }
-      const bx = ax + key(547) + vary(549);
-      const by = ay + key(548) + vary(550);
-      const main = trig.mainObjectOf(e.group);
-      const [mx, my] = main >= 0 ? trig.objectPosition(main) : [0, 0];
-      const t = (-angle * Math.PI) / 180;
-      const cos = Math.cos(t);
-      const sin = Math.sin(t);
-      for (const i of trig.groupMembers(e.group)) {
-        const o = level.objects[i];
-        if (o.id !== 2065) continue;
-        let x = bx;
-        let y = by;
-        if (main >= 0) {
-          const [ox, oy] = trig.objectPosition(i);
-          // rotateCCPoint turns counter-clockwise; −angle undoes a clockwise turn.
-          const dx = ox - mx;
-          const dy = oy - my;
-          x += (dx * cos - dy * sin) * scale;
-          y += (dx * sin + dy * cos) * scale;
-        }
-        const moved = trig.objectTransform(i, m);
-        const sx = (o.flipX ? -1 : 1) * o.scaleX * (moved ? m[7] : 1) * scale;
-        const sy = (o.flipY ? -1 : 1) * o.scaleY * (moved ? m[8] : 1) * scale;
-        field.spawn(o, x, y, o.rotation + (moved ? m[6] : 0) + angle, sx, sy);
-      }
+      this.spawnParticleGroup(sim, e.group, ax + key(547) + vary(549), ay + key(548) + vary(550), angle, scale);
     }
+  }
+
+  /**
+   * Every Custom Particles object in `group`, spawned where it sits relative
+   * to the group's main object, turned and scaled about (bx, by) with it, or
+   * at (bx, by) itself when the group has no main object.
+   * [gdp GJBaseGameLayer::spawnParticleTrigger :431315-431416]
+   */
+  private spawnParticleGroup(sim: Sim, group: number, bx: number, by: number, angle: number, scale: number): void {
+    const field = this.particles;
+    const level = this.level;
+    if (!field || !level) return;
+    const trig = sim.triggers;
+    const m = this.spawnM;
+    const main = trig.mainObjectOf(group);
+    const [mx, my] = main >= 0 ? trig.objectPosition(main) : [0, 0];
+    const t = (-angle * Math.PI) / 180;
+    const cos = Math.cos(t);
+    const sin = Math.sin(t);
+    for (const i of trig.groupMembers(group)) {
+      const o = level.objects[i];
+      if (o.id !== 2065) continue;
+      let x = bx;
+      let y = by;
+      if (main >= 0) {
+        const [ox, oy] = trig.objectPosition(i);
+        // rotateCCPoint turns counter-clockwise; −angle undoes a clockwise turn.
+        const dx = ox - mx;
+        const dy = oy - my;
+        x += (dx * cos - dy * sin) * scale;
+        y += (dx * sin + dy * cos) * scale;
+      }
+      const moved = trig.objectTransform(i, m);
+      const sx = (o.flipX ? -1 : 1) * o.scaleX * (moved ? m[7] : 1) * scale;
+      const sy = (o.flipY ? -1 : 1) * o.scaleY * (moved ? m[8] : 1) * scale;
+      field.spawn(o, x, y, o.rotation + (moved ? m[6] : 0) + angle, sx, sy);
+    }
+  }
+
+  /** The effect files' systems, by name, as spawnEffect wants them; null for one that cannot be drawn. */
+  private readonly effectSystems = new Map<string, { def: ParticleDef; quad: BakedQuad } | null>();
+
+  private effectSystem(name: string): { def: ParticleDef; quad: BakedQuad } | null {
+    const known = this.effectSystems.get(name);
+    if (known !== undefined) return known;
+    const file = this.particleFile;
+    const art = this.effects;
+    if (!file || !art) return null;
+    const p = file.effects[name];
+    const q = p ? art.quad(String(p.textureFileName ?? "").replace(/\.png$/, "")) : null;
+    const made = p && q ? { def: defFromPlist(p), quad: { u0: q.u0, v0: q.v0, du: q.du, dv: q.dv, sheet: q.unit, rotated: 0 } } : null;
+    this.effectSystems.set(name, made);
+    return made;
+  }
+
+  /**
+   * What this tick's pickups and broken blocks leave as GJBaseGameLayer::
+   * destroyObject takes them away: the copy that hops off (pickupAnims.ts)
+   * and the particles. The circles are the simulation's (SimWave "pickup",
+   * "coin"). Each tick's events are looked at once.
+   * [gdp GJBaseGameLayer::destroyObject :463125-463146]
+   */
+  private spawnDestroyEffects(sim: Sim): void {
+    if (sim.tick === this.destroyTick) return;
+    this.destroyTick = sim.tick;
+    const events = sim.events;
+    let first = events.length;
+    while (first > 0 && events[first - 1].tick === sim.tick) first--;
+    for (let k = first; k < events.length; k++) {
+      const e = events[k];
+      if (e.object === undefined) continue;
+      if (e.type === "collect") this.pickupDestroyed(sim, e.object, e.detail);
+      else if (e.type === "break") this.blockBroken(sim, e.object);
+    }
+  }
+
+  /** Whether spawnParticle makes anything: particles on, and not the game's Low Detail Mode. [:431523-431525] */
+  private get spawnsParticles(): boolean {
+    return this.particlesEnabled && !this.lowDetail;
+  }
+
+  /**
+   * A breakable block (143) broken: glassDestroy01, as the effect file has
+   * it, where it was. [gdp GameObject::playDestroyObjectAnim :622431-622441]
+   */
+  private blockBroken(sim: Sim, i: number): void {
+    const o = sim.level.objects[i];
+    if (!o || o.id !== 143 || !this.spawnsParticles || !this.particles) return;
+    const system = this.effectSystem("glassDestroy01");
+    if (!system) return;
+    const [x, y] = sim.triggers.objectPosition(i);
+    this.particles.spawnEffect(o, system.def, system.quad, x, y, 0);
+  }
+
+  /**
+   * A pickup picked up: its copy, and its particles.
+   * [gdp GJBaseGameLayer::destroyObject :463125-463146 → spawnDefaultPickupParticle
+   *  :622129-622200 (type 30), playDestroyObjectAnim :622603-622631 (coins)]
+   */
+  private pickupDestroyed(sim: Sim, i: number, kind: string | undefined): void {
+    const level = sim.level;
+    const o = level.objects[i];
+    const record = o ? this.levelRender?.(o.id) : undefined;
+    if (!o || !record || !kind) return;
+    const ctx = this.waveContext(sim);
+    const colours = this.colors;
+    const list = this.list;
+    const [x, y] = sim.triggers.objectPosition(i);
+    // Its opacity as the last frame drew it (v5), and its colour sprite's.
+    // Right after a reset no frame has drawn it yet; the game's object keeps
+    // its opacity through the reset, so it counts as fully shown then.
+    const fade = list ? (list.lastFade(i) ?? 1) : 1;
+    const opacity = ctx.spriteOpacity(i, false) * fade;
+    const channels = objectChannels(o, record);
+    const hasColourSprite = record.dc !== undefined || colourSpriteSlot(record);
+    const colourSprite = hasColourSprite
+      ? {
+          colour: colours ? applyHsv(colours.get(channels.detail), o.detailHsv) : WHITE_RGB,
+          opacity: shownOpacity(colours && channels.detail > 0 ? colours.get(channels.detail).a : 1, o.groups, (g) => sim.triggers.groupAlphaOf(g)) * fade,
+        }
+      : null;
+    // The object's own getColor (vtable+464 on itself), which is the main
+    // sprite's colour; only ringJump reads the colour sprite's, through +748.
+    // [playDestroyObjectAnim :622510-622511; spawnDefaultPickupParticle
+    //  :622153-622166; PlayerObject::ringJump :159983-159987]
+    const mainSlot = slotOf(record, record.ct);
+    const mainColour =
+      mainSlot === "K"
+        ? { r: 0, g: 0, b: 0 }
+        : colours
+          ? applyHsv(colours.get(mainSlot === "D" ? channels.detail : channels.base), mainSlot === "D" ? o.detailHsv : o.baseHsv)
+          : WHITE_RGB;
+    const coin = kind === "secretCoin" || kind === "userCoin";
+    const hidden = objectFlag(o, OBJECT_KEY.hide);
+    const [r1, r2] = coin || o.id === 1614 ? [Math.random() * 2 - 1, Math.random()] : this.pickups.randomsAt(x, y);
+    const node = list?.mainNode(i, colours) ?? { z: ctx.objectBatchZ(i), additive: false };
+    const atlas = this.sheetAtlas;
+    const input: PickupObject = {
+      id: o.id,
+      kind: kind as PickupObject["kind"],
+      x,
+      y,
+      scaleX: o.scaleX,
+      scaleY: o.scaleY,
+      frame: record.f ?? null,
+      colour: mainColour,
+      opacity,
+      colourSprite,
+      hidden,
+      owned: coin && (this.coinOwned?.(Number.parseInt(o.props[12] ?? "0", 10) || 0) ?? false),
+      // +909: set by commonInteractiveSetup; the keys 1598 and 3601 clear it.
+      // [GameObject::customSetup LABEL_1035 :177291; commonInteractiveSetup :171263]
+      colourInFront: o.id !== 1598 && o.id !== 3601,
+      node,
+      r1,
+      r2,
+      hasFrame: (name) => atlas?.frame(name) !== undefined,
+    };
+    const copy = pickupCopy(input);
+    if (copy) this.pickups.add(copy, sim.tick / TICK_RATE);
+    this.pickupParticles(sim, i, input, coin, kind === "userCoin");
+  }
+
+  /** The particles destroyObject and playDestroyObjectAnim spawn for a pickup. */
+  private pickupParticles(sim: Sim, i: number, p: PickupObject, coin: boolean, user: boolean): void {
+    const field = this.particles;
+    const o = sim.level.objects[i];
+    if (!field || !this.particlesEnabled) return;
+    if (coin) {
+      // coinPickupEffect, a user coin's in white to grey at the effect's own
+      // alphas. [:622603-622631]
+      if (this.lowDetail) return;
+      const system = this.effectSystem("coinPickupEffect");
+      if (!system) return;
+      const d = system.def;
+      const colours = user ? { start: [1, 1, 1, d.startColor[3]], end: [0.5, 0.5, 0.5, d.endColor[3]] } : null;
+      field.spawnEffect(o, system.def, system.quad, p.x, p.y, 0, colours);
+      return;
+    }
+    // shouldShowPickupEffects: not key 116, not hidden, and something of it
+    // drawn. [:622095-622109]
+    if (objectFlag(o, OBJECT_KEY.noEffects) || p.hidden) return;
+    if (!(p.opacity > 0 || (p.colourSprite !== null && p.colourSprite.opacity !== 0))) return;
+    // Key 440: its own particle group, spawned where it was, unturned and at
+    // its size. [:463133-463137 (+1504) → spawnParticleTrigger(id, pos, 0, 1)]
+    const own = Math.trunc(Number(o.props[440] ?? 0)) || 0;
+    if (own > 0) {
+      this.spawnParticleGroup(sim, own, p.x, p.y, 0, 1);
+      return;
+    }
+    if (this.lowDetail) return;
+    // spawnDefaultPickupParticle: glassDestroy01 (the small coin's
+    // coinPickupEffect, at 0.6 of its size) from its colour at its opacity to
+    // its colour clear. [:622129-622200]
+    const small = o.id === 1614;
+    const system = this.effectSystem(small ? "coinPickupEffect" : "glassDestroy01");
+    if (!system) return;
+    const c = p.colour;
+    const start = [c.r / 255, c.g / 255, c.b / 255, Math.trunc(p.opacity) / 255];
+    const end = [c.r / 255, c.g / 255, c.b / 255, 0];
+    field.spawnEffect(o, system.def, system.quad, p.x, p.y, 0, { start, end }, small ? 0.6 : 1);
   }
 
   /**
@@ -950,6 +1151,8 @@ export class Scene {
     this.ghosts.reset();
     this.spiderDashes.clear();
     this.spiderLooks.clear();
+    this.pickups.clear();
+    this.destroyTick = this.sim ? this.sim.tick : -1;
     this.restartSwingFires();
     this.playerParticles.reset();
     this.list?.reset();
@@ -1112,6 +1315,7 @@ export class Scene {
     this.buildWaves(view, alpha);
     this.frameData = data;
     this.frameSeconds = seconds;
+    this.framePickups = this.pickups.build(seconds + this.afterlife, this.sheetAtlas) > 0 ? this.pickups : null;
     this.placeGradients(alpha);
 
     // The screen effects, when any is on: the band of layers they reach is
@@ -1179,6 +1383,8 @@ export class Scene {
   private frameOverlay: CountedRuns | null = null;
   /** The circles' object-layer runs this frame, drawn among the batches with the particle systems; null for none. */
   private frameWaves: CountedRuns | null = null;
+  /** The pickup copies' runs this frame, each drawn after its batch; null for none. */
+  private framePickups: CountedRuns | null = null;
   private frameSeconds = 0;
   /** The player's particle instances, and how many of them go under the player. */
   private frameParticles = 0;
@@ -1272,7 +1478,7 @@ export class Scene {
         //  :436394-436486 (added to the object layer, the containers' parent,
         //  at maxZOrderForShaderZ plus its z order held to ±5)]
         this.drawBands(this.frameSeconds + this.afterlife);
-        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves);
+        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves, this.framePickups);
         this.drawGradients(GRADIENT_SLOT.BEHIND + B1_SLOT);
         return;
       case SCENE_PART.PARTICLES_UNDER:
@@ -1315,12 +1521,12 @@ export class Scene {
   private drawLayer(slot: number): void {
     const list = this.list;
     if (!this.batch || !list || !this.frameData || slot < 0) return;
-    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves);
+    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves, this.framePickups);
   }
 
-  /** Draws one run of this frame's sprites (0), particles (1) or circles (2); made once, as it runs nine times a frame. */
-  private readonly drawRun = (buffer: 0 | 1 | 2, count: number, start: number): void => {
-    const data = buffer === 0 ? this.frameData : buffer === 1 ? this.frameCustom : this.waves.buffer;
+  /** Draws one run of this frame's sprites (0), particles (1), circles (2) or pickup copies (3); made once, as it runs nine times a frame. */
+  private readonly drawRun = (buffer: 0 | 1 | 2 | 3, count: number, start: number): void => {
+    const data = buffer === 0 ? this.frameData : buffer === 1 ? this.frameCustom : buffer === 2 ? this.waves.buffer : this.pickups.data;
     if (data && this.batch) this.batch.draw(data, count, start);
   };
 

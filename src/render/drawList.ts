@@ -478,6 +478,14 @@ export interface LiveScene {
   playerDead?: () => boolean;
   /** The music pulse the pulsing objects scale with; without one they hold still. [src/audio/pulse.ts] */
   pulse?: () => number;
+  /**
+   * Whether the object has been destroyed this attempt (Sim.objectDestroyed):
+   * a pickup picked up or a block broken. GameObject::destroyObject puts its
+   * opacity to 0 at once, so it draws nothing from then on; what is drawn in
+   * its place is the copy playDestroyObjectAnim makes (pickupAnims.ts).
+   * [gdp GameObject::destroyObject :167783-167790 (+826, +658, setOpacity(0))]
+   */
+  destroyed?: (o: number) => boolean;
 }
 
 /** Per-sprite data the static bake cannot fold into the instance bytes. */
@@ -648,6 +656,13 @@ interface ObjectState {
   above: Uint8Array;
   /** Enter Tint (3021) effects applied this gather, or null. */
   enterTints: (AreaTint[] | null)[];
+  /**
+   * The turn and scale its groups give it where it stands this gather, as a
+   * 2×2 (4 floats) about its own position, and 1 where there is one: see
+   * placeInPlace.
+   */
+  inPlace: Float32Array;
+  inPlaceOn: Uint8Array;
 }
 
 function objectState(n: number): ObjectState {
@@ -687,6 +702,8 @@ function objectState(n: number): ObjectState {
     latchOut: new Uint8Array(size),
     above: new Uint8Array(size),
     enterTints: new Array(size).fill(null),
+    inPlace: new Float32Array(size * 4),
+    inPlaceOn: new Uint8Array(size),
   };
 }
 
@@ -738,6 +755,8 @@ export class DrawList {
   private lastVisible = 0;
   /** Which gather this is, so per-object state is settled once per call. */
   private gather = 0;
+  /** Set by reset and cleared by the next gather: until then no fade is known. */
+  private stale = false;
   /**
    * The background tint the glows take, the light colour an invisible
    * block's washes toward, and the light background, packed where a glow
@@ -787,6 +806,18 @@ export class DrawList {
     os.above.fill(0);
     for (const state of this.anims) state.memo.fill(Number.NaN);
     this.tintGather = -1;
+    this.stale = true;
+  }
+
+  /**
+   * objectFade, or null between a reset and the next gather, when every
+   * object's stamp is cleared and none has been settled yet. The game's
+   * objects keep their opacity through a reset, so a caller then takes the
+   * object as fully shown. [GameObject::shouldShowPickupEffects :622095-622109
+   *  reads getOpacity (vfunc 440)]
+   */
+  lastFade(o: number): number | null {
+    return this.stale ? null : this.objectFade(o);
   }
 
   /**
@@ -840,6 +871,7 @@ export class DrawList {
     }
 
     this.gather++;
+    this.stale = false;
     const levelTime = live && Number.isFinite(live.triggers.levelTime) ? live.triggers.levelTime : seconds;
 
     let out = 0;
@@ -903,6 +935,7 @@ export class DrawList {
         scratch[at + 5] = (screen.y0 + screen.y1) / 2 + uiDraw.dy;
       } else if (moving && live && live.triggers.objectTransform(o, this.m9)) {
         this.carry(at, this.m9);
+        if (os.inPlaceOn[o] === 1) this.placeInPlace(at, o);
         const hx = Math.abs(scratch[at]) + Math.abs(scratch[at + 2]);
         const hy = Math.abs(scratch[at + 1]) + Math.abs(scratch[at + 3]);
         if (scratch[at + 4] + hx < view.x0 || scratch[at + 4] - hx > view.x1) continue;
@@ -989,6 +1022,7 @@ export class DrawList {
     // and grown by whatever an enter effect can do to it.
     let rx = os.reach[o];
     let ry = rx;
+    os.inPlaceOn[o] = 0;
     if (live && live.triggers.hasMotion && live.triggers.objectTransform(o, this.m9)) {
       const m = this.m9;
       const ox = x;
@@ -996,6 +1030,13 @@ export class DrawList {
       y = m[1] * ox + m[3] * y + m[5];
       rx *= Math.hypot(m[0], m[2]);
       ry *= Math.hypot(m[1], m[3]);
+      // An untouched 2×2 with a turn or scale on its groups: they turned or
+      // scaled it where it stands (TriggerRuntime.groupPose).
+      if (m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && live.triggers.groupPose?.(o, this.m9)) {
+        const grow = this.setInPlace(o, this.m9[0], this.m9[1], this.m9[2]);
+        rx *= grow;
+        ry *= grow;
+      }
     }
     const ui = live?.triggers.uiOffsetOf?.(o, (screen.x1 - screen.x0) / 2, (screen.y1 - screen.y0) / 2);
     if (ui) {
@@ -1061,6 +1102,83 @@ export class DrawList {
     this.enterAndFade(o, x, y, live, screen);
     os.seen[o] = this.gather;
     if (anim >= 0 && os.frame[o] < 0) os.hidden[o] = 1;
+    if (live?.destroyed?.(o)) os.hidden[o] = 1;
+  }
+
+  /**
+   * Object `o`'s turn (degrees clockwise) and scale from its groups, kept as
+   * the 2×2 its sprites are carried through about its position: the object
+   * keeps its own angle r and takes the scale along its own axes, then the
+   * turn, as cocos composes a node's rotation and scale —
+   * R(spin) · R(r) · S · R(r)⁻¹. Returns how much further it can reach.
+   * [cocos2d::CCNode::nodeToParentTransform :788575-788617]
+   */
+  private setInPlace(o: number, spin: number, sx: number, sy: number): number {
+    const os = this.objects;
+    const r0 = (-this.level.objects[o].rotation * Math.PI) / 180;
+    const r1 = (-(this.level.objects[o].rotation + spin) * Math.PI) / 180;
+    const c0 = Math.cos(r0);
+    const s0 = Math.sin(r0);
+    const c1 = Math.cos(r1);
+    const s1 = Math.sin(r1);
+    // R(r + spin) · S, then · R(r)⁻¹ (the transpose of R(r)).
+    const a = c1 * sx;
+    const b = s1 * sx;
+    const c = -s1 * sy;
+    const d = c1 * sy;
+    const at = o * 4;
+    os.inPlace[at] = a * c0 + c * -s0;
+    os.inPlace[at + 1] = b * c0 + d * -s0;
+    os.inPlace[at + 2] = a * s0 + c * c0;
+    os.inPlace[at + 3] = b * s0 + d * c0;
+    os.inPlaceOn[o] = 1;
+    return Math.max(1, Math.abs(sx), Math.abs(sy));
+  }
+
+  /** Carries a gathered sprite through its object's in-place turn and scale, about where the object is. */
+  private placeInPlace(at: number, o: number): void {
+    const s = this.scratch;
+    const os = this.objects;
+    const k = o * 4;
+    const a = os.inPlace[k];
+    const b = os.inPlace[k + 1];
+    const c = os.inPlace[k + 2];
+    const d = os.inPlace[k + 3];
+    const xa = s[at];
+    const xb = s[at + 1];
+    const xc = s[at + 2];
+    const xd = s[at + 3];
+    s[at] = a * xa + c * xb;
+    s[at + 1] = b * xa + d * xb;
+    s[at + 2] = a * xc + c * xd;
+    s[at + 3] = b * xc + d * xd;
+    const dx = s[at + 4] - os.px[o];
+    const dy = s[at + 5] - os.py[o];
+    s[at + 4] = os.px[o] + a * dx + c * dy;
+    s[at + 5] = os.py[o] + b * dx + d * dy;
+  }
+
+  /**
+   * The batch node object `o`'s own sprite is in now (its main half, not its
+   * glow), as the batch's z in the object layer, and whether that batch
+   * blends: where playDestroyObjectAnim adds the copy it makes. Null for an
+   * object with no sprite. [GameObject::playDestroyObjectAnim :622690-622695
+   *  (the object's parent, +196), :622760-622765 (parentForZLayer)]
+   */
+  mainNode(o: number, colours?: { get(channel: number): { blending?: boolean } } | null): { z: number; additive: boolean } | null {
+    const slots = this.slots;
+    const meta = this.meta;
+    const state = this.objects.state[o];
+    for (let s = 0; s < slots.sprite.length; s++) {
+      const i = slots.sprite[s];
+      if (meta.object[i] !== o || meta.main[i] !== 1 || meta.glow[i] === 1) continue;
+      const mask = slots.mask[s];
+      if (mask !== EVERY_STATE && (mask & (1 << state)) === 0) continue;
+      const bc = meta.blendChannel[i];
+      const additive = meta.baseAdditive[i] === 1 || bc === BLEND_ALWAYS || (bc >= 0 && colours?.get(bc).blending === true);
+      return { z: slots.z[s], additive };
+    }
+    return null;
   }
 
   /**

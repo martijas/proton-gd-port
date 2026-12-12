@@ -501,6 +501,16 @@ export interface Sim {
    */
   coinsTaken(): number[];
   /**
+   * Whether object `index` has been destroyed this attempt: a collectible
+   * picked up, or a breakable block broken. GameObject::destroyObject puts
+   * such an object's opacity to 0 there and then, and a reset or a
+   * respawn's snapshot gives it back; the renderer reads this to stop
+   * drawing it. Read only: nothing in the step looks at it.
+   * [gdp GJBaseGameLayer::destroyObject :463125-463146 → GameObject::
+   *  destroyObject :167783-167790 (+826, +658, setOpacity(0))]
+   */
+  objectDestroyed(index: number): boolean;
+  /**
    * The checkpoint a platformer's checkpoint object (2063) laid down in the
    * last step, once: a snapshot to respawn from, with player 1 moved to the
    * respawn point. Null otherwise, and always in a classic level.

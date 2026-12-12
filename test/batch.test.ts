@@ -494,7 +494,7 @@ test("a particle system draws between its layer's batches, at its own z", () => 
   // ones from the streak up are left for after it.
   const more = runs([-150, -60, -40, 4], [7, 8, 2, 3], 4);
   const split: string[] = [];
-  const collect = (buffer: 0 | 1 | 2, count: number, start: number): void => {
+  const collect = (buffer: 0 | 1 | 2 | 3, count: number, start: number): void => {
     split.push(`${buffer ? "particles" : "sprites"} ${start}+${count}`);
   };
   drawLayerRuns(sprites, more, 4, collect, OBJECT_Z.STREAK);

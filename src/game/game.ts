@@ -482,6 +482,11 @@ export class Game {
     run.attemptStartedAt = performance.now();
     this.scene.useSim(sim);
     this.scene.resetInterpolation();
+    // A coin the level already had before this run leaves the dull copy.
+    // [gdp GJBaseGameLayer::hasUniqueCoin :420798-420863]
+    // The save keeps a coin only when a run ends, so asking at pickup is
+    // asking about the runs before this one.
+    this.scene.coinOwned = (coin) => coin >= 1 && coin <= 3 && this.runProgress(run).coins[coin - 1] === true;
     this.scene.camera.reset(sim.state, sim.triggers.camera);
     // Every reset but the level's first puts the player back with its rings.
     // [gdp PlayLayer::resetLevel :105947-105951]
