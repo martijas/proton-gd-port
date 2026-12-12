@@ -126,7 +126,17 @@ export interface UiArtFile {
   page: string;
   pageWidth: number;
   pageHeight: number;
-  images: Record<string, SceneryImage & { x: number; y: number; pxPerUnit: number }>;
+  images: Record<string, SceneryImage & {
+    x: number;
+    y: number;
+    pxPerUnit: number;
+    /**
+     * Where the trimmed picture's centre sits from the centre of the frame's
+     * full box, in units, y up (cocos `spriteOffset`). Absent means centred.
+     */
+    offsetX?: number;
+    offsetY?: number;
+  }>;
   /**
    * Faces whose glyph page is on this page rather than on a unit of its own,
    * keyed in `images` by the face name. The face's `.fnt` metrics still come
@@ -160,4 +170,14 @@ export interface LooseFile {
 export interface ShaderLayerFile {
   version: 1;
   fragment: string;
+}
+
+/**
+ * Single pictures a menu shows on their own (dialog portraits, the Map's
+ * promo, the closed chests), each drawn as a loose image of its own.
+ * `pxPerUnit` is the resolution each came at. [tools/assets/pictures.ts]
+ */
+export interface PicturesFile {
+  version: 1;
+  images: Record<string, { image: string; w: number; h: number; pxPerUnit: number }>;
 }

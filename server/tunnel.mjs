@@ -19,6 +19,8 @@ const ENDPOINTS = new Set([
   "getGJGauntlets21.php",
   "getGJSongInfo.php",
   "getGJUsers20.php",
+  "getGJLevelLists.php",
+  "getGJComments21.php",
 ]);
 const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
 const MAX_FORM_BYTES = 8 * 1024;

@@ -284,7 +284,7 @@ test("the menu's icons count when they are destroyed, and cubes 55 and 50 earn t
   const p = progressOf(store.get(), () => 0, () => false);
   assert.equal(achieved("geometry.ach.secret11", NONE, p), true);
   assert.equal(achieved("geometry.ach.secret12", NONE, p), false);
-  assert.equal(achieved("geometry.ach.secret10", NONE, p), null, "other secrets are still not decidable");
+  assert.equal(achieved("geometry.ach.secret10", NONE, p), false, "The Vault's codes are kept the same way");
   const kept = migrate(JSON.parse(JSON.stringify(store.get())));
   assert.equal(kept.totals.menuKills, 3);
   assert.deepEqual(kept.totals.earned, ["geometry.ach.secret11"]);

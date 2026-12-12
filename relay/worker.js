@@ -21,6 +21,8 @@ const ENDPOINTS = new Set([
   "getGJGauntlets21.php",
   "getGJSongInfo.php",
   "getGJUsers20.php",
+  "getGJLevelLists.php",
+  "getGJComments21.php",
 ]);
 const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
 /** The sites allowed to use the relay. Anything else gets no CORS header, so a browser there can't read the reply. */

@@ -11,7 +11,7 @@
 
 import type { IconSet } from "../assets/icons";
 import type { GlContext } from "../engine/gl/context";
-import { SHEET_BACKGROUND, SHEET_GROUND, SHEET_UI, type SpriteBatch } from "../engine/gl/spriteBatch";
+import { SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_UI, type SpriteBatch } from "../engine/gl/spriteBatch";
 import { uploadTexture } from "../engine/gl/texture";
 import { assetUrl } from "../assets/paths";
 import { assignFontUnits, FRAMES, insetsFor, PRESS_SCALE, type FontName, type UiArt } from "./art";
@@ -70,6 +70,11 @@ export class UiRenderer {
   private ground: MenuTile | null = null;
   /** Names that resolved to nothing, reported once each rather than every frame. */
   private readonly missing = new Set<string>();
+  /** Loose pictures (the news feed's), uploaded the first time each is drawn. */
+  private readonly images = new WeakMap<object, WebGLTexture>();
+  /** The batch and clip of the draw in progress, for a widget that needs a draw call of its own. */
+  private frameBatch: SpriteBatch | null = null;
+  private frameClip: { rect: Rect; view: UiViewport } | null = null;
 
   constructor(
     private readonly gl: GlContext,
@@ -136,6 +141,8 @@ export class UiRenderer {
     // centred on itself rather than wherever the level's camera is.
     batch.beginFrame(view.width / 2, view.height / 2, view.width, view.height);
     this.batch.begin();
+    this.frameBatch = batch;
+    this.frameClip = null;
     for (const widget of widgets) {
       if (widget.kind !== "list") {
         this.emit(widget, view, icons, heldId);
@@ -146,14 +153,45 @@ export class UiRenderer {
       // rows, then the rest. A list is a few draw calls; a row drawn past the
       // edge of its window was the alternative.
       this.flush(batch);
+      this.frameClip = { rect: widget.rect, view };
       const m = listMetrics(widget);
       for (let i = m.firstVisible; i <= m.lastVisible; i++) {
         const box = rowRect(widget, i);
         for (const child of widget.rows[i] ?? []) this.emit(shifted(child, box.x, box.y), view, icons, heldId);
       }
       this.flush(batch, widget.rect, view);
+      this.frameClip = null;
     }
     this.flush(batch);
+    this.frameBatch = null;
+  }
+
+  /**
+   * A loose picture: what came before goes out, the picture is drawn off the
+   * ground-detail unit — which no menu uses, and which a level binds again
+   * every frame it draws — and the batch carries on. Inside a list it keeps
+   * the list's clip.
+   */
+  private image(w: Extract<Widget, { kind: "image" }>): void {
+    const batch = this.frameBatch;
+    if (!batch) return;
+    const gl = this.gl.gl;
+    let texture = this.images.get(w.image as object);
+    if (!texture) {
+      try {
+        texture = uploadTexture(gl, w.image);
+      } catch {
+        return;
+      }
+      this.images.set(w.image as object, texture);
+    }
+    const clip = this.frameClip;
+    this.flush(batch, clip?.rect, clip?.view);
+    gl.activeTexture(gl.TEXTURE0 + SHEET_GROUND_DETAIL);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    const quad: UiQuad = { u0: 0, v0: 0, du: 1, dv: 1, unit: SHEET_GROUND_DETAIL, w: w.rect.w, h: w.rect.h };
+    this.batch.stretched(quad, w.rect, WHITE, w.alpha ?? 1);
+    this.flush(batch, clip?.rect, clip?.view);
   }
 
   /** Draws what the batch holds, inside `clip` when one is given, and starts it again. */
@@ -281,14 +319,15 @@ export class UiRenderer {
         const q = this.quad(w.frame);
         if (!q) return;
         const s = w.scale ?? 1;
+        const sy = w.scaleY ?? s;
         const width = q.w * s;
-        const height = q.h * s;
+        const height = q.h * sy;
         const left = w.x - width / 2;
         const bottom = w.y - height / 2;
         // A groove is drawn as it is; a bar that fills with itself sits on a
         // black copy at 125. [gdp LevelPage::init :338812-338814]
-        if (w.fillFrame) this.batch.sprite(q, w.x, w.y, { scale: s, alpha: w.alpha });
-        else this.batch.sprite(q, w.x, w.y, { scale: s, alpha: (w.alpha ?? 1) * BAR_BACK_ALPHA, tint: { r: 0, g: 0, b: 0 } });
+        if (w.fillFrame) this.batch.sprite(q, w.x, w.y, { scale: s, scaleY: sy, alpha: w.alpha });
+        else if (!w.noBack) this.batch.sprite(q, w.x, w.y, { scale: s, scaleY: sy, alpha: (w.alpha ?? 1) * BAR_BACK_ALPHA, tint: { r: 0, g: 0, b: 0 } });
         const value = Math.max(0, Math.min(1, w.value));
         if (value <= 0) return;
         if (w.fillFrame) {
@@ -296,9 +335,9 @@ export class UiRenderer {
           const inset = w.fillInset ?? { x: 0, y: 0 };
           const box: Rect = {
             x: left + inset.x * s,
-            y: bottom + inset.y * s,
+            y: bottom + inset.y * sy,
             w: (q.w - inset.x * 2) * s * value,
-            h: (q.h - inset.y * 2) * s,
+            h: (q.h - inset.y * 2) * sy,
           };
           if (fill) this.batch.stretched(fill, box, w.fill, w.alpha ?? 1);
           return;
@@ -319,6 +358,9 @@ export class UiRenderer {
         return;
       case "list":
         // Rows are drawn by `draw`, under the list's own clip; the list itself draws nothing.
+        return;
+      case "image":
+        this.image(w);
         return;
     }
   }

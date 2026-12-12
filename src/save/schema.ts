@@ -7,6 +7,9 @@
 // absurd rather than risk wedging the quota.
 
 import type { OnlineLevel } from "../online/api";
+import type { DeathTrackerData } from "../deathTracker/data";
+import { defaultDeathOptions, type DeathOptions } from "../deathTracker/options";
+import type { IconKind } from "../assets/iconTypes";
 import type { IconChoice } from "../render/player";
 import { DEFAULT_ICONS } from "../render/player";
 
@@ -33,6 +36,20 @@ export interface LevelProgress {
    */
   coins: [boolean, boolean, boolean];
   firstCompletedAt?: string;
+  /**
+   * The death tracker's record of the level: its deaths, sessions, play time
+   * and marker cells. Absent until the level's first tracked death.
+   * [2209 GJGameLevel k133..k146; src/deathTracker/data.ts]
+   */
+  deathTracker?: DeathTrackerData;
+  /**
+   * The jumps made in this level, and how many of its attempts were in
+   * practice; the level select's info alert lists both. Absent in a save
+   * from before they were kept, which reads as 0.
+   * [2209 LevelPage::onInfo: GJGameLevel +0x328 jumps, +0x5fc practice attempts]
+   */
+  jumps?: number;
+  practiceAttempts?: number;
 }
 
 export interface Settings {
@@ -58,7 +75,93 @@ export interface Settings {
    * [gdp MoreOptionsLayer :363440; GJBaseGameLayer init +11164 :461921]
    */
   disablePortalGuide: boolean;
+  /**
+   * The icon kit's Explode box unticked (gv 0153): a death leaves out the
+   * shatter. Off on a fresh save. [2209 GJGarageLayer::setupPage, onSpecial]
+   */
+  noExplode: boolean;
+  /**
+   * Flip Pause Button (gv 0015): the pause button in the top-left corner
+   * instead of the top-right. [2209 UILayer::init]
+   */
+  flipPauseButton: boolean;
+  /**
+   * Confirm Exit (gv 0167): quitting a level from the pause menu asks first.
+   * [2209 PauseLayer::tryQuit]
+   */
+  confirmExit: boolean;
+  /** Percentage Decimals (gv 0126): the level's percentage to two places. [2209 PlayLayer::updateProgressbar] */
+  percentDecimals: boolean;
+  /** Show Time (gv 0145): a platformer shows its run's time at the top. [2209 PlayLayer::toggleProgressbar] */
+  showPlayTime: boolean;
+  /** Do Not... (gv 0095): the end screen's joke phrases and its banner flipped. [2209 EndLevelLayer::getEndText, customSetup] */
+  doNot: boolean;
+  /**
+   * Where practice's two checkpoint buttons sit, in design units from the
+   * bottom-left, and how opaque they are; (0, 0) is the default spot.
+   * [2209 GameManager +0x6a8, +0x6b0; UILayer::updateCheckState; UIPOptionsLayer]
+   */
+  practiceButtons: { x: number; y: number; opacity: number };
+  /**
+   * Every other Options box, by the game variable it sets ("0052", "0172"
+   * ...): ticked is true, and a box never touched is absent, which reads as
+   * off. The boxes the port already kept a field for (GV_FIELDS) live in that
+   * field instead. Read with `gvOn`. [2209 GameSettingsLayer::valueDidChange
+   * -> GameManager::setGameVariable]
+   */
+  gv: Record<string, boolean>;
+  /**
+   * The Audio tab's Offset, in milliseconds: how far the level's music is
+   * moved against the level, -100..100 on the slider and any whole number
+   * typed. [2209 GameSettingsLayer::getValue/valueDidChange -3, FMODAudioEngine +0x224]
+   */
+  musicOffsetMs: number;
+  /**
+   * Practice Music Sync switched on: the level's own music plays in practice.
+   * Only takes effect once the Music Unlocker is owned (`shopItemOwned(save,
+   * 12, 17)`). [2209 GameSettingsLayer::valueDidChange -2, GameStatsManager::toggleEnableItem(12, 17)]
+   */
+  practiceMusicSync: boolean;
 }
+
+/**
+ * The Options boxes the port kept a field of its own for before every box was
+ * kept, by game variable. `gvOn` and `setGv` read and write these fields, so
+ * the rest of the game can keep reading them by name.
+ */
+export const GV_FIELDS = {
+  "0026": "autoRetry",
+  "0040": "showPercentage",
+  "0129": "disablePortalGuide",
+  "0130": "orbGuide",
+  "0015": "flipPauseButton",
+  "0167": "confirmExit",
+  "0126": "percentDecimals",
+  "0145": "showPlayTime",
+  "0095": "doNot",
+} as const satisfies Record<string, keyof Settings>;
+
+/** Whether an Options box is ticked, by its game variable ("0052"). [2209 GameManager::getGameVariable] */
+export function gvOn(s: Settings, key: string): boolean {
+  const field = (GV_FIELDS as Record<string, keyof Settings>)[key];
+  if (field) return s[field] === true;
+  return s.gv?.[key] === true;
+}
+
+/** Ticks or unticks an Options box, by its game variable. [2209 GameManager::setGameVariable] */
+export function setGv(s: Settings, key: string, on: boolean): void {
+  const field = (GV_FIELDS as Record<string, keyof Settings>)[key];
+  if (field) {
+    (s as unknown as Record<string, unknown>)[field] = on;
+    return;
+  }
+  s.gv ??= {};
+  if (on) s.gv[key] = true;
+  else delete s.gv[key];
+}
+
+/** A game variable's id as the save keeps it: four digits. */
+export const GV_KEY = /^\d{4}$/;
 
 export type TextureQuality = "auto" | "low" | "medium" | "high";
 
@@ -74,7 +177,31 @@ export interface PlayerLook {
   colour1: number;
   colour2: number;
   glow: boolean;
+  /**
+   * The glow's own colour, by the same table, or -1 for none: the glow then
+   * follows colour 2. [2209 CharacterColorPage::updateIconColors, GameManager
+   *  +0x344, disableCustomGlowColor below 0]
+   */
+  glowColour: number;
+  /**
+   * Which kind the icon kit shows standing on its line: the kind of the icon
+   * last picked. [2209 GJGarageLayer::onSelect, GameManager +0x394]
+   */
+  kind: IconKind;
+  /** The trail, the ship's fire and the death effect, by their numbers; 1 is each one's first. [2209 GJGarageLayer::onSelect] */
+  trail: number;
+  shipFire: number;
+  deathEffect: number;
+  /** The extras switched on, by item number (18 to 20). [2209 GJGarageLayer::onToggleItem] */
+  items: number[];
+  /** The name over the icon kit, at most 15 letters and digits. [2209 GJGarageLayer::textInputClosed] */
+  name: string;
+  /** Whether the name field has ever been opened, which hides its hint. [2209 GJGarageLayer::textInputOpened, +0x3a1] */
+  nameSet: boolean;
 }
+
+/** The icon kit's name: what an empty one becomes. [2209 GJGarageLayer::textInputClosed] */
+export const DEFAULT_PLAYER_NAME = "Player";
 
 /** Counts nothing in `levels` can give back. */
 export interface Totals {
@@ -129,6 +256,139 @@ export interface SaveV1 {
   player: PlayerLook;
   settings: Settings;
   totals: Totals;
+  /**
+   * The newest news item the player has seen, the game's last-read news id.
+   * The News button wears a badge while the feed has a newer one.
+   * [2209 GameManager+0x480; MusicDownloadManager::hasUnreadNews;
+   *  NewsPopup::refreshFromManager]
+   */
+  newsReadId: number;
+  /**
+   * Whether the icon kit and the creator have been opened, which takes their
+   * hint arrows off the main menu for good.
+   * [2209 GameManager+0x39f, +0x3a0; MenuLayer::onGarage, onCreator, init]
+   */
+  menuOpened: MenuOpened;
+  /**
+   * What the secret rooms remember between visits. Optional so a save from
+   * another version of the port still loads; `migrate` always fills it in.
+   */
+  secrets?: SecretsState;
+  /**
+   * The online screens' own memory: favourite levels and the search filters.
+   * Optional so a save from before it was kept still loads; `migrate` always
+   * fills it in.
+   */
+  onlineExtras?: OnlineExtras;
+  /**
+   * The death tracker's and death markers' settings (game variables 0199 to
+   * 0216). Optional so an older save loads; `migrate` always fills it in.
+   */
+  deathOptions?: DeathOptions;
+  /**
+   * The player's own key bindings, by action id ("10001" is Jump P1), each a
+   * list of chords such as "Ctrl+KeyR". Absent until the player changes one,
+   * which means the game's defaults (src/input/keybinds.ts).
+   * [2209 GJKeybindManager::encodeDataTo/parseBindsBlob]
+   */
+  keybinds?: Record<string, string[]>;
+  /**
+   * Shop items bought, as "type:id" ("12:17" is the Music Unlocker). Absent in
+   * a save from before the port had a shop. Read with `shopItemOwned`.
+   * [2209 GameStatsManager::isItemUnlocked(type, id)]
+   */
+  shopItems?: string[];
+}
+
+/** Whether a shop item is owned. [2209 GameStatsManager::isItemUnlocked] */
+export function shopItemOwned(save: Pick<SaveV1, "shopItems">, type: number, id: number): boolean {
+  return save.shopItems?.includes(`${type}:${id}`) ?? false;
+}
+
+/**
+ * The secret rooms' own memory.
+ * [2209 GameManager::setUGV/getUGV; SecretLayer::onSubmit storeSecretCoin + incrementStat "8"]
+ */
+export interface SecretsState {
+  /** The game's unlock flags (UGV keys such as "1".."8", "38") that have been set. */
+  flags: string[];
+  /** Secret coins handed out in the vaults, counted into the secret coin total (stat 8) beside the levels'. */
+  vaultCoins: number;
+}
+
+/**
+ * The level search's filters, kept between visits as the game keeps them in
+ * its GameLevelManager keys (star_filter, nostar_filter, demon_filter, the
+ * difficulty and length keys, and the Advanced Options' *_filter keys).
+ * [2209 LevelSearchLayer::init, MoreSearchLayer::init]
+ */
+export interface SearchFilters {
+  /** Indexes of the eight faces: 0 unrated, 1-5, 6 demon, 7 auto. */
+  faces: number[];
+  /** The demon filter: 0 any, 1-5 easy to extreme. */
+  demon: number;
+  /** 0 tiny to 5 platformer. */
+  lengths: number[];
+  star: boolean;
+  noStar: boolean;
+  uncompleted: boolean;
+  completed: boolean;
+  original: boolean;
+  coins: boolean;
+  twoPlayer: boolean;
+  /** The song filter is on. */
+  songFilter: boolean;
+  /** The song filter's kind: an official song or a custom one by id. */
+  customSong: boolean;
+  /** The official song's index, from 0. */
+  officialSong: number;
+  customSongId: number;
+  featured: boolean;
+  epic: boolean;
+  legendary: boolean;
+  mythic: boolean;
+}
+
+export function defaultSearchFilters(): SearchFilters {
+  return {
+    faces: [],
+    demon: 0,
+    lengths: [],
+    star: false,
+    noStar: false,
+    uncompleted: false,
+    completed: false,
+    original: false,
+    coins: false,
+    twoPlayer: false,
+    songFilter: false,
+    customSong: false,
+    officialSong: 0,
+    customSongId: 0,
+    featured: false,
+    epic: false,
+    legendary: false,
+    mythic: false,
+  };
+}
+
+export interface OnlineExtras {
+  /** Saved online levels marked as favourites, by id. [2209 LevelInfoLayer::onFavorite] */
+  favourites: number[];
+  searchFilters: SearchFilters;
+}
+
+export function defaultOnlineExtras(): OnlineExtras {
+  return { favourites: [], searchFilters: defaultSearchFilters() };
+}
+
+export function defaultSecrets(): SecretsState {
+  return { flags: [], vaultCoins: 0 };
+}
+
+export interface MenuOpened {
+  garage: boolean;
+  creator: boolean;
 }
 
 export function emptyProgress(): LevelProgress {
@@ -164,6 +424,16 @@ export function defaultSettings(): Settings {
     menuMusic: true,
     orbGuide: false,
     disablePortalGuide: false,
+    noExplode: false,
+    flipPauseButton: false,
+    confirmExit: false,
+    percentDecimals: false,
+    showPlayTime: false,
+    doNot: false,
+    practiceButtons: { x: 0, y: 0, opacity: 1 },
+    gv: {},
+    musicOffsetMs: 0,
+    practiceMusicSync: false,
   };
 }
 
@@ -177,9 +447,27 @@ export function defaultSave(): SaveV1 {
     online: {},
     savedLevels: [],
     // The game's own starting colours: 0 is the first swatch, 3 the fourth.
-    player: { icons: { ...DEFAULT_ICONS }, colour1: 0, colour2: 3, glow: false },
+    player: {
+      icons: { ...DEFAULT_ICONS },
+      colour1: 0,
+      colour2: 3,
+      glow: false,
+      glowColour: -1,
+      kind: "cube",
+      trail: 1,
+      shipFire: 1,
+      deathEffect: 1,
+      items: [],
+      name: DEFAULT_PLAYER_NAME,
+      nameSet: false,
+    },
     settings: defaultSettings(),
     totals: { jumps: 0, nearMiss: false, menuKills: 0, orbs: 0, earned: [] },
+    newsReadId: 0,
+    menuOpened: { garage: false, creator: false },
+    secrets: defaultSecrets(),
+    onlineExtras: defaultOnlineExtras(),
+    deathOptions: defaultDeathOptions(),
   };
 }
 

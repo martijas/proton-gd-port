@@ -124,6 +124,26 @@
    "h": 309,
    "pxPerUnit": 4
   },
+  "GJ_secretLock3_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 714,
+   "y": 716,
+   "w": 150,
+   "h": 232,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -21.5
+  },
+  "GJ_bonusBtn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1619,
+   "y": 974,
+   "w": 199,
+   "h": 199,
+   "pxPerUnit": 2,
+   "offsetX": 2.5,
+   "offsetY": -2.5
+  },
   "GJ_logo_001.png": {
    "image": "ui/ui-0.png",
    "x": 2,
@@ -132,73 +152,89 @@
    "h": 194,
    "pxPerUnit": 4
   },
+  "square01_001": {
+   "image": "ui/ui-0.png",
+   "x": 1822,
+   "y": 974,
+   "w": 188,
+   "h": 188,
+   "pxPerUnit": 2
+  },
   "GJ_button_01": {
    "image": "ui/ui-0.png",
-   "x": 1708,
-   "y": 974,
+   "x": 1822,
+   "y": 1166,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "GJ_button_02": {
    "image": "ui/ui-0.png",
-   "x": 1872,
-   "y": 974,
+   "x": 1708,
+   "y": 1330,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "GJ_button_03": {
    "image": "ui/ui-0.png",
-   "x": 1708,
-   "y": 1138,
+   "x": 1872,
+   "y": 1330,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "GJ_button_04": {
    "image": "ui/ui-0.png",
-   "x": 1872,
-   "y": 1138,
+   "x": 2,
+   "y": 1485,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "GJ_button_05": {
    "image": "ui/ui-0.png",
-   "x": 1708,
-   "y": 1302,
+   "x": 166,
+   "y": 1485,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "GJ_button_06": {
    "image": "ui/ui-0.png",
-   "x": 1872,
-   "y": 1302,
+   "x": 330,
+   "y": 1485,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "square02_small": {
    "image": "ui/ui-0.png",
-   "x": 1708,
-   "y": 1466,
+   "x": 494,
+   "y": 1485,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
   "square02b_small": {
    "image": "ui/ui-0.png",
-   "x": 1872,
-   "y": 1466,
+   "x": 658,
+   "y": 1485,
    "w": 160,
    "h": 160,
    "pxPerUnit": 4
   },
+  "square02d_001": {
+   "image": "ui/ui-0.png",
+   "x": 822,
+   "y": 1485,
+   "w": 160,
+   "h": 160,
+   "pxPerUnit": 2
+  },
   "sliderthumb": {
    "image": "ui/ui-0.png",
-   "x": 2,
+   "x": 986,
    "y": 1485,
    "w": 152,
    "h": 152,
@@ -206,27 +242,105 @@
   },
   "sliderthumbsel": {
    "image": "ui/ui-0.png",
-   "x": 158,
+   "x": 1142,
    "y": 1485,
    "w": 152,
    "h": 152,
    "pxPerUnit": 4
   },
+  "GJ_secretLock4_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1298,
+   "y": 1485,
+   "w": 150,
+   "h": 151,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -1.5
+  },
+  "secretDoor_closed_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1452,
+   "y": 1485,
+   "w": 109,
+   "h": 142,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -3.5
+  },
+  "secretDoor_open_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1565,
+   "y": 1494,
+   "w": 149,
+   "h": 142,
+   "pxPerUnit": 2,
+   "offsetX": -9,
+   "offsetY": -3.5
+  },
+  "GJ_secretLock2_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1718,
+   "y": 1494,
+   "w": 138,
+   "h": 141,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -1.5
+  },
+  "GJ_newsBtn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1860,
+   "y": 1494,
+   "w": 157,
+   "h": 134,
+   "pxPerUnit": 2,
+   "offsetX": 1.5,
+   "offsetY": -1.5
+  },
+  "controller_outline": {
+   "image": "ui/ui-0.png",
+   "x": 1718,
+   "y": 1639,
+   "w": 201,
+   "h": 129,
+   "pxPerUnit": 2
+  },
   "cocos2DxLogo.png": {
    "image": "ui/ui-0.png",
-   "x": 314,
-   "y": 1485,
+   "x": 1298,
+   "y": 1640,
    "w": 360,
    "h": 96,
    "pxPerUnit": 4
   },
+  "GJ_secretLock2_2_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1923,
+   "y": 1632,
+   "w": 72,
+   "h": 87,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -40
+  },
   "GJ_progressBar_001": {
    "image": "ui/ui-0.png",
-   "x": 314,
-   "y": 1585,
+   "x": 2,
+   "y": 1740,
    "w": 1360,
    "h": 80,
    "pxPerUnit": 4
+  },
+  "bonusLevelsLabel_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1366,
+   "y": 1772,
+   "w": 554,
+   "h": 78,
+   "pxPerUnit": 2,
+   "offsetX": 1,
+   "offsetY": -0.5
   },
   "gravityLine_001": {
    "image": "ui/ui-0.png",
@@ -236,146 +350,710 @@
    "h": 76,
    "pxPerUnit": 1
   },
+  "threadBtn_timeOn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1924,
+   "y": 1723,
+   "w": 67,
+   "h": 66,
+   "pxPerUnit": 2,
+   "offsetX": 1,
+   "offsetY": -1
+  },
+  "threadBtn_uncompletedOn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1924,
+   "y": 1793,
+   "w": 67,
+   "h": 66,
+   "pxPerUnit": 2,
+   "offsetX": 1,
+   "offsetY": -1
+  },
+  "threadBtn_vaultOn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 2,
+   "y": 1824,
+   "w": 66,
+   "h": 66,
+   "pxPerUnit": 2,
+   "offsetX": 1,
+   "offsetY": -1
+  },
   "fireBoost_001": {
    "image": "ui/ui-0.png",
-   "x": 1678,
-   "y": 1630,
+   "x": 1995,
+   "y": 1723,
    "w": 48,
    "h": 64,
    "pxPerUnit": 4
   },
   "slidergroove": {
    "image": "ui/ui-0.png",
-   "x": 2,
-   "y": 1669,
+   "x": 72,
+   "y": 1824,
    "w": 840,
    "h": 64,
    "pxPerUnit": 4
   },
   "slidergroove2": {
    "image": "ui/ui-0.png",
-   "x": 846,
-   "y": 1698,
+   "x": 916,
+   "y": 1854,
    "w": 840,
    "h": 64,
    "pxPerUnit": 4
   },
   "streakDWhite": {
    "image": "ui/ui-0.png",
-   "x": 1730,
-   "y": 1630,
+   "x": 1760,
+   "y": 1854,
    "w": 64,
    "h": 64,
    "pxPerUnit": 1
   },
   "streak_03_001": {
    "image": "ui/ui-0.png",
-   "x": 1798,
-   "y": 1630,
+   "x": 1828,
+   "y": 1854,
    "w": 64,
    "h": 64,
    "pxPerUnit": 1
   },
   "streak_04_001": {
    "image": "ui/ui-0.png",
-   "x": 1866,
-   "y": 1630,
+   "x": 1896,
+   "y": 1863,
    "w": 60,
    "h": 64,
    "pxPerUnit": 1
   },
   "streak_06_001": {
    "image": "ui/ui-0.png",
-   "x": 1930,
-   "y": 1630,
+   "x": 1960,
+   "y": 1863,
    "w": 64,
    "h": 64,
    "pxPerUnit": 1
   },
+  "dtrack_full_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 72,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_fullsp_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 139,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_graph_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 206,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_list_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 273,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_pillar2_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 340,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_pillar_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 407,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_prog_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 474,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_rate_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 541,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_raw_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 608,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "dtrack_sp_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 675,
+   "y": 1892,
+   "w": 63,
+   "h": 63,
+   "pxPerUnit": 2
+  },
+  "towerTorchInner_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 742,
+   "y": 1892,
+   "w": 53,
+   "h": 62,
+   "pxPerUnit": 2
+  },
+  "controllerBtn_DPad_None_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 799,
+   "y": 1892,
+   "w": 60,
+   "h": 61,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
   "streak_05_001": {
    "image": "ui/ui-0.png",
-   "x": 1998,
-   "y": 1630,
+   "x": 863,
+   "y": 1892,
    "w": 30,
    "h": 60,
    "pxPerUnit": 1
   },
   "streak_07_001": {
    "image": "ui/ui-0.png",
-   "x": 1690,
-   "y": 1698,
+   "x": 2,
+   "y": 1894,
    "w": 60,
    "h": 60,
    "pxPerUnit": 1
   },
-  "slidergroove_02": {
+  "deathMarker_bg_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 897,
+   "y": 1922,
+   "w": 52,
+   "h": 58,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -1.5
+  },
+  "GJ_importBtn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 953,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "GJ_manageBackupBtn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1011,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "dtrackBtn_global_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1069,
+   "y": 1922,
+   "w": 55,
+   "h": 55,
+   "pxPerUnit": 2
+  },
+  "dtrackBtn_local_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1128,
+   "y": 1922,
+   "w": 55,
+   "h": 55,
+   "pxPerUnit": 2
+  },
+  "dtrackBtn_search_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1187,
+   "y": 1922,
+   "w": 55,
+   "h": 55,
+   "pxPerUnit": 2
+  },
+  "sideBtn_chat_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1246,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_damageOff_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1304,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_damageOn_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1362,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_death_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1420,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_hide_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1478,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_marker_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1536,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_options_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1594,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_platUI_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1652,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_practiceUI_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1710,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_quests_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1768,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "sideBtn_time_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1826,
+   "y": 1922,
+   "w": 54,
+   "h": 55,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "threadBtn_delete_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1884,
+   "y": 1931,
+   "w": 53,
+   "h": 54,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -0.5
+  },
+  "threadBtn_export_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1941,
+   "y": 1931,
+   "w": 54,
+   "h": 54,
+   "pxPerUnit": 2,
+   "offsetX": 0.5,
+   "offsetY": -0.5
+  },
+  "threadBtn_selectAll_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 799,
+   "y": 1957,
+   "w": 57,
+   "h": 54,
+   "pxPerUnit": 2,
+   "offsetX": 1,
+   "offsetY": -0.5
+  },
+  "gjCoinUI_01_on_001.png": {
    "image": "ui/ui-0.png",
    "x": 2,
-   "y": 1737,
+   "y": 1958,
+   "w": 51,
+   "h": 51,
+   "pxPerUnit": 2
+  },
+  "gjCoinUI_02_on_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 742,
+   "y": 1958,
+   "w": 51,
+   "h": 51,
+   "pxPerUnit": 2
+  },
+  "GJ_noStarsIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1999,
+   "y": 1931,
+   "w": 47,
+   "h": 47,
+   "pxPerUnit": 2
+  },
+  "gjCoinUI_01_off_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 57,
+   "y": 1959,
+   "w": 47,
+   "h": 47,
+   "pxPerUnit": 2
+  },
+  "gjCoinUI_02_off_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 108,
+   "y": 1959,
+   "w": 47,
+   "h": 47,
+   "pxPerUnit": 2
+  },
+  "statInfoIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 159,
+   "y": 1959,
+   "w": 46,
+   "h": 46,
+   "pxPerUnit": 2
+  },
+  "gjCoinUI_01_collected_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 209,
+   "y": 1959,
+   "w": 45,
+   "h": 45,
+   "pxPerUnit": 2
+  },
+  "GJ_followIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 258,
+   "y": 1959,
+   "w": 39,
+   "h": 44,
+   "pxPerUnit": 2
+  },
+  "controllerBtn_LT_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 301,
+   "y": 1959,
+   "w": 58,
+   "h": 44,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "controllerBtn_RT_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 363,
+   "y": 1959,
+   "w": 58,
+   "h": 44,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "gjCoinUI_02_collected_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 425,
+   "y": 1959,
+   "w": 45,
+   "h": 44,
+   "pxPerUnit": 2
+  },
+  "slidergroove_02": {
+   "image": "ui/ui-0.png",
+   "x": 953,
+   "y": 1981,
    "w": 840,
    "h": 44,
    "pxPerUnit": 4
   },
+  "GJ_secretLock4_eyes_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 474,
+   "y": 1959,
+   "w": 88,
+   "h": 43,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": 4.5
+  },
+  "controllerBtn_LB_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 566,
+   "y": 1959,
+   "w": 60,
+   "h": 43,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "controllerBtn_RB_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 630,
+   "y": 1959,
+   "w": 60,
+   "h": 43,
+   "pxPerUnit": 2,
+   "offsetX": 0,
+   "offsetY": -0.5
+  },
+  "GJ_flagIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 694,
+   "y": 1959,
+   "w": 39,
+   "h": 42,
+   "pxPerUnit": 2
+  },
+  "youtubePlayButton_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1797,
+   "y": 1981,
+   "w": 60,
+   "h": 42,
+   "pxPerUnit": 2
+  },
+  "GJ_trophyIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 1999,
+   "y": 1982,
+   "w": 47,
+   "h": 40,
+   "pxPerUnit": 2
+  },
+  "GJ_attemptsIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 860,
+   "y": 1984,
+   "w": 43,
+   "h": 39,
+   "pxPerUnit": 2
+  },
+  "searchIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 907,
+   "y": 1984,
+   "w": 35,
+   "h": 35,
+   "pxPerUnit": 2
+  },
   "circle": {
    "image": "ui/ui-0.png",
-   "x": 1998,
-   "y": 1694,
+   "x": 1861,
+   "y": 1989,
    "w": 32,
    "h": 32,
    "pxPerUnit": 1
   },
   "sliderBar": {
    "image": "ui/ui-0.png",
-   "x": 1754,
-   "y": 1698,
+   "x": 474,
+   "y": 2006,
    "w": 128,
    "h": 32,
    "pxPerUnit": 4
   },
   "sliderBar2": {
    "image": "ui/ui-0.png",
-   "x": 1886,
-   "y": 1730,
+   "x": 606,
+   "y": 2006,
    "w": 128,
    "h": 32,
    "pxPerUnit": 4
   },
   "square": {
    "image": "ui/ui-0.png",
-   "x": 1754,
-   "y": 1734,
+   "x": 1897,
+   "y": 1989,
    "w": 32,
    "h": 32,
    "pxPerUnit": 1
   },
   "streak_01_001": {
    "image": "ui/ui-0.png",
-   "x": 1790,
-   "y": 1734,
+   "x": 1933,
+   "y": 1989,
    "w": 32,
    "h": 32,
    "pxPerUnit": 1
   },
   "streak_02_001": {
    "image": "ui/ui-0.png",
-   "x": 1826,
-   "y": 1734,
+   "x": 258,
+   "y": 2007,
    "w": 32,
    "h": 32,
    "pxPerUnit": 1
   },
   "streakb_01_001": {
    "image": "ui/ui-0.png",
-   "x": 1690,
-   "y": 1762,
+   "x": 294,
+   "y": 2007,
    "w": 32,
    "h": 32,
    "pxPerUnit": 1
   },
+  "deathMarker_red_global_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 330,
+   "y": 2007,
+   "w": 30,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "deathMarker_x_white_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 364,
+   "y": 2007,
+   "w": 30,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "death_skullIconGray_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 398,
+   "y": 2007,
+   "w": 31,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "death_skullIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 433,
+   "y": 2007,
+   "w": 31,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "death_skullIcon_glow_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 209,
+   "y": 2008,
+   "w": 31,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "death_wallIcon_glow_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 159,
+   "y": 2009,
+   "w": 30,
+   "h": 30,
+   "pxPerUnit": 2
+  },
+  "death_wallIconGray_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 57,
+   "y": 2010,
+   "w": 29,
+   "h": 29,
+   "pxPerUnit": 2
+  },
+  "death_wallIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 90,
+   "y": 2010,
+   "w": 29,
+   "h": 29,
+   "pxPerUnit": 2
+  },
+  "GJ_sfxIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 123,
+   "y": 2010,
+   "w": 29,
+   "h": 28,
+   "pxPerUnit": 2
+  },
+  "gj_songIcon_001.png": {
+   "image": "ui/ui-0.png",
+   "x": 2,
+   "y": 2013,
+   "w": 27,
+   "h": 26,
+   "pxPerUnit": 2
+  },
   "pixel": {
    "image": "ui/ui-0.png",
-   "x": 2040,
-   "y": 82,
+   "x": 946,
+   "y": 1984,
    "w": 2,
    "h": 2,
    "pxPerUnit": 2

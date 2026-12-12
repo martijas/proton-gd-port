@@ -61,8 +61,9 @@ function drawLayers(w: IconWidget, body: Affine, out: UiBatch, art: IconArt): vo
   const icon = art.icons.icon(w.iconKind, w.iconId);
   if (!icon) return;
   const dark = w.darken;
-  const c1 = dark ?? art.colour(w.colour1);
-  const c2 = dark ?? art.colour(w.colour2);
+  const c1 = dark ?? w.tint1 ?? art.colour(w.colour1);
+  const c2 = dark ?? w.tint2 ?? art.colour(w.colour2);
+  const glowTint = dark ?? (w.glowColour !== undefined && w.glowColour >= 0 ? art.colour(w.glowColour) : c2);
   const skip = (role: string): boolean => (role === "glow" && (!w.glow || !!dark)) || (role === "secondary" && !!dark);
   const entity = art.entity(w.iconKind);
   const clip = entity && w.clip && entity.animations[w.clip] ? w.clip : REST_CLIP[w.iconKind];
@@ -80,7 +81,7 @@ function drawLayers(w: IconWidget, body: Affine, out: UiBatch, art: IconArt): vo
         if (skip(role)) continue;
         for (const layer of icon.layers) {
           if (layer.role !== role || layer.part !== number) continue;
-          push(layer, local, out, art, c1, c2, w.alpha, dark);
+          push(layer, local, out, art, c1, c2, w.alpha, dark, glowTint);
         }
       }
     }
@@ -94,7 +95,7 @@ function drawLayers(w: IconWidget, body: Affine, out: UiBatch, art: IconArt): vo
       // Without a pose, a skeleton's first part is its body, and the body on
       // its own is still recognisably the icon.
       if (layer.part !== undefined && layer.part !== 1) continue;
-      push(layer, body, out, art, c1, c2, w.alpha, dark);
+      push(layer, body, out, art, c1, c2, w.alpha, dark, glowTint);
     }
   }
 }
@@ -108,6 +109,7 @@ function push(
   c2: { r: number; g: number; b: number },
   alpha: number | undefined,
   dark?: Tint,
+  glow: { r: number; g: number; b: number } = c2,
 ): void {
   const found = art.icons.frame(layer.n);
   if (!found) return;
@@ -117,7 +119,7 @@ function push(
   const quad: UiQuad = { u0: q.u0, v0: q.v0, du: q.du, dv: q.dv, unit, w: q.hw * 2, h: q.hh * 2, rotated: q.rotated };
   // The shape follows colour 1, the second layer and the outline colour 2,
   // and the fixed detail and the UFO's canopy are drawn as painted.
-  const tint: Tint = dark ?? (layer.role === "base" ? c1 : layer.role === "secondary" || layer.role === "glow" ? c2 : WHITE_TINT);
+  const tint: Tint = dark ?? (layer.role === "base" ? c1 : layer.role === "secondary" ? c2 : layer.role === "glow" ? glow : WHITE_TINT);
   const centre = apply(matrix, q.cx, q.cy);
   // The matrix carries scale and, for a limb, rotation; the quad's own size
   // comes through it too.

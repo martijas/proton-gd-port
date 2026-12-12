@@ -1,20 +1,19 @@
 // The player's numbers, and the achievements they add up to.
 //
-// Two screens that read the same progress. The stats are the counts the save
-// keeps; the achievements are the game's own list, read out of the binary,
-// shown only as far as this port can count them — the ones that need the
-// shop, online levels or the vaults are summed up in one line rather than
-// listed as things that will never happen here. Both sit in the game's popup
-// frame over the blue wash the rest of the menus share.
+// Two screens that read the same progress, both the game's drop-down table
+// over the dimmed menu. The stats are the game's list of counts, the ones
+// this port does not keep reading 0; the achievements are the game's own
+// list, read out of the binary, shown only as far as this port can count
+// them.
 
 import type { Game } from "../../game/game";
 import { achieved, achievementProgress, describeAchievement, parseReward, progressOf, type Progress } from "../../save/unlocks";
 import { FRAMES } from "../art";
-import { backArrow, corners, dropDown, gradient, label, listRowTint, NO_ART, spriteButton, tableBars, tableRect, type ArtLookup } from "../chrome";
+import { dropDown, label, listRowTint, NO_ART, spriteButton, tableBars, tableRect, type ArtLookup } from "../chrome";
 import type { IconKind } from "../../assets/iconTypes";
-import { UI_COLOURS } from "../render";
+import type { SaveV1 } from "../../save/schema";
 import type { Screen } from "../screen";
-import { rect, type Rect, type UiViewport } from "../viewport";
+import { rect, type UiViewport } from "../viewport";
 import { listMetrics, type Widget } from "../widgets";
 
 function progressFor(game: Game): Progress {
@@ -25,45 +24,93 @@ function progressFor(game: Game): Progress {
   );
 }
 
-/** The popup that holds either list. */
-function frame(view: UiViewport): Rect {
-  const w = Math.min(400, view.width - 60);
-  const h = Math.min(250, view.height - 60);
-  return rect(view.width / 2 - w / 2, view.height / 2 - h / 2 - 6, w, h);
+/** One row of the Stats list: its label and the number. */
+export interface StatRow {
+  label: string;
+  value: number;
 }
 
+/**
+ * The Stats list, in the game's order with its labels. Counts this port
+ * does not keep (diamonds, dailies, map packs, gauntlets, ratings, lists)
+ * read 0, as on a fresh save; players destroyed shows only once there are any.
+ * [2209 StatsLayer::customSetup; StatsCell::getTitleFromKey]
+ */
+export function statRows(save: SaveV1, p: Progress): StatRow[] {
+  const facts = new Map(save.savedLevels.map((l) => [l.id, l]));
+  let online = 0;
+  let insane = 0;
+  let onlineDemons = 0;
+  let userCoins = 0;
+  for (const [id, progress] of Object.entries(save.online)) {
+    userCoins += progress.coins.filter(Boolean).length;
+    if (progress.completions <= 0) continue;
+    online++;
+    const level = facts.get(Number(id));
+    if (level?.demon) onlineDemons++;
+    else if (level?.face === 5) insane++;
+  }
+  const rows: StatRow[] = [
+    { label: "Total Jumps:", value: p.jumps },
+    { label: "Total Attempts:", value: p.attempts },
+    { label: "Collected Stars:", value: p.stars },
+    { label: "Collected Diamonds:", value: 0 },
+    { label: "Total orbs collected:", value: Math.max(0, save.totals.orbs) },
+    { label: "Completed Levels:", value: p.completed.size },
+    { label: "Completed Online Levels:", value: online },
+    { label: "Completed Insane Levels:", value: insane },
+    { label: "Completed Demon Levels:", value: p.demons + onlineDemons },
+    { label: "Completed Daily Levels:", value: 0 },
+    { label: "Collected Secret Coins:", value: p.secretCoins },
+    { label: "Collected User Coins:", value: userCoins },
+    { label: "Completed Map Packs:", value: 0 },
+    { label: "Completed Gauntlets:", value: 0 },
+    { label: "Liked/Disliked Levels:", value: 0 },
+    { label: "Rated Levels:", value: 0 },
+    { label: "Collected List Rewards:", value: 0 },
+  ];
+  if (p.menuKills > 0) rows.push({ label: "Players destroyed:", value: p.menuKills });
+  return rows;
+}
+
+/** A Stats row's height. [2209 StatsLayer::customSetup: CustomListView type 2, 40 a row] */
+export const STAT_ROW = 40;
+
+/**
+ * The player's numbers in the game's drop-down table: gold labels on the
+ * left, gold numbers on the right, rows in alternating browns, over the
+ * dimmed menu. [2209 StatsLayer::customSetup; StatsCell::loadFromObject,
+ *  updateBGColor]
+ */
 export class StatsScreen implements Screen {
   readonly name = "stats";
-  readonly opaque = true;
+  readonly opaque = false;
+  readonly ticksBelow = false;
+  private scroll = 0;
 
   constructor(private readonly game: Game) {}
 
+  private rows(): StatRow[] {
+    return statRows(this.game.save.get(), progressFor(this.game));
+  }
+
   build(view: UiViewport): Widget[] {
     const art: ArtLookup = this.game.ui?.art ?? NO_ART;
-    const p = progressFor(this.game);
-    const save = this.game.save.get();
-    let completions = 0;
-    for (const level of Object.values(save.levels)) completions += level.completions;
-    const rows: Array<[string, string]> = [
-      ["Stars", String(p.stars)],
-      ["Secret coins", String(p.secretCoins)],
-      ["Levels completed", String(p.completed.size)],
-      ["Completions", String(completions)],
-      ["Demons beaten", String(p.demons)],
-      ["Practice completions", String(p.practised.size)],
-      ["Attempts", p.attempts.toLocaleString()],
-      ["Jumps", p.jumps.toLocaleString()],
-    ];
-    const box = frame(view);
-    const out: Widget[] = [gradient(view, UI_COLOURS.menuBlue), ...corners(view, ["bottomLeft", "bottomRight"]), ...backArrow(art, view, "pink")];
-    out.push({ kind: "panel", rect: box, frame: FRAMES.panel });
-    out.push(label(art, "Stats", view.width / 2, box.y + box.h + 16, { scale: 0.7 }));
-    const step = (box.h - 30) / rows.length;
-    rows.forEach(([name, value], i) => {
-      const y = box.y + box.h - 22 - i * step;
-      out.push(label(art, name, box.x + 24, y, { font: "goldFont", scale: 0.5, anchorX: 0 }));
-      out.push(label(art, value, box.x + box.w - 24, y, { scale: 0.45, anchorX: 1 }));
+    const list = tableRect(view);
+    const out: Widget[] = dropDown(art, view, "Stats");
+    const rows: Widget[][] = this.rows().map((row, i) => {
+      const mid = STAT_ROW / 2 - 1;
+      const labelScale = Math.min(0.7, art.fit?.("goldFont", row.label, 200, 0.7) ?? 0.7);
+      const value = String(Math.trunc(row.value));
+      const valueScale = Math.min(0.7, art.fit?.("goldFont", value, 100, 0.7) ?? 0.7);
+      return [
+        { kind: "fill", rect: rect(0, 0, list.w, STAT_ROW), tint: listRowTint(i) },
+        label(art, row.label, 20, mid, { font: "goldFont", scale: labelScale, anchorX: 0 }),
+        label(art, value, 330, mid, { font: "goldFont", scale: valueScale, anchorX: 1 }),
+      ];
     });
+    out.push({ kind: "list", id: "stats", rect: list, rowSize: STAT_ROW, rows, scroll: this.scroll });
+    out.push(...tableBars(art, view, "Stats"));
     return out;
   }
 
@@ -74,6 +121,14 @@ export class StatsScreen implements Screen {
       return true;
     }
     return false;
+  }
+
+  onDrag(id: string, _dx: number, dy: number): boolean {
+    if (id !== "stats") return false;
+    const rows = this.rows().map(() => []);
+    const metrics = listMetrics({ kind: "list", id, rect: tableRect(this.game.view), rowSize: STAT_ROW, rows, scroll: this.scroll });
+    this.scroll = Math.max(0, Math.min(metrics.maxScroll, this.scroll + dy));
+    return true;
   }
 
   onKey(code: string, down: boolean): boolean {
@@ -310,5 +365,9 @@ export function rewardLabel(reward: string | null): string {
       return "Unlocks a death effect";
     case "special":
       return "Unlocks a trail";
+    case "shipFire":
+      return "Unlocks a ship fire";
+    case "item":
+      return "Unlocks an extra";
   }
 }

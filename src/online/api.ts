@@ -54,7 +54,10 @@ export interface MapPack {
   stars: number;
   coins: number;
   face: number;
+  /** The name's colour. */
   colour: [number, number, number];
+  /** The progress bar's fill. [2209 MapPackCell::loadFromMapPack] */
+  barColour?: [number, number, number];
 }
 
 export interface Gauntlet {
@@ -74,8 +77,12 @@ export const LIST_TYPE = {
   magic: 7,
   ids: 10,
   awarded: 11,
+  followed: 12,
+  friends: 13,
   hallOfFame: 16,
   sent: 27,
+  /** Levels sent by rating advisors, reshuffled hourly. [2209 LevelSearchLayer::onHyped] */
+  hyped: 31,
 } as const;
 
 export interface LevelQuery {
@@ -89,6 +96,22 @@ export interface LevelQuery {
   len?: string;
   /** Only levels that award stars. */
   star?: boolean;
+  // The Advanced Options filters. [2209 MoreSearchLayer; GameLevelManager::getSearchObject]
+  /** Only levels not yet beaten, or only those beaten; `completedLevels` says which are. */
+  uncompleted?: boolean;
+  onlyCompleted?: boolean;
+  completedLevels?: readonly number[];
+  original?: boolean;
+  coins?: boolean;
+  twoPlayer?: boolean;
+  /** An official song by its index (as the game counts, from 1), or a custom song by its id. */
+  song?: number;
+  customSong?: boolean;
+  noStar?: boolean;
+  featured?: boolean;
+  epic?: boolean;
+  legendary?: boolean;
+  mythic?: boolean;
 }
 
 export function searchLevels(query: LevelQuery, page: number): Promise<LevelPage> {
@@ -96,6 +119,67 @@ export function searchLevels(query: LevelQuery, page: number): Promise<LevelPage
   const raw = query.str ?? "";
   const str = query.type === LIST_TYPE.ids ? raw.replace(/[^0-9,]/g, "").slice(0, 400) : raw.replace(/[^\x20-\x7e]/g, "").slice(0, 40);
   return robtop.searchLevels({ ...query, str, page });
+}
+
+/** An online level list: a creator's set of levels, with a reward once all are beaten. [2209 GJLevelList] */
+export interface OnlineList {
+  id: number;
+  name: string;
+  description: string;
+  author: string;
+  /** The face the creator chose: -1 none, 0 auto, 1-5, 6-10 the demons as `OnlineLevel.face` counts them. */
+  face: number;
+  downloads: number;
+  likes: number;
+  featured: boolean;
+  version: number;
+  levels: number[];
+  /** Diamonds for beating `levelsToClaim` of the levels; 0 when the list rewards nothing. */
+  diamonds: number;
+  levelsToClaim: number;
+}
+
+export interface ListPage {
+  lists: OnlineList[];
+  total: number;
+  perPage: number;
+}
+
+export interface ListQuery {
+  type: number;
+  str?: string;
+  diff?: string;
+  demonFilter?: number;
+  star?: boolean;
+}
+
+/** Online lists, as the search page's list mode and Top Lists find them. [2209 GameLevelManager::getLevelLists] */
+export function searchLists(query: ListQuery, page: number): Promise<ListPage> {
+  const str = (query.str ?? "").replace(/[^\x20-\x7e]/g, "").slice(0, 40);
+  return robtop.searchLists({ ...query, str, page });
+}
+
+/** One comment under a level. */
+export interface LevelComment {
+  id: number;
+  text: string;
+  author: string;
+  likes: number;
+  /** "5 days", as the servers word it. */
+  age: string;
+  /** The author's best on the level, when they shared it. */
+  percent: number;
+}
+
+export interface CommentPage {
+  comments: LevelComment[];
+  total: number;
+  perPage: number;
+}
+
+/** A level's comments, most liked or most recent first. [2209 GameLevelManager::getLevelComments] */
+export function levelComments(levelId: number, page: number, mostLiked: boolean): Promise<CommentPage> {
+  return robtop.levelComments(levelId, page, mostLiked);
 }
 
 export function mapPacks(page: number): Promise<{ packs: MapPack[]; total: number; perPage: number }> {

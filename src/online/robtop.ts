@@ -5,7 +5,7 @@
 // form on unchanged. The colon-separated replies are turned into the shapes
 // api.ts hands the screens.
 
-import type { Gauntlet, LevelPage, MapPack, OnlineLevel, OnlineSong } from "./api";
+import type { CommentPage, Gauntlet, LevelComment, LevelPage, ListPage, MapPack, OnlineLevel, OnlineList, OnlineSong } from "./api";
 import { serverBase } from "./hostConfig";
 
 /** A failure with a sentence a player can read. */
@@ -28,6 +28,8 @@ export const ENDPOINTS = [
   "getGJGauntlets21.php",
   "getGJSongInfo.php",
   "getGJUsers20.php",
+  "getGJLevelLists.php",
+  "getGJComments21.php",
 ] as const;
 export type Endpoint = (typeof ENDPOINTS)[number];
 
@@ -223,10 +225,17 @@ export function parseMapPacks(text: string): { packs: MapPack[]; total: number; 
         coins: int(k.get("5")),
         face: PACK_FACE[int(k.get("6"))] ?? 0,
         colour: [rgb[0] ?? 255, rgb[1] ?? 255, rgb[2] ?? 255] as [number, number, number],
+        barColour: colourOf(k.get("8"), [rgb[0] ?? 255, rgb[1] ?? 255, rgb[2] ?? 255]),
       };
     });
   const [total, , perPage] = (pageSec ?? "").split(":").map(int);
   return { packs, total: total || packs.length, perPage: perPage || 10 };
+}
+
+function colourOf(v: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  if (!v) return fallback;
+  const rgb = v.split(",").map((n) => Math.max(0, Math.min(255, int(n))));
+  return rgb.length === 3 ? [rgb[0], rgb[1], rgb[2]] : fallback;
 }
 
 export function parseGauntlets(text: string): Gauntlet[] {
@@ -266,6 +275,52 @@ export interface Search {
   demonFilter?: number;
   len?: string;
   star?: boolean;
+  uncompleted?: boolean;
+  onlyCompleted?: boolean;
+  completedLevels?: readonly number[];
+  original?: boolean;
+  coins?: boolean;
+  twoPlayer?: boolean;
+  song?: number;
+  customSong?: boolean;
+  noStar?: boolean;
+  featured?: boolean;
+  epic?: boolean;
+  legendary?: boolean;
+  mythic?: boolean;
+}
+
+/**
+ * The form a level search posts, filters and all.
+ * [2209 GJSearchObject::getKey ("&uncompleted=%i&onlyCompleted=%i&featured=%i&original=%i&twoPlayer=%i&coins=%i",
+ *  then &epic, &legendary, &mythic, &song (&customSong), &completedLevels); GameLevelManager::getSearchObject
+ *  (&noStar=1 or &star=1, &demonFilter)]
+ */
+export function searchParams(q: Search, str: string): Record<string, string | number> {
+  const params: Record<string, string | number> = { type: q.type, str, page: q.page, total: 0 };
+  if (q.diff) params.diff = q.diff;
+  if (q.demonFilter) params.demonFilter = q.demonFilter;
+  if (q.len) params.len = q.len;
+  if (q.noStar) params.noStar = 1;
+  else if (q.star) params.star = 1;
+  const completed = (q.completedLevels ?? []).filter((n) => Number.isInteger(n) && n > 0).slice(0, 500);
+  if ((q.uncompleted || q.onlyCompleted) && completed.length > 0) {
+    if (q.uncompleted) params.uncompleted = 1;
+    else params.onlyCompleted = 1;
+    params.completedLevels = `(${completed.join(",")})`;
+  }
+  if (q.featured) params.featured = 1;
+  if (q.original) params.original = 1;
+  if (q.twoPlayer) params.twoPlayer = 1;
+  if (q.coins) params.coins = 1;
+  if (q.epic) params.epic = 1;
+  if (q.legendary) params.legendary = 1;
+  if (q.mythic) params.mythic = 1;
+  if (q.song !== undefined && q.song > 0) {
+    params.song = q.song;
+    if (q.customSong) params.customSong = 1;
+  }
+  return params;
 }
 
 export function searchLevels(q: Search): Promise<LevelPage> {
@@ -277,12 +332,7 @@ export function searchLevels(q: Search): Promise<LevelPage> {
       if (!id) return { levels: [], total: 0, page: q.page, perPage: 10 };
       str = String(id);
     }
-    const params: Record<string, string | number> = { type: q.type, str, page: q.page, total: 0 };
-    if (q.diff) params.diff = q.diff;
-    if (q.demonFilter) params.demonFilter = q.demonFilter;
-    if (q.len) params.len = q.len;
-    if (q.star) params.star = 1;
-    return parseLevelPage(await post("getGJLevels21.php", params), q.page);
+    return parseLevelPage(await post("getGJLevels21.php", searchParams(q, str)), q.page);
   });
 }
 
@@ -344,6 +394,89 @@ export function songInfo(id: number): Promise<CustomSong | null> {
     if (/^-\d+$/.test(text)) return null;
     return parseSong(text);
   });
+}
+
+// --- lists -------------------------------------------------------------------
+
+export function parseLists(text: string): ListPage {
+  if (text === "" || /^-\d+$/.test(text)) return { lists: [], total: 0, perPage: 10 };
+  const [listSec, userSec, pageSec] = text.split("#");
+  const authors = parseAuthors(userSec);
+  const lists: OnlineList[] = (listSec ?? "")
+    .split("|")
+    .filter(Boolean)
+    .map((entry) => {
+      const k = pairs(entry);
+      const face = int(k.get("7"));
+      return {
+        id: int(k.get("1")),
+        name: printable(k.get("2") ?? "", 40) || "Unnamed",
+        description: printable(base64Text(k.get("3")), 300),
+        author: printable(k.get("50") ?? "", 20) || authors.get(int(k.get("49"))) || "",
+        face: face < 0 ? -1 : face,
+        downloads: int(k.get("10")),
+        likes: int(k.get("14")),
+        featured: int(k.get("19")) > 0,
+        version: int(k.get("5")),
+        levels: (k.get("51") ?? "").split(",").map(int).filter((n) => n > 0),
+        diamonds: Math.max(0, int(k.get("55"))),
+        levelsToClaim: Math.max(0, int(k.get("56"))),
+      };
+    })
+    .filter((l) => l.id > 0);
+  const [total, , perPage] = (pageSec ?? "").split(":").map(int);
+  return { lists, total: total || lists.length, perPage: perPage || 10 };
+}
+
+export interface ListSearch {
+  type: number;
+  str: string;
+  page: number;
+  diff?: string;
+  demonFilter?: number;
+  star?: boolean;
+}
+
+export function searchLists(q: ListSearch): Promise<ListPage> {
+  return remember(`lists:${JSON.stringify(q)}`, 90_000, async () => {
+    const params: Record<string, string | number> = { type: q.type, str: q.str, page: q.page, total: 0 };
+    if (q.diff) params.diff = q.diff;
+    if (q.demonFilter) params.demonFilter = q.demonFilter;
+    if (q.star) params.star = 1;
+    return parseLists(await post("getGJLevelLists.php", params));
+  });
+}
+
+// --- comments ----------------------------------------------------------------
+
+/** `2~text~4~likes~9~age~6~id~10~percent:1~name~…|…#total:offset:count` */
+export function parseComments(text: string): CommentPage {
+  if (text === "" || /^-\d+$/.test(text)) return { comments: [], total: 0, perPage: 10 };
+  const [body, pageSec] = text.split("#");
+  const comments: LevelComment[] = (body ?? "")
+    .split("|")
+    .filter(Boolean)
+    .map((entry) => {
+      const [c, u] = entry.split(":");
+      const k = pairs(c ?? "", "~");
+      const user = pairs(u ?? "", "~");
+      return {
+        id: int(k.get("6")),
+        text: printable(base64Text(k.get("2")), 200),
+        author: printable(user.get("1") ?? "", 20),
+        likes: int(k.get("4")),
+        age: printable(k.get("9") ?? "", 20),
+        percent: Math.max(0, Math.min(100, int(k.get("10")))),
+      };
+    });
+  const [total, , perPage] = (pageSec ?? "").split(":").map(int);
+  return { comments, total: total || comments.length, perPage: perPage || 10 };
+}
+
+export function levelComments(levelId: number, page: number, mostLiked: boolean): Promise<CommentPage> {
+  return remember(`comments:${levelId}:${page}:${mostLiked ? 1 : 0}`, 60_000, async () =>
+    parseComments(await post("getGJComments21.php", { levelID: levelId, page, total: 0, mode: mostLiked ? 1 : 0 })),
+  );
 }
 
 export function mapPacks(page: number): Promise<{ packs: MapPack[]; total: number; perPage: number }> {

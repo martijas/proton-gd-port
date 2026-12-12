@@ -30,6 +30,7 @@ import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
 import { LOW_DETAIL_FPS, lowDetailOn, TEXTURE_RES, type LevelProgress } from "../save/schema";
 import { SaveStore } from "../save/store";
+import { DeathTrackerRun } from "../deathTracker/run";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
 import { FRAMES, UiArt } from "../ui/art";
 import { UI_COLOURS } from "../ui/render";
@@ -97,6 +98,8 @@ export interface LevelRun {
    * nothing. A fresh attempt clears it; a practice respawn does not.
    */
   cheated: boolean;
+  /** The death tracker for this visit (src/deathTracker/run.ts). */
+  tracker?: DeathTrackerRun;
 }
 
 /** A start position the StartPos Spoofer laid: the run as it stood, to start from again. */
@@ -197,6 +200,11 @@ export class Game {
   private nextSpoofKey = -2;
   /** The start the attempt in progress began from, in the switcher's terms: see startPosChoice. */
   currentStart = -1;
+  /**
+   * Set once the pause menu's StartPos picker has chosen a start for this
+   * visit, so `startPosChoice` holds without the StartPos Switcher mod.
+   */
+  private startPosPicked = false;
 
   constructor(readonly canvas: HTMLCanvasElement) {
     this.gl = new GlContext(canvas);
@@ -336,8 +344,10 @@ export class Game {
   private async begin(start: Pick<LevelRun, "id" | "name" | "level" | "online" | "demo" | "practice">, track: LevelTrack | undefined): Promise<void> {
     const { level } = start;
     this.run = { ...start, lastPercent: 0, attemptStartedAt: performance.now(), jumps: 0, attemptLabel: { x: 0, y: 0 }, attempt: 0, cheated: false };
+    this.run.tracker = new DeathTrackerRun(this.save, { id: start.id, online: start.online !== undefined || start.demo === true }, !level.header.platformer);
     this.jumpsPending = 0;
     this.startPosChoice = undefined;
+    this.startPosPicked = false;
     this.forgetSpoofedStarts();
     this.mods.levelEntered();
     // Guide art is baked into the draw list; read the options before the bake.
@@ -462,7 +472,7 @@ export class Game {
         practice: run.practice,
         shader: previous,
         persistent,
-        startPosition: this.mods.on("startposSwitcher") ? this.startPosChoice : undefined,
+        startPosition: this.mods.on("startposSwitcher") || this.startPosPicked ? this.startPosChoice : undefined,
       });
       if (sim.startPosition >= 0) run.startState = { sim, snapshot: sim.snapshot() };
     }
@@ -485,6 +495,7 @@ export class Game {
     if (run.attempt > 1 && !this.mods.on("noRespawnFlash")) this.scene.playSpawnEffect();
     run.attemptLabel = this.attemptLabelAt(run.attempt === 1 && !run.level.header.platformer);
     this.mods.attemptStarted(sim, seed);
+    this.trackAttempt(sim);
     // A platformer that had started holds still for a moment, then starts
     // its music; any other attempt starts at once. A start position has
     // warmed the level up; the music starts where it got to.
@@ -583,6 +594,20 @@ export class Game {
   }
 
   /**
+   * The pause menu's StartPos picker: a fresh attempt from the start position
+   * at this object index, or from the level's start for -1.
+   * [2209 PauseLayer::onResume → PlayLayer::switchToStartPosObject]
+   */
+  pickStartPos(index: number): void {
+    const run = this.run;
+    if (!run) return;
+    this.startPosChoice = index;
+    this.startPosPicked = true;
+    run.startState = null;
+    this.restart();
+  }
+
+  /**
    * The end screen's replay: the visit's attempts and jumps start over, and
    * practice ends, before a fresh attempt from the start whose label stands
    * above the camera's centre.
@@ -659,7 +684,23 @@ export class Game {
     run.attemptLabel = this.attemptLabelAt(false);
     this.mods.respawned(sim);
     this.audio.respawn(sim, this.practiceMusic(), kept);
+    this.trackAttempt(sim);
   }
+
+  /**
+   * Tells the death tracker an attempt began: where it starts, and whether a
+   * button is already down. [2209 PlayLayer::resetLevel +0x3794, +0x7b0]
+   */
+  private trackAttempt(sim: Sim): void {
+    const run = this.run;
+    if (!run?.tracker) return;
+    const held = this.input.held || this.input.held2 || this.input.left || this.input.right;
+    run.tracker.attemptStarted(Math.min(99, Math.max(0, Math.floor(Math.fround(Math.fround(sim.progress()) * 100)))), held, !this.runSaves(), sim.tick);
+    this.trackerJump = held;
+  }
+
+  /** Whether a button was down at the last step, so the tracker sees each press once. */
+  private trackerJump = false;
 
   /**
    * A line at the bottom of the screen for a moment, for a button whose
@@ -754,6 +795,9 @@ export class Game {
 
   /** Ends the run and goes back to wherever the player came from. */
   endLevel(): void {
+    // Leaving counts the attempt's play time. [2209 PlayLayer::onQuit: dtFlushCells, dtCommitPlaytime]
+    const run = this.run;
+    if (run?.tracker && this.sim) run.tracker.commit((this.sim.tick - run.tracker.startTick) / TICK_RATE, run.practice, !this.runSaves());
     this.audio.stopLevel();
     this.audio.setMusicSpeed(1);
     this.loop.timeScale = 1;
@@ -800,6 +844,9 @@ export class Game {
     if (this.run && this.mods.blocksSaving()) this.run.cheated = true;
     this.mods.prepare(sim);
     const [p1, p2] = this.mods.inputs(sim, this.input.input(1), this.input.input(2));
+    const down = p1.jump || p2.jump || p1.left || p1.right;
+    if ((down && !this.trackerJump) || p1.tap || p2.tap) this.run?.tracker?.pressed();
+    this.trackerJump = down;
     sim.step(p1, sim.state2 ? p2 : NO_INPUT);
     this.mods.stepped(sim);
     // A platformer's checkpoint object lays one down in practice and in a
@@ -826,7 +873,10 @@ export class Game {
   commitJumps(): void {
     const n = this.jumpsPending;
     this.jumpsPending = 0;
-    if (n > 0 && this.runSaves()) this.save.set((save) => void (save.totals.jumps += n));
+    if (!(n > 0) || !this.runSaves()) return;
+    const run = this.run;
+    if (run) this.save.recordLevelJumps(run.id, n, run.online !== undefined || run.demo === true);
+    else this.save.set((save) => void (save.totals.jumps += n));
   }
 
   /** Practice lays a checkpoint by itself after a stretch on the ground. */

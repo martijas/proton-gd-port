@@ -1,23 +1,33 @@
 // Settings, as the game lays them out: a green table that drops down over the
-// main menu with seven buttons and the two volume sliders, the Options pages
-// of check boxes, and the Video Options popup.
+// main menu with seven buttons and the two volume sliders; Options, the grey
+// tabbed popup of boxes (also the pause menu's gear); How To Play; Support and
+// its links; and the port's own Video Options and Server pages.
 //
 // Every change writes through to the save at once rather than on the way out —
 // closing a pane is not an event the game gets. Only Video Options waits for
 // Apply, as the game's does.
 //
-// [gdp GJDropDownLayer::init :359849, GJListLayer::init :340867,
-//  OptionsLayer::customSetup :360395, MoreOptionsLayer::init :363268 and
-//  addToggle :362945, nextPosition :362704, VideoOptionsLayer::init :364485]
+// [2209 OptionsLayer::customSetup; GameSettingsLayer::init, buildTabContent,
+//  addSpecialContent, valueDidChange; TutorialLayer::init; SupportLayer::customSetup;
+//  gdp VideoOptionsLayer::init :364485]
 
 import type { Game } from "../../game/game";
+import { assetUrl } from "../../assets/paths";
 import { hostConfig, type HostConfig } from "../../online/hostConfig";
 import { FRAMES, type FontName } from "../art";
 import { dropDown, label, listRowTint, NO_ART, openLink, shade, sizeOf, spriteButton, tableBars, tableRect, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Screen } from "../screen";
-import { lowDetailOn, TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
+import { gvOn, lowDetailOn, setGv, shopItemOwned, TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
+import { pageArrows, TABBED, tabbedPanel, tabRow } from "../tabbedPopup";
+import { TextField } from "../textField";
+import { KeybindingsScreen } from "./keybindings";
+import { richLineCount, richText, type RichTextOptions } from "./alert";
 import { rect, type UiViewport } from "../viewport";
 import { listMetrics, sliderValueAt, type Widget } from "../widgets";
+import { DialogScreen } from "../dialog";
+import { countUserCoins } from "./menu";
+import { GUARD, GUARD_LINES, line, LockLines } from "./secrets/doors";
+import { VAULT_USER_COINS, VaultScreen } from "./secrets/vault";
 
 type SaveData = ReturnType<Game["save"]["get"]>;
 
@@ -107,6 +117,9 @@ function slider(id: string, cx: number, y: number, value: number): Widget[] {
 /** The groove is the art's own size; the thumb and bar are sized to the reference. [meas] */
 const SLIDER = { w: 210, h: 16, inset: 4, bar: 8, thumb: 1 };
 
+/** Where Rate goes: the game's own store page, the one the PC version is sold on. */
+const RATE_URL = "https://store.steampowered.com/app/322170/Geometry_Dash/";
+
 // ---------------------------------------------------------------------------
 // The hub
 
@@ -179,7 +192,7 @@ export class SettingsScreen implements Screen {
         this.game.stack.push(new AccountScreen(this.game));
         return true;
       case "howToPlay":
-        this.game.say("Tap, click or press Space to jump. Hold to keep jumping.");
+        this.game.stack.push(new TutorialScreen(this.game));
         return true;
       case "songs":
         this.game.stack.push(new SongsScreen(this.game));
@@ -188,13 +201,14 @@ export class SettingsScreen implements Screen {
         this.game.stack.push(new SupportScreen(this.game));
         return true;
       case "rate":
-        this.game.say("That isn't in this version yet.");
+        // The game opens its store page to be rated. [2209 OptionsLayer::onRate -> GameManager::rateGame]
+        openLink(RATE_URL);
         return true;
       case "server":
         this.game.stack.push(new HostInfoScreen(this.game));
         return true;
       case "vault":
-        this.game.say("Collect 10 user coins to open the vault.");
+        this.openVault();
         return true;
       case "menuMusic":
         changeSettings(this.game, (s) => void (s.menuMusic = !s.menuMusic));
@@ -202,6 +216,23 @@ export class SettingsScreen implements Screen {
         return true;
     }
     return false;
+  }
+
+  /** The Guard's place in his lines while this page is up. [2209 OptionsLayer +0x298] */
+  private readonly guard = new LockLines(GUARD_LINES);
+
+  /**
+   * Ten user coins open The Vault in place of the menu; short of them, The
+   * Guard turns the player away. [2209 OptionsLayer::onSecretVault]
+   */
+  private openVault(): void {
+    if (countUserCoins(this.game) >= VAULT_USER_COINS) {
+      this.game.audio.ui("play");
+      this.game.stack.pop();
+      this.game.stack.push(new VaultScreen(this.game));
+      return;
+    }
+    this.game.stack.push(new DialogScreen(this.game, [line(GUARD, this.guard.next())], { colour: GUARD.box }));
   }
 
   onDrag(id: string, _dx: number, _dy: number, x: number): boolean {
@@ -226,150 +257,544 @@ export class SettingsScreen implements Screen {
 }
 
 // ---------------------------------------------------------------------------
-// The Options pages
+// Options: the grey tabbed popup
 
-interface Toggle {
+/** One row of a tab: a game-variable box, the progress bar's, Practice Music Sync's, or a page break. */
+export type OptionEntry =
+  | { kind: "gv"; id: string; text: string; info?: string }
+  | { kind: "bar"; text: string }
+  | { kind: "sync"; text: string; info: string }
+  | { kind: "break" };
+
+export interface OptionsTab {
   id: string;
-  text: string;
-  info: string;
-  /** Set when this version actually does what the box says. The rest keep the game's label and say so when tapped. */
-  get?: (s: Settings) => boolean;
-  set?: (s: Settings, on: boolean) => void;
+  label: string;
+  entries: readonly OptionEntry[];
 }
 
-interface Page {
-  title: string;
-  toggles: Toggle[];
-  /** The folder on Audio, the face on Other. [objectsForPage of pages 5 and 6] */
-  corner?: "songs" | "profile";
-}
+const gv = (id: string, text: string, info?: string): OptionEntry => ({ kind: "gv", id, text, info });
 
 /**
- * One row of the game's own list, then a page break where it calls
- * offsetToNextPage. Ten toggles fill a page on their own.
- * [gdp MoreOptionsLayer::addToggle :362987, offsetToNextPage :362621]
+ * Every box, tab by tab, in the game's order, with its own label and info.
+ * The editor's boxes are kept and saved though the port has no editor, so
+ * the tab reads as the game's. Hide Mod Buttons (0235) is for moderators.
+ * [2209 GameSettingsLayer::setupTabs, buildTabContent]
  */
-const NOT_YET = "That isn't in this version yet.";
-
-const PAGES: readonly Page[] = [
+export const OPTIONS_TABS: readonly OptionsTab[] = [
   {
-    title: "Gameplay",
-    toggles: [
-      { id: "0026", text: "Auto-Retry", info: "Restarts level upon death automatically.", get: (s) => s.autoRetry, set: (s, on) => void (s.autoRetry = on) },
-      { id: "0052", text: "Enable Faster Reset", info: "Restarts in 0.5 s instead of 1.0 s upon death." },
-      { id: "clickBetween", text: "Click Between Steps", info: NOT_YET },
-      { id: "clickOn", text: "Click On Steps", info: NOT_YET },
-      { id: "lockCursor", text: "Lock Cursor In-Game", info: NOT_YET },
-      { id: "0010", text: "Flip 2-Player\nControls", info: "Flips which side controls which player during 2-player mode." },
-      { id: "0011", text: "Always Limit\nControls", info: "Limits player 1 controls to one side even when dual mode is inactive." },
-      { id: "thumbstick", text: "Disable Thumbstick", info: NOT_YET },
-      { id: "quickKeys", text: "Enable Quick Keys", info: NOT_YET },
+    id: "gameplay",
+    label: "Gameplay",
+    entries: [
+      gv("0026", "Auto-Retry", "Restarts level upon death automatically."),
+      gv("0052", "Faster Reset", "Restarts in 0.5s instead of 1.0s upon death."),
+      gv("0177", "Click Between Steps", "Toggles substeps on, allowing you to click in-between the default normal steps. This may affect performance."),
+      gv("0176", "Click On Steps", "Allows you to click on every step, regardless of your refresh rate. This is beneficial for users below 240 Hz."),
+      gv("0010", "Flip 2-Player\nControls", "Flips which side controls which player during 2-player mode."),
+      gv("0011", "Always Limit\nControls", "Limits player 1 controls to one side even when dual mode is inactive."),
+      gv("0203", "Disable Auto\nCreator Controls", "Ignores creator controls in platformer levels."),
+      { kind: "bar", text: "Progress Bar" },
+      gv("0040", "Percentage"),
+      gv("0145", "Show Time"),
     ],
   },
   {
-    title: "Visual",
-    toggles: [
-      { id: "showCursor", text: "Show Cursor In-Game", info: NOT_YET },
-      { id: "0135", text: "Hide Attempts", info: "Hides the attempt counter when playing levels." },
-      { id: "0015", text: "Flip Pause Button", info: "Flips the location of the pause button." },
-      {
-        id: "0129",
-        text: "Disable Portal Guide",
-        info: "Disables extra indicators on portals.",
-        get: (s) => s.disablePortalGuide,
-        set: (s, on) => void (s.disablePortalGuide = on),
-      },
-      {
-        id: "0130",
-        text: "Enable Orb Guide",
-        info: "Enables extra indicators on orbs.",
-        get: (s) => s.orbGuide,
-        set: (s, on) => void (s.orbGuide = on),
-      },
-      { id: "0140", text: "Disable Orb Scale", info: "Disables the scaling effect on all orbs." },
-      { id: "0141", text: "Disable Trigger\nOrb Scale", info: "Disables the scaling effect on only trigger orbs." },
-      { id: "0172", text: "Disable Shake", info: "Disables shake effects." },
-      { id: "0014", text: "Disable Explosion\nShake", info: "Disables the shake effect that happens upon death." },
-      { id: "0072", text: "Disable Gravity\nEffect", info: "Disables the effect that happens upon changing gravity." },
+    id: "visual",
+    label: "Visual",
+    entries: [
+      gv("0135", "Hide Attempts", "Hides the attempt counter when playing levels."),
+      gv("0015", "Flip Pause Button", "Flips the location of the pause button."),
+      gv("0129", "Disable Portal Guide", "Disables extra indicators on portals."),
+      gv("0130", "Orb Guide", "Enables extra indicators on orbs."),
+      gv("0140", "Disable Orb Scale", "Disables the scaling effect on all orbs."),
+      gv("0141", "Disable Trigger\nOrb Scale", "Disables the scaling effect on only trigger orbs."),
+      gv("0172", "Disable Shake", "Disables shake effects."),
+      gv("0014", "Disable Explosion\nShake", "Disables the shake effect that happens upon death."),
+      gv("0072", "Disable Gravity\nEffect", "Disables the effect that happens upon changing gravity."),
+      gv("0060", "Default Mini Icon", "Sets player icon in mini mode to default."),
+      gv("0061", "Switch Spider\nTeleport Color", "Toggles between main and secondary color for the teleport effect in spider mode."),
+      gv("0062", "Switch Dash\nFire Color", "Toggles between main and secondary color for the fire effect from dash orbs."),
+      gv("0096", "Switch Wave\nTrail Color", "Toggles between main and secondary color for the trail in wave mode."),
+      gv("0196", "Disable Player\nTrail", "Hides the player trail in all modes except wave, including the trail from orbs and pads."),
+      gv("0197", "Disable Wave\nTrail", "Hides the trail in wave mode."),
+      gv("0174", "Hide Playtest Text", "Hides text in the top left when using start positions or ignore damage."),
+      gv("0179", "Hitbox On Death", "Shows hitboxes upon death in both normal and practice mode."),
+      gv("0214", "Hitbox Trail\nOn Death", "Shows a hitbox trail when you die, in normal and practice mode."),
+      gv("0217", "Hitbox Trail\nHighlight", "Draws the hitbox trail in solid red with no fade. Easier to see on some backgrounds."),
     ],
   },
   {
-    title: "Visual",
-    toggles: [
-      { id: "0060", text: "Default Mini Icon", info: "Sets player icon in mini mode to default." },
-      { id: "0061", text: "Switch Spider\nTeleport Color", info: "Toggles between main and secondary color for the teleport effect in spider mode." },
-      { id: "0062", text: "Switch Dash\nFire Color", info: "Toggles between main and secondary color for the fire effect from dash orbs." },
-      { id: "0096", text: "Switch Wave\nTrail Color", info: "Toggles between main and secondary color for the trail in wave mode." },
-      { id: "0174", text: "Hide Playtest Text", info: "Hides text in the top left when using start positions or ignore damage." },
-      { id: "hitboxDeath", text: "Hitbox On Death", info: NOT_YET },
+    id: "practice",
+    label: "Practice",
+    entries: [
+      gv("0134", "Hide Attempts", "Hides the attempt counter when playing levels in practice mode."),
+      gv("0027", "Auto-Checkpoints", "Places checkpoints automatically in practice mode."),
+      gv("0234", "No Auto-Checkpoints\nFor Start Pos", "Disables automatic checkpoints when using StartPos in Practice mode."),
+      gv("0068", "Quick-Checkpoints", "Tries to place checkpoints more often in practice mode."),
+      gv("0100", "Death Effect", "Shows death effects in practice mode."),
+      gv("0212", "Skip Death Triggers", "Skips <cy>On Death</c> triggers and extra reset time in practice mode."),
+      gv("0125", "Normal Music\nIn Editor", "Plays normal music in sync to editor levels in practice mode."),
+      gv("0166", "Show Hitboxes", "Shows hitboxes while in practice mode."),
+      gv("0171", "Disable Player Hitbox", "Disables the player's hitbox in practice mode\n(if hitboxes are shown)."),
+      gv("0213", "Show Hitbox Trail", "Shows a hitbox trail in practice mode."),
+      gv("0146", "Disable Checkpoints"),
     ],
   },
   {
-    title: "Practice",
-    toggles: [
-      { id: "hidePractice", text: "Hide Practice Buttons", info: NOT_YET },
-      { id: "0134", text: "Hide Attempts", info: "Hides the attempt counter when playing levels in practice mode." },
-      { id: "0027", text: "Enable Auto-Checkpoints", info: "Places checkpoints automatically in practice mode." },
-      { id: "0068", text: "Enable Quick\nCheckpoints", info: "Tries to place checkpoints more often in practice mode." },
-      { id: "0100", text: "Enable Death Effect", info: "Shows death effects in practice mode." },
-      { id: "0125", text: "Enable Normal Music\nIn Editor", info: "Plays normal music in sync to editor levels in practice mode." },
-      { id: "0166", text: "Show Hitboxes", info: "Shows hitboxes while in practice mode." },
-      { id: "0171", text: "Disable Player Hitbox", info: "Disables the player's hitbox in practice mode\n(if hitboxes are shown)." },
+    id: "editor",
+    label: "Editor",
+    entries: [
+      gv("0044", "Draw Trigger Boxes", "Draws the hitbox for touch triggered objects."),
+      gv("0046", "Playtest No UI", "Hides part of the editor's user interface during playtesting."),
+      gv("0002", "Playtest Music", "Plays music during playtesting."),
+      gv("0043", "Effect Lines", "Shows a vertical line for triggers to indicate where they are activated."),
+      gv("0058", "Duration Lines", "Shows a horizontal line for triggers to indicate how long they are active."),
+      gv("0039", "Grid On Top", "Shows the grid on top of objects in editor."),
+      gv("0079", "Playtest No Grid", "Hides grid during playtesting."),
+      gv("0078", "Hide Background", "Hides background in editor."),
+      gv("0097", "Link Controls", "Enables option to link objects together in the editor. Linked objects are always selected and deleted together."),
+      gv("0057", "Hold To Swipe", "Enables swiping after holding down anywhere on the grid for a short duration. Useful when selecting objects without the need to toggle swiping manually."),
+      { kind: "break" },
+      gv("0059", "Swipe Cycle Mode", "Cycles through touched objects instead of adding to selection when tapping in the same position while swiping is enabled. Useful if you want to select multiple objects that are mixed with other objects."),
+      gv("0103", "Layer Locking", "Allows you to click on the editor layer number to lock and unlock a layer."),
+      gv("0149", "Show Clicks", "Shows a marker during playtesting when the player clicks."),
+      gv("0150", "Auto-Pause", "Pauses gameplay when starting from a start position to prepare gameplay. Click a second time to actually start playing. This is used to handle start lag in larger levels."),
+      gv("0152", "Hide Path", "Hides the player path from playtesting."),
+      gv("0151", "Start Optimization", "Tries to speed up start position loading in editor. Experimental."),
+      gv("0137", "Hide Particle Icons", "Hides particle icons while preview mode is enabled."),
+      gv("0013", "Increase Undo/Redo", "Increases maximum undo and redo limit from 200 to 1000 in editor."),
+      gv("0102", "Playtest Smooth Fix", "Enables smooth fix when playtesting in the editor."),
+      gv("0112", "Increase Scale", "Increases maximum object scale to 4x and minimum scale to 0.25x. Note that objects larger than 6x grid size may disappear near the screen edge. This may be fixed in the future."),
+      gv("0156", "Disable Paste\nState Groups", "Makes it so that pasting state no longer updates the group info of the target object(s). Group state can be pasted directly on the edit group page instead."),
+      gv("0169", "Small Warp Buttons", "Warp control buttons are 50% smaller. (Restart editor)"),
+      gv("0181", "Static Trace Arrows", "Disable the arrows showing directed connections when using Trace In/Out."),
+      gv("0191", "Legacy Move Menu", "Uses the classic grid layout for move buttons instead of the d-pad layout."),
+      gv("0195", "Disable Zoom Label", "Hides the zoom label when zooming."),
+      gv("0215", "Hitbox Trail", "Shows a trail of previous hitboxes while playtesting. The trail stays until the next playtest."),
+      gv("0242", "Disable Anchor Snap", "Stops the warp anchor point from snapping to corners, midpoints and the grid."),
+      gv("0245", "Disable Pinch", "Disables pinch to zoom and two-finger panning in the editor."),
     ],
   },
   {
-    title: "Performance",
-    toggles: [
-      { id: "0023", text: "Enable Smooth Fix", info: "Makes some optimizations that can reduce lag. Disable if game speed becomes inconsistent." },
-      { id: "0066", text: "Increase Draw Capacity", info: "Increases draw capacity for batch nodes at level start. Can improve performance on some levels, but may cause issues on low-end devices." },
-      { id: "0108", text: "Enable Low Detail", info: "Enables low detail mode on levels that support it automatically." },
-      { id: "0082", text: "Disable High Object\nAlert", info: "Removes the alert shown when starting levels with a high object count." },
-      { id: "0136", text: "Enable Extra LDM", info: "Removes glow and enter effects while in low detail mode. Levels without LDM show LDM Lite." },
-      { id: "0042", text: "Increase Maximum\nLevels", info: "Increases maximum locally saved levels from 10 to 100. This refers to level data, not statistics. Enabling this can make your save file considerably larger, so keeping the option off is recommended for quicker saving." },
-      { id: "0119", text: "Disable Level Saving", info: "Saves level statistics as usual, but levels need to be redownloaded every time you restart the game. Makes saving and loading faster." },
-      { id: "0127", text: "Save Gauntlets", info: "Saves gauntlet levels locally so they do not have to be redownloaded. Increases save time but helpful if you have poor connection." },
-      { id: "0155", text: "Disable Shader\nAnti-Aliasing", info: "Disables anti-aliasing on shader effects." },
+    id: "audio",
+    label: "Audio",
+    entries: [
+      { kind: "sync", text: "Practice Music Sync", info: "Plays normal music in practice mode in main and online levels. <cy>Requires the Music Unlocker.</c>" },
+      gv("0144", "Audio Visualizer", ""),
+      gv("0083", "Disable Song Alert", "Removes the alert shown when starting levels without the song downloaded."),
+      gv("0018", "No Song Limit", "Stops automatic deletion of custom songs. This is done by default to save space."),
+      gv("0142", "Reduce Quality\n(Read Info)", "Lowers audio sampling rate from 44100 Hz to 24000 Hz. Requires restarting to take effect."),
+      gv("0159", "Audio Fix 01", "Increases the audio buffer size, which may fix certain issues. Do not enable if audio is working fine. Causes a slight more audio delay. Requires restarting to take effect."),
     ],
   },
   {
-    title: "Audio",
-    corner: "songs",
-    toggles: [
-      { id: "songFolder", text: "Change Custom Songs\nLocation", info: NOT_YET },
-      { id: "0083", text: "Disable Song Alert", info: "Removes the alert shown when starting levels without the song downloaded." },
-      { id: "0018", text: "No Song Limit", info: "Stops automatic deletion of custom songs. This is done by default to save space." },
-      { id: "0142", text: "Reduce Quality\n(Read Info)", info: "Lowers audio sampling rate from 44100 Hz to 24000 Hz. Requires restarting to take effect." },
-      { id: "0159", text: "Audio Fix 01", info: "Increases the audio buffer size, which may fix certain issues. Do not enable if audio is working fine. Causes a slight more audio delay. Requires restarting to take effect." },
-    ],
-  },
-  {
-    title: "Other",
-    corner: "profile",
-    toggles: [
-      { id: "0094", text: "More Comments", info: "Shows more comments per page. Why not?" },
-      { id: "0090", text: "Load Comments", info: "Loads comments automatically." },
-      { id: "0073", text: "New Completed Filter", info: "Makes completed levels filter based only on percentage from update 2.1. Useful to rebeat levels for Mana Orbs." },
-      { id: "0093", text: "Increase Local Levels\nPer Page", info: "Increases created and saved levels per page from 10 to 20." },
-      { id: "0084", text: "Manual Level Order", info: "Places new levels last in the saved levels list. Useful if you want to manually move levels to the top." },
-      { id: "0126", text: "Percentage Decimals", info: "Shows decimals in level progress." },
-      { id: "0099", text: "Show Leaderboard\nPercentage", info: "Toggles viewing the leaderboard percentage you have on levels. To upload your level progress to the level leaderboard, you need to replay levels completed before 2.11." },
-      { id: "0095", text: "Do Not...", info: "Does not do anything... Well, nothing useful." },
-      { id: "0167", text: "Confirm Exit", info: "Adds an extra confirmation window when exiting levels." },
-      { id: "0168", text: "Fast Menu", info: "Makes transitions between menu pages faster." },
+    id: "other",
+    label: "Other",
+    entries: [
+      gv("0023", "Smooth Fix", "Makes some optimizations that can reduce lag. Disable if game speed becomes inconsistent."),
+      gv("0066", "Increase Draw Capacity", "Increases draw capacity for batch nodes at level start. Can improve performance on some levels, but may cause issues on low-end devices."),
+      gv("0108", "Low Detail", "Enables low detail mode on levels that support it automatically."),
+      gv("0082", "Disable High Object\nAlert", "Removes the alert shown when starting levels with a high object count."),
+      gv("0136", "Extra LDM", "Removes glow and enter effects while in low detail mode. Levels without LDM show LDM Lite."),
+      gv("0042", "Increase Maximum\nLevels", "Increases maximum locally saved levels from 10 to 100. This refers to level data, not statistics. Enabling this can make your save file considerably larger, so keeping the option off is recommended for quicker saving."),
+      gv("0119", "Disable Level Saving", "Saves level statistics as usual, but levels need to be redownloaded every time you restart the game. Makes saving and loading faster."),
+      gv("0127", "Save Gauntlets", "Saves gauntlet levels locally so they do not have to be redownloaded. Increases save time but helpful if you have poor connection."),
+      gv("0155", "Disable Shader\nAnti-Aliasing", "Disables anti-aliasing on shader effects."),
+      gv("0109", "Show Info Label", ""),
+      gv("0094", "More Comments", "Shows more comments per page. Why not?"),
+      gv("0090", "Load Comments", "Loads comments automatically."),
+      gv("0073", "New Completed Filter", "Makes completed levels filter based only on percentage from update 2.1. Useful to rebeat levels for Mana Orbs."),
+      gv("0093", "Increase Local Levels\nPer Page", "Increases created and saved levels per page from 10 to 20."),
+      gv("0084", "Manual Level Order", "Places new levels last in the saved levels list. Useful if you want to manually move levels to the top."),
+      gv("0126", "Percentage Decimals", "Shows decimals in level progress."),
+      gv("0099", "Show Leaderboard\nPercentage", "Toggles viewing the leaderboard percentage you have on levels. To upload your level progress to the level leaderboard, you need to replay levels completed before 2.11."),
+      gv("0095", "Do Not...", "Does not do anything... Well, nothing useful."),
+      gv("0167", "Confirm Exit", "Adds an extra confirmation window when exiting levels."),
+      gv("0168", "Fast\nMenu", "Makes transitions between menu pages faster."),
     ],
   },
 ];
 
-/** [gdp MoreOptionsLayer::init: GJ_square01 400 x 280] */
-const OPTIONS_BOX = { w: 400, h: 280 };
+/** How many boxes a page holds. [2209 TabbedPopupLayer::pageForButtonCount(count, 12)] */
+export const TOGGLES_PER_PAGE = 12;
 
+/** A tab's boxes cut into pages of twelve, with a new page wherever the list asks for one. [2209 TabbedPopupLayer::offsetToNextPage] */
+export function optionPages(tab: OptionsTab): Exclude<OptionEntry, { kind: "break" }>[][] {
+  const pages: Exclude<OptionEntry, { kind: "break" }>[][] = [[]];
+  for (const e of tab.entries) {
+    const page = pages[pages.length - 1];
+    if (e.kind === "break") {
+      if (page.length > 0) pages.push([]);
+      continue;
+    }
+    if (page.length >= TOGGLES_PER_PAGE) pages.push([e]);
+    else page.push(e);
+  }
+  return pages;
+}
+
+/**
+ * Where the `slot`th box of a page goes (1 is the first): odd slots on the
+ * left at -160, even on the right at +32, rows 37 apart from 75 over the
+ * centre. [2209 GameSettingsLayer::nextPosition]
+ */
+export function optionPosition(cx: number, cy: number, slot: number): { x: number; y: number } {
+  return { x: slot % 2 === 1 ? cx - 160 : cx + 32, y: cy + 75 - Math.floor((slot - 1) / 2) * 37 };
+}
+
+/** [2209 GameSettingsLayer::addToggle -> createToggleValueControlAdvanced(0.7, 0.35, …, (8, 0))] */
+const OPTION_BOX = { scale: 0.7, textScale: 0.35, textWidth: 140, info: { dx: -17, dy: 15, scale: 0.5 } } as const;
+
+/** The info popup's width. [2209 InfoAlertButton::activate: FLAlertLayer width 430] */
+export const OPTION_INFO_W = 430;
+
+/** Practice Music Sync and its label while the Music Unlocker is not owned. [2209 GameSettingsLayer::addToggle param_4] */
+const LOCKED_TINT = { r: 150, g: 150, b: 150 };
+
+/** The Music Unlocker: shop item type 12, number 17. [2209 GameStatsManager::isItemUnlocked(0xc, 0x11)] */
+const MUSIC_UNLOCKER = { type: 12, id: 17 } as const;
+
+/**
+ * The Audio tab's offset control: its anchor, and its pieces around it.
+ * [2209 GameSettingsLayer::addSpecialContent: P = (left + 90, bottom + 40),
+ *  the slider -100..100, the info at P + (-49, 5)] [meas: label (-21, 0),
+ *  value box (31, 0) 48 x 21, slider (0, -22) 116 wide]
+ */
+export const OFFSET_CONTROL = {
+  anchor: { x: -110, y: -100 },
+  label: { dx: -21, dy: 0, scale: 0.6 },
+  box: { dx: 31, dy: 0, w: 48, h: 21 },
+  slider: { dx: 0, dy: -22, w: 116, h: 7, thumb: 0.55 },
+  info: { dx: -49, dy: 5 },
+  min: -100,
+  max: 100,
+} as const;
+
+/**
+ * The game's "Scratch and the Diamond Shopkeeper" bit a locked Practice Music
+ * Sync plays, a line a tap, round and round.
+ * [2209 GameSettingsLayer::showPracticeMusicSyncUnlockInfo: speaker, line, portrait]
+ */
+export const MUSIC_SYNC_LINES: readonly { name: string; text: string; icon: number }[] = [
+  { name: "Scratch", text: "You need a <cg>Music Unlocker</c> to play <cy>normal music</c> in <cl>practice mode</c>.", icon: 10 },
+  { name: "Scratch", text: "I think the <cl>Diamond Shopkeeper</c> has one, <d030><co>weird guy</c>...", icon: 26 },
+  { name: "Diamond Shopkeeper", text: "<cl>SpaRkle gnAsH Glorp sHiMmerRr crUnCHle bLinGz...</c>", icon: 40 },
+  { name: "Scratch", text: "See what I mean?.<d010>.<d010>.<d010>", icon: 12 },
+  { name: "Diamond Shopkeeper", text: "<cl>ShiM gNaw glEaM.<d010>.<d010>.<d010></c> <cy>bRinG ShiNy!</c>", icon: 41 },
+  { name: "Scratch", text: "Looks to me like you had enough <cy>shiny</c>.<d010>.<d010>.<d010>", icon: 11 },
+  { name: "Diamond Shopkeeper", text: "<cl>ShiMmer.<d010>.<d010>.<d010> sHim.<d010>.<d010>.<d010> bLiNg<d020> sNap.<d010>.<d010>.<d010> HA!</c>", icon: 42 },
+  { name: "Scratch", text: ".<d010>.<d010>.<d010>", icon: 12 },
+];
+
+/** The tab and page Options last showed, which it opens on again this session. [2209 GameSettingsLayer::showTab, init: two statics] */
+const remembered = { tab: 0, page: 0 };
+
+/**
+ * Options: six tabs of boxes in a grey popup. The same screen opens from
+ * Settings and from the pause menu's gear; from a level a change also tells
+ * the level (`SaveStore.onSettingsChange`), as the game's calls into its
+ * PlayLayer. Every box is kept in the save whether or not this version does
+ * anything with it yet.
+ * [2209 OptionsLayer::onOptions and PauseLayer::onSideButtonPressed case 0:
+ *  GameSettingsLayer::create(level, 0); init; valueDidChange; didChangeGV]
+ */
 export class OptionsScreen implements Screen {
-  readonly name = "options";
+  readonly name: string = "options";
   readonly opaque = false;
   readonly ticksBelow = false;
-  private page = 0;
+  private tab: number;
+  private page: number;
+  private offsetField: TextField | null = null;
+  /** Where the music sync bit is up to; it starts over each time Options opens. [2209 GameSettingsLayer +0x478, a field of the layer] */
+  private musicSyncLine = 0;
 
-  constructor(private readonly game: Game) {}
+  constructor(
+    protected readonly game: Game,
+    /** Opened from a level's pause menu: no saved-songs button, and changes reach the level. */
+    readonly inLevel = false,
+  ) {
+    this.tab = Math.min(remembered.tab, OPTIONS_TABS.length - 1);
+    this.page = Math.min(remembered.page, optionPages(OPTIONS_TABS[this.tab]).length - 1);
+    this.tabPages[this.tab] = this.page;
+  }
+
+  /** Each tab's own page while this popup is up, so going back to a tab finds it where it was. [2209 TabbedPopupLayer tab +0x34] */
+  private readonly tabPages: number[] = OPTIONS_TABS.map(() => 0);
+
+  enter(): void {
+    this.game.input.clear();
+  }
+
+  exit(): void {
+    this.offsetField?.dispose();
+    this.offsetField = null;
+  }
+
+  /** Which tab and page are showing. */
+  get at(): { tab: string; page: number } {
+    return { tab: OPTIONS_TABS[this.tab].id, page: this.page };
+  }
+
+  private get pages(): ReturnType<typeof optionPages> {
+    return optionPages(OPTIONS_TABS[this.tab]);
+  }
+
+  private isOn(e: Exclude<OptionEntry, { kind: "break" }>, s: Settings): boolean {
+    if (e.kind === "bar") return s.showProgressBar;
+    if (e.kind === "sync") return s.practiceMusicSync && shopItemOwned(this.game.save.get(), MUSIC_UNLOCKER.type, MUSIC_UNLOCKER.id);
+    return gvOn(s, e.id);
+  }
+
+  private entryId(e: Exclude<OptionEntry, { kind: "break" }>): string {
+    return e.kind === "gv" ? e.id : e.kind;
+  }
+
+  build(view: UiViewport): Widget[] {
+    const art = artOf(this.game);
+    const cx = view.width / 2;
+    const cy = view.height / 2;
+    const settings = this.game.save.get().settings;
+    const out: Widget[] = tabbedPanel(art, view);
+    out.push(...tabRow(art, view, OPTIONS_TABS.map((t) => ({ id: t.id, label: t.label })), OPTIONS_TABS[this.tab].id));
+
+    const entries = this.pages[this.page] ?? [];
+    const owned = shopItemOwned(this.game.save.get(), MUSIC_UNLOCKER.type, MUSIC_UNLOCKER.id);
+    entries.forEach((e, i) => {
+      const { x, y } = optionPosition(cx, cy, i + 1);
+      const id = this.entryId(e);
+      const locked = e.kind === "sync" && !owned;
+      out.push(...checkbox(art, `toggle:${id}`, x, y, this.isOn(e, settings), { scale: OPTION_BOX.scale, text: e.text, textScale: OPTION_BOX.textScale, textWidth: OPTION_BOX.textWidth, tint: locked ? LOCKED_TINT : undefined }));
+      const info = e.kind === "bar" ? "" : (e.info ?? "");
+      if (info) out.push(...spriteButton(art, `info:${id}`, x + OPTION_BOX.info.dx, y + OPTION_BOX.info.dy, FRAMES.infoIcon, { scale: OPTION_BOX.info.scale, sizeMult: 1.5 }));
+    });
+
+    out.push(...this.special(view));
+    out.push(...pageArrows(art, view, this.pages.length));
+    return out;
+  }
+
+  /** What a tab's page has besides its boxes. [2209 GameSettingsLayer::addSpecialContent] */
+  private special(view: UiViewport): Widget[] {
+    const art = artOf(this.game);
+    const cx = view.width / 2;
+    const cy = view.height / 2;
+    const tab = OPTIONS_TABS[this.tab].id;
+    const out: Widget[] = [];
+    if (tab === "gameplay" && this.page === 0) {
+      // The port's own: the PC build's Keys button, in the corner the Audio
+      // tab keeps its folder in. [2209 GameSettingsLayer::onCustomButton -1003]
+      out.push(textButton(art, "keys", cx + TABBED.w / 2 - 38, cy - TABBED.h / 2 + 30, "Keys", 48, { frame: FRAMES.buttonRed, font: "goldFont", height: 25, maxScale: 0.55 }));
+    }
+    if (tab === "audio" && this.page === 0) out.push(...this.offsetControl(view));
+    return out;
+  }
+
+  private get offset(): number {
+    return this.game.save.get().settings.musicOffsetMs;
+  }
+
+  private offsetControl(view: UiViewport): Widget[] {
+    const art = artOf(this.game);
+    const c = OFFSET_CONTROL;
+    const px = view.width / 2 + c.anchor.x;
+    const py = view.height / 2 + c.anchor.y;
+    const out: Widget[] = [];
+    out.push(label(art, "Offset", px + c.label.dx, py + c.label.dy, { scale: Math.min(c.label.scale, art.fit?.("bigFont", "Offset", 39, c.label.scale) ?? c.label.scale) }));
+    const box = rect(px + c.box.dx - c.box.w / 2, py + c.box.dy - c.box.h / 2, c.box.w, c.box.h);
+    out.push({ kind: "panel", rect: box, frame: FRAMES.offsetField, tint: { r: 0, g: 0, b: 0 }, alpha: 100 / 255 });
+    const typing = this.offsetField?.focused === true;
+    // The game takes the number as it is typed, so leaving the box any way keeps it. [2209 valueDidChange -3]
+    if (typing) this.commitOffset();
+    const shown = typing ? this.offsetField!.value || " " : String(this.offset);
+    out.push(label(art, shown, box.x + box.w / 2, box.y + box.h / 2, { scale: Math.min(0.5, art.fit?.("bigFont", shown, box.w - 6, 0.5) ?? 0.5) }));
+    out.push({ kind: "button", id: "offsetField", rect: box, label: { text: "", scale: 0 }, tint: TRANSPARENT });
+    const s = c.slider;
+    const value = (Math.max(c.min, Math.min(c.max, this.offset)) - c.min) / (c.max - c.min);
+    out.push({ kind: "slider", id: "offset", rect: rect(px + s.dx - s.w / 2, py + s.dy - s.h / 2, s.w, s.h), value, scale: s.thumb });
+    out.push(...spriteButton(art, "info:offset", px + c.info.dx, py + c.info.dy, FRAMES.infoIcon, { scale: 0.5, sizeMult: 1.5 }));
+    return out;
+  }
+
+  private setOffset(ms: number): void {
+    const v = Math.trunc(ms);
+    if (v === this.offset) return;
+    changeSettings(this.game, (s) => void (s.musicOffsetMs = v));
+    this.game.save.settingsChanged?.("offset");
+  }
+
+  private showTab(i: number, page = this.tabPages[i] ?? 0): void {
+    this.offsetField?.blur();
+    this.tab = i;
+    this.page = Math.max(0, Math.min(page, this.pages.length - 1));
+    this.tabPages[i] = this.page;
+    remembered.tab = this.tab;
+    remembered.page = this.page;
+  }
+
+  onPress(id: string): boolean {
+    if (id === "close") {
+      this.game.stack.pop();
+      return true;
+    }
+    if (id.startsWith("tab:")) {
+      const i = OPTIONS_TABS.findIndex((t) => t.id === id.slice(4));
+      if (i >= 0) this.showTab(i);
+      return true;
+    }
+    if (id === "prev" || id === "next") {
+      // [2209 TabbedPopupLayer::onTabPage: round and round]
+      const n = this.pages.length;
+      if (n > 1) this.showTab(this.tab, (this.page + (id === "next" ? 1 : -1) + n) % n);
+      return true;
+    }
+    if (id === "keys") {
+      this.game.stack.push(new KeybindingsScreen(this.game));
+      return true;
+    }
+    if (id === "offsetField") {
+      this.offsetField ??= new TextField({ maxLength: 6, allowed: /[-0-9]/, onSubmit: () => this.commitOffset() });
+      this.offsetField.value = String(this.offset);
+      this.offsetField.focus();
+      return true;
+    }
+    if (id === "info:offset") {
+      this.game.stack.push(new InfoScreen(this.game, "Music Offset", "Offset the game music in milliseconds.", OPTION_INFO_W));
+      return true;
+    }
+    const [kind, key] = id.split(":");
+    const entry = this.pages[this.page]?.find((e) => this.entryId(e) === key);
+    if (!entry) return false;
+    if (kind === "info") {
+      const info = entry.kind === "bar" ? "" : (entry.info ?? "");
+      if (info) this.game.stack.push(new InfoScreen(this.game, entry.text.replace(/\n/g, " "), info, OPTION_INFO_W));
+      return true;
+    }
+    if (kind !== "toggle") return false;
+    this.toggle(entry);
+    return true;
+  }
+
+  /** [2209 GameSettingsLayer::valueDidChange] */
+  private toggle(e: Exclude<OptionEntry, { kind: "break" }>): void {
+    if (e.kind === "bar") {
+      changeSettings(this.game, (s) => void (s.showProgressBar = !s.showProgressBar));
+      this.game.save.settingsChanged?.("bar");
+      return;
+    }
+    if (e.kind === "sync") {
+      if (!shopItemOwned(this.game.save.get(), MUSIC_UNLOCKER.type, MUSIC_UNLOCKER.id)) {
+        // The box stays as it was, and Scratch explains. [showPracticeMusicSyncUnlockInfo]
+        const said = MUSIC_SYNC_LINES[this.musicSyncLine];
+        this.musicSyncLine = (this.musicSyncLine + 1) % MUSIC_SYNC_LINES.length;
+        this.game.stack.push(new DialogScreen(this.game, [said], { colour: said.name === "Scratch" ? 2 : 4 }));
+        return;
+      }
+      changeSettings(this.game, (s) => void (s.practiceMusicSync = !s.practiceMusicSync));
+      this.game.save.settingsChanged?.("practiceMusicSync");
+      return;
+    }
+    changeSettings(this.game, (s) => setGv(s, e.id, !gvOn(s, e.id)));
+    this.game.save.settingsChanged?.(e.id);
+  }
+
+  private commitOffset(): void {
+    const text = this.offsetField?.value.trim() ?? "";
+    const n = Number.parseInt(text, 10);
+    if (Number.isFinite(n)) this.setOffset(Math.max(-10000, Math.min(10000, n)));
+  }
+
+  onDrag(id: string, _dx: number, _dy: number, x: number): boolean {
+    if (id !== "offset") return false;
+    const widget = this.build(this.game.view).find((w) => w.kind === "slider" && w.id === "offset");
+    if (!widget || widget.kind !== "slider") return true;
+    const c = OFFSET_CONTROL;
+    this.setOffset(Math.round(c.min + sliderValueAt(widget, x) * (c.max - c.min)));
+    return true;
+  }
+
+  onKey(code: string, down: boolean): boolean {
+    if (!down) return false;
+    if (this.offsetField?.focused) return true;
+    if (code === "Escape") {
+      this.game.stack.pop();
+      return true;
+    }
+    if (code === "ArrowLeft" || code === "ArrowRight") return this.onPress(code === "ArrowRight" ? "next" : "prev");
+    return false;
+  }
+}
+
+/**
+ * What the pause menu's gear opens: Options, with the level attached. The
+ * level stops behind it. [2209 PauseLayer::onSideButtonPressed case 0]
+ */
+export class GameOptionsScreen extends OptionsScreen {
+  override readonly name: string = "gameOptions";
+  readonly freezesLevel = true;
+
+  constructor(game: Game) {
+    super(game, true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// How To Play
+
+/**
+ * How To Play's five pages: the text, its scale, how far down it starts, and
+ * its line spacing. [2209 TutorialLayer::loadPage]
+ *
+ * `lift` is how many lines above the TextArea's anchor the first line really
+ * sits. Pages 1 and 2 start on the anchor, but on the emulator pages 3 to 5
+ * (whose lines wrap) start a whole line higher, so their text stays clear of
+ * the picture. [meas data/ref-2209/screens/settings-howtoplay.png and
+ *  settings-howtoplay-p2..p5.png: first lines at cy +56, +56, +67, +69, +67]
+ */
+export const TUTORIAL_PAGES: readonly { text: string; scale: number; dy: number; line: number; lift: number }[] = [
+  { text: "<cg>Tap</c> the screen to jump.\n<cg>Hold</c> down to keep jumping.", scale: 0.7, dy: 0, line: 40, lift: 0 },
+  { text: "<cg>Hold</c> to fly up.\n<cg>Release</c> to fly down.", scale: 0.7, dy: 0, line: 40, lift: 0 },
+  { text: "You can enter <cl>practice mode</c> from the pause menu.\nPractice mode lets you place <cg>checkpoints</c>.", scale: 0.6, dy: -13, line: 40, lift: 1 },
+  { text: "You can place checkpoints manually, or use the auto-checkpoint feature.\nTap the delete button to remove your last checkpoint.", scale: 0.55, dy: -13, line: 45, lift: 1 },
+  { text: "<cy>Jump Orbs</c> activate when you are on top of them.\n<cg>Tap</c> while touching an orb to interact with it and use its effect.", scale: 0.6, dy: -13, line: 40, lift: 1 },
+];
+
+/** How far over its anchor the first line's middle sits, past `lift`. [meas, as above] */
+const TUTORIAL_TEXT_RAISE = 3;
+
+/** The pictures, fetched once each. hd: 610 x 182 pixels, 305 x 91 units. */
+const tutorialPictures = new Map<number, ImageBitmap | null>();
+const TUTORIAL_PICTURE = { w: 305, h: 91 };
+
+function tutorialPicture(n: number): ImageBitmap | null {
+  if (tutorialPictures.has(n)) return tutorialPictures.get(n) ?? null;
+  tutorialPictures.set(n, null);
+  if (typeof fetch !== "function" || typeof createImageBitmap !== "function") return null;
+  void fetch(assetUrl(`ui/tutorial/tutorial_${String(n).padStart(2, "0")}.png`))
+    .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+    .then((b) => createImageBitmap(b))
+    .then((img) => tutorialPictures.set(n, img))
+    .catch(() => undefined);
+  return null;
+}
+
+/**
+ * How To Play: a brown popup, a page at a time, each with a picture and a
+ * line or two. [2209 OptionsLayer::onHelp -> TutorialLayer::create; init:
+ * GJ_square01 420 x 260, the title in bigFont 25 under the top (at most 300
+ * wide), the close button at (-200, 120) with sizeMult 1.6, Next (ButtonSprite
+ * 220, bigFont 0.6, GJ_button_01, 40 tall) at (158, -80) and Exit there on the
+ * last page; loadPage: the picture's corner at (-200, -120), the text a
+ * centred TextArea 400 wide hanging from 55 + dy]
+ */
+export class TutorialScreen implements Screen {
+  readonly name = "tutorial";
+  readonly opaque = false;
+  readonly ticksBelow = false;
+  /** 1 to 5. */
+  page = 1;
+
+  constructor(private readonly game: Game) {
+    for (let n = 1; n <= TUTORIAL_PAGES.length; n++) tutorialPicture(n);
+  }
 
   enter(): void {
     this.game.input.clear();
@@ -379,85 +804,31 @@ export class OptionsScreen implements Screen {
     const art = artOf(this.game);
     const cx = view.width / 2;
     const cy = view.height / 2;
-    const settings = this.game.save.get().settings;
-    const page = PAGES[this.page];
+    const page = TUTORIAL_PAGES[this.page - 1];
+    const titleScale = Math.min(1, art.fit?.("bigFont", "How To Play", 300, 1) ?? 1);
     const out: Widget[] = [
-      shade(view, 75 / 255),
-      { kind: "panel", rect: rect(cx - OPTIONS_BOX.w / 2, cy - OPTIONS_BOX.h / 2, OPTIONS_BOX.w, OPTIONS_BOX.h), frame: FRAMES.panel },
-      label(art, page.title, cx, cy + OPTIONS_BOX.h / 2 - 16, { scale: 0.7 }),
+      shade(view, 100 / 255),
+      { kind: "panel", rect: rect(cx - 210, cy - 130, 420, 260), frame: FRAMES.panel },
+      label(art, "How To Play", cx, cy + 105, { scale: titleScale }),
     ];
-
-    // Two columns, 48 between rows. [MoreOptionsLayer::nextPosition :362722]
-    page.toggles.forEach((t, i) => {
-      const x = i % 2 === 0 ? cx - 160 : cx + 32;
-      const y = cy + 80 - 48 * Math.floor(i / 2);
-      out.push(...checkbox(art, `toggle:${t.id}`, x, y, t.get?.(settings) ?? false, { scale: 0.8, text: t.text, textScale: 0.4, textWidth: 130 }));
-      out.push(...spriteButton(art, `info:${t.id}`, x - 18, y + 16, FRAMES.infoIcon, { scale: 0.5, sizeMult: 2 }));
-    });
-
-    // [MoreOptionsLayer::init :363753 close, :363780 arrows, and the Keys
-    //  button the 2.2 page adds at the title row]
-    out.push(...spriteButton(art, "close", cx - 195, cy + 135, FRAMES.close, { sizeMult: 1.5 }));
-    out.push(textButton(art, "keys", cx + 152, cy + 120, "Keys", 48, { frame: FRAMES.buttonRed, font: "goldFont", height: 25, maxScale: 0.55 }));
-    out.push(...spriteButton(art, "prev", 20, cy, FRAMES.arrowGreen, { sizeMult: 1.5 }));
-    out.push(...spriteButton(art, "next", view.width - 20, cy, FRAMES.arrowGreen, { flipX: true, sizeMult: 1.5 }));
-
-    if (page.corner === "songs") {
-      // [MoreOptionsLayer::init :363678-363731 the offset, :363627 debug, :363609 the folder]
-      const field = { x: cx - 125, y: cy - 105 };
-      out.push(label(art, "Music Offset (MS)", field.x, field.y + 25, { scale: 0.4 }));
-      out.push({ kind: "panel", rect: rect(field.x - 50, field.y - 15, 100, 30), frame: FRAMES.offsetField, alpha: 100 / 255 });
-      out.push({ kind: "button", id: "offset", rect: rect(field.x - 50, field.y - 15, 100, 30), label: { text: "", scale: 0 }, tint: TRANSPARENT });
-      out.push(label(art, "Offset", field.x, field.y, { scale: 0.5, tint: { r: 120, g: 170, b: 240 } }));
-      out.push(textButton(art, "debug", cx + 40, cy - 110, "Debug", 70, { frame: FRAMES.buttonRed, font: "goldFont", height: 25, maxScale: 0.6 }));
-      out.push(...spriteButton(art, "songs", cx + 164, cy - 102, FRAMES.savedSongs, { sizeMult: 1.2 }));
-    }
-    if (page.corner === "profile") {
-      // [MoreOptionsLayer::init :363658-363674, scale 0.8]
-      out.push(...spriteButton(art, "parental", cx + 164, cy - 102, FRAMES.profileButton, { scale: 0.8, sizeMult: 1.2 }));
-    }
+    const picture = tutorialPicture(this.page);
+    if (picture) out.push({ kind: "image", rect: rect(cx - 200, cy - 120, TUTORIAL_PICTURE.w, TUTORIAL_PICTURE.h), image: picture });
+    const lineH = page.line * page.scale;
+    const firstMid = cy + 55 + page.dy + TUTORIAL_TEXT_RAISE + page.lift * lineH;
+    out.push(...richText(art, page.text, cx, firstMid + lineH / 2, { font: "bigFont", scale: page.scale, maxWidth: 400, lineHeight: lineH, align: "center" }));
+    const last = this.page >= TUTORIAL_PAGES.length;
+    out.push(textButton(art, last ? "exit" : "next", cx + 158, cy - 80, last ? "Exit" : "Next", (art.measure?.("bigFont", "Next", { scale: 0.6 }).width ?? 60) + 4, { font: "bigFont", height: 40, maxScale: 0.6 }));
+    out.push(...spriteButton(art, "close", cx - 200, cy + 120, FRAMES.close, { sizeMult: 1.6 }));
     return out;
   }
 
   onPress(id: string): boolean {
-    if (id === "close") {
+    if (id === "close" || id === "exit") {
       this.game.stack.pop();
       return true;
     }
-    if (id === "prev" || id === "next") {
-      this.page = (this.page + (id === "next" ? 1 : -1) + PAGES.length) % PAGES.length;
-      return true;
-    }
-    if (id === "keys") {
-      this.game.say("Key bindings aren't in this version yet.");
-      return true;
-    }
-    if (id === "debug") {
-      this.game.say("Audio debug isn't in this version yet.");
-      return true;
-    }
-    if (id === "songs") {
-      this.game.say("Saved songs aren't in this version yet.");
-      return true;
-    }
-    if (id === "offset") {
-      this.game.say("Music offset isn't in this version yet.");
-      return true;
-    }
-    if (id === "parental") {
-      this.game.say("Parent controls aren't in this version yet.");
-      return true;
-    }
-    const [kind, key] = id.split(":");
-    const toggle = PAGES[this.page].toggles.find((t) => t.id === key);
-    if (!toggle) return false;
-    if (kind === "info") {
-      this.game.stack.push(new InfoScreen(this.game, "Info", toggle.info));
-      return true;
-    }
-    if (kind === "toggle") {
-      if (toggle.get && toggle.set) changeSettings(this.game, (s) => toggle.set?.(s, !toggle.get?.(s)));
-      else this.game.say(NOT_YET);
+    if (id === "next") {
+      this.page = Math.min(TUTORIAL_PAGES.length, this.page + 1);
       return true;
     }
     return false;
@@ -469,108 +840,7 @@ export class OptionsScreen implements Screen {
       this.game.stack.pop();
       return true;
     }
-    if (code === "ArrowLeft" || code === "ArrowRight") return this.onPress(code === "ArrowRight" ? "next" : "prev");
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// The pause menu's options
-
-/**
- * What the pause menu's gear opens: the level's own options, not the main
- * Options pages. One page of the same two columns, 40 apart from 90 above the
- * centre; slot 8 is held for Practice Music Sync.
- * [gdp PauseLayer::onSettings :235188; GameOptionsLayer::init :506483 (row
- *  40, text 0.4), setupOptions :499637-499903; GJOptionsLayer::nextPosition
- *  :498864, addToggleInternal :499105]
- */
-const GAME_TOGGLES: readonly (Toggle & { slot: number })[] = [
-  { slot: 0, id: "0026", text: "Auto-Retry", info: "", get: (s) => s.autoRetry, set: (s, on) => void (s.autoRetry = on) },
-  { slot: 1, id: "0027", text: "Auto-Checkpoints", info: "" },
-  { slot: 2, id: "bar", text: "Show Progress Bar", info: "", get: (s) => s.showProgressBar, set: (s, on) => void (s.showProgressBar = on) },
-  { slot: 3, id: "0040", text: "Show Percentage", info: "", get: (s) => s.showPercentage, set: (s, on) => void (s.showPercentage = on) },
-  { slot: 4, id: "0145", text: "Show Time", info: "" },
-  { slot: 5, id: "0144", text: "Audio Visualizer", info: "" },
-  { slot: 6, id: "0109", text: "Show Info Label", info: "" },
-  { slot: 7, id: "0146", text: "Disable Checkpoints", info: "" },
-  { slot: 9, id: "0166", text: "Show Hitboxes", info: "Shows hitboxes while in practice mode." },
-];
-
-/** The locked Practice Music Sync box's grey. [setupOptions :499893-499901] */
-const LOCKED_TINT = { r: 150, g: 150, b: 150 };
-
-export class GameOptionsScreen implements Screen {
-  readonly name = "gameOptions";
-  readonly opaque = false;
-  readonly ticksBelow = false;
-  readonly freezesLevel = true;
-
-  constructor(private readonly game: Game) {}
-
-  enter(): void {
-    this.game.input.clear();
-  }
-
-  build(view: UiViewport): Widget[] {
-    const art = artOf(this.game);
-    const cx = view.width / 2;
-    const cy = view.height / 2;
-    const settings = this.game.save.get().settings;
-    const out: Widget[] = [
-      shade(view, 75 / 255),
-      { kind: "panel", rect: rect(cx - OPTIONS_BOX.w / 2, cy - OPTIONS_BOX.h / 2, OPTIONS_BOX.w, OPTIONS_BOX.h), frame: FRAMES.panel },
-    ];
-    const at = (slot: number) => ({ x: slot % 2 === 0 ? cx - 160 : cx + 32, y: cy + 90 - 40 * Math.floor(slot / 2) });
-    for (const t of GAME_TOGGLES) {
-      const { x, y } = at(t.slot);
-      out.push(...checkbox(art, `toggle:${t.id}`, x, y, t.get?.(settings) ?? false, { scale: 0.8, text: t.text, textScale: 0.4, textWidth: 130 }));
-      if (t.info) out.push(...spriteButton(art, `info:${t.id}`, x - 18, y + 16, FRAMES.infoIcon, { scale: 0.5, sizeMult: 2 }));
-    }
-    const sync = at(8);
-    out.push(...checkbox(art, "toggle:sync", sync.x, sync.y, false, { scale: 0.8, text: "Practice Music Sync", textScale: 0.4, textWidth: 130, tint: LOCKED_TINT }));
-
-    // The two UI buttons, 26 above the bottom edge, 80 either side.
-    // [setupOptions :499830-499853, ButtonSprite at 0.65]
-    const buttonY = cy - OPTIONS_BOX.h / 2 + 26;
-    for (const [id, text, x] of [["platformerUi", "Platformer UI", cx - 80], ["practiceUi", "Practice UI", cx + 80]] as const) {
-      const width = (art.measure?.("goldFont", text).width ?? 120) * 0.65;
-      out.push(textButton(art, id, x, buttonY, text, width, { height: BUTTON_H * 0.65, maxScale: 0.65 }));
-    }
-    // [GJOptionsLayer::init :500128-500142: 0.8, 3 in from the corner]
-    out.push(...spriteButton(art, "close", cx - OPTIONS_BOX.w / 2 + 3, cy + OPTIONS_BOX.h / 2 - 3, FRAMES.close, { scale: 0.8, sizeMult: 1.5 }));
-    return out;
-  }
-
-  onPress(id: string): boolean {
-    if (id === "close") {
-      this.game.stack.pop();
-      return true;
-    }
-    if (id === "platformerUi" || id === "practiceUi" || id === "toggle:sync") {
-      this.game.say(NOT_YET);
-      return true;
-    }
-    const [kind, key] = id.split(":");
-    const toggle = GAME_TOGGLES.find((t) => t.id === key);
-    if (!toggle) return false;
-    if (kind === "info") {
-      this.game.stack.push(new InfoScreen(this.game, "Info", toggle.info));
-      return true;
-    }
-    if (kind === "toggle") {
-      if (toggle.get && toggle.set) changeSettings(this.game, (s) => toggle.set?.(s, !toggle.get?.(s)));
-      else this.game.say(NOT_YET);
-      return true;
-    }
-    return false;
-  }
-
-  onKey(code: string, down: boolean): boolean {
-    if (down && code === "Escape") {
-      this.game.stack.pop();
-      return true;
-    }
+    if (code === "ArrowRight" || code === "Enter" || code === "Space") return this.onPress(this.page >= TUTORIAL_PAGES.length ? "exit" : "next");
     return false;
   }
 }
@@ -748,6 +1018,11 @@ export class VideoOptionsScreen implements Screen {
 /** [gdp FLAlertLayer::create(…, "OK", …, 380)] */
 const INFO_W = 380;
 
+/**
+ * The game's info alert: a title in gold, the text in chatFont with its
+ * colour tags, and OK. An Options box's is titled with the box's own label
+ * and is 430 wide. [2209 InfoAlertButton::activate, FLAlertLayer::init]
+ */
 export class InfoScreen implements Screen {
   readonly name = "info";
   readonly opaque = false;
@@ -755,8 +1030,9 @@ export class InfoScreen implements Screen {
 
   constructor(
     private readonly game: Game,
-    private readonly title: string,
-    private readonly text: string,
+    readonly title: string,
+    readonly text: string,
+    private readonly width = INFO_W,
   ) {}
 
   enter(): void {
@@ -767,14 +1043,18 @@ export class InfoScreen implements Screen {
     const art = artOf(this.game);
     const cx = view.width / 2;
     const cy = view.height / 2;
-    const body = art.measure?.("chatFont", this.text, { maxWidth: INFO_W - 60 }) ?? { width: 0, height: 20 };
-    const h = Math.max(140, body.height + 100);
+    const w = this.width;
+    const textOpts: RichTextOptions = { font: "chatFont", scale: 1, maxWidth: w - 60, lineHeight: 20, align: "center" };
+    const lines = richLineCount(art, this.text, textOpts);
+    const h = Math.max(140, lines * 20 + 100);
     const top = cy + h / 2;
+    const middle = (top - 45 + cy - h / 2 + 50) / 2;
+    const titleScale = Math.min(0.9, art.fit?.("goldFont", this.title, w - 40, 0.9) ?? 0.9);
     return [
       shade(view, 100 / 255),
-      { kind: "panel", rect: rect(cx - INFO_W / 2, cy - h / 2, INFO_W, h), frame: FRAMES.panel },
-      label(art, this.title, cx, top - 25, { font: "goldFont", scale: 0.9 }),
-      label(art, this.text, cx, (top - 45 + cy - h / 2 + 50) / 2, { font: "chatFont", maxWidth: INFO_W - 60, align: "center" }),
+      { kind: "panel", rect: rect(cx - w / 2, cy - h / 2, w, h), frame: FRAMES.panel },
+      label(art, this.title, cx, top - 25, { font: "goldFont", scale: titleScale }),
+      ...richText(art, this.text, cx, middle + (lines * 20) / 2, textOpts),
       textButton(art, "ok", cx, cy - h / 2 + 28, "OK", 40),
     ];
   }
@@ -1052,11 +1332,19 @@ class SongInfoScreen implements Screen {
   }
 }
 
-const SUPPORT_LINKS = [
+/** [2209 SupportLayer::onLinks: "Support Links", in this order] */
+export const SUPPORT_LINKS = [
   { name: "FAQ", url: "https://www.boomlings.com/FAQ" },
+  { name: "Wiki", url: "https://www.geometrydash.com/wiki" },
   { name: "Editor Guide", url: "https://www.boomlings.com/GDEditor" },
   { name: "Rating System", url: "https://www.boomlings.com/GDRating" },
   { name: "Leaderboards", url: "https://www.boomlings.com/GDLeaderboards" },
+  { name: "Editor Guide (Spanish)", url: "https://www.boomlings.com/GDEditor-ES" },
+  { name: "Rating System (Spanish)", url: "https://www.boomlings.com/GDRating-ES" },
+  { name: "Leaderboards (Spanish)", url: "https://www.boomlings.com/GDLeaderboards-ES" },
+  { name: "Editor Guide (Russian)", url: "https://www.boomlings.com/GDEditor-RU" },
+  { name: "Rating System (Russian)", url: "https://www.boomlings.com/GDRating-RU" },
+  { name: "Leaderboards (Russian)", url: "https://www.boomlings.com/GDLeaderboards-RU" },
 ];
 
 const SFX_CREDITS = [
@@ -1076,6 +1364,12 @@ const SFX_CREDITS = [
  */
 export class SupportScreen extends SettingsDropDown {
   readonly name = "support";
+  /** Seconds the page has been up, for the hint fading in. */
+  private age = 0;
+
+  update(dt: number): void {
+    this.age += dt;
+  }
 
   private get lowDetail(): boolean {
     return lowDetailOn(this.game.save.get().settings);
@@ -1108,6 +1402,14 @@ export class SupportScreen extends SettingsDropDown {
     const boxW = sizeOf(art, FRAMES.checkOff, 0.8).w;
     const text = "Low Detail Mode";
     out.push(label(art, text, boxX + boxW / 2 + 8, boxY, { scale: Math.min(0.35, art.fit?.("bigFont", text, 120, 0.35) ?? 0.35), anchorX: 0 }));
+
+    // A word for the vault, faint in the corner until its secret is found:
+    // white, fading up to 100 over ten seconds.
+    // [2209 SupportLayer::customSetup: unless geometry.ach.secret08 is earned]
+    if (!this.game.save.get().totals.earned.includes("geometry.ach.secret08")) {
+      const alpha = (Math.min(1, this.age / 10) * 100) / 255;
+      out.push(label(art, '"blockbite"', view.width - 32, 8, { font: "chatFont", scale: 0.5, alpha }));
+    }
     return out;
   }
 
@@ -1148,38 +1450,50 @@ export class SupportScreen extends SettingsDropDown {
   }
 }
 
-/** A titled list of links, one button each. [gdp URLViewLayer] */
-class LinkListScreen implements Screen {
+/** One link's row. [2209 CustomListView::getCellHeight(0x20) = 24] */
+const LINK_ROW = 24;
+
+/**
+ * A titled list of links on the green drop-down table: each row the link's
+ * name and Open. [2209 URLViewLayer::init: GJDropDownLayer with a 356 x 220
+ * CustomListView of URL cells; URLCell::loadFromObject: the name in bigFont
+ * from x 15, at most 250 wide and 0.5; "Open" (bigFont 0.7, GJ_button_01, 30
+ * tall) at 0.6, 30 in from the right]
+ */
+export class LinkListScreen extends SettingsDropDown {
   readonly name = "links";
-  readonly opaque = false;
-  readonly ticksBelow = false;
+  private scroll = 0;
 
   constructor(
-    private readonly game: Game,
-    private readonly title: string,
-    private readonly links: ReadonlyArray<{ name: string; url: string }>,
-  ) {}
-
-  enter(): void {
-    this.game.input.clear();
+    game: Game,
+    readonly title: string,
+    readonly links: ReadonlyArray<{ name: string; url: string }>,
+  ) {
+    super(game);
   }
 
   build(view: UiViewport): Widget[] {
     const art = artOf(this.game);
-    const cx = view.width / 2;
-    const cy = view.height / 2;
-    const pitch = 34;
-    const h = this.links.length * pitch + 110;
-    const top = cy + h / 2;
-    const out: Widget[] = [
-      shade(view, 100 / 255),
-      { kind: "panel", rect: rect(cx - 160, cy - h / 2, 320, h), frame: FRAMES.panel },
-      label(art, this.title, cx, top - 25, { font: "goldFont", scale: 0.8 }),
-    ];
-    this.links.forEach((link, i) => {
-      out.push(textButton(art, `link:${i}`, cx, top - 62 - i * pitch, link.name, 200, { font: "bigFont", maxScale: 0.5, height: 28 }));
+    const list = tableRect(view);
+    const out = dropDown(art, view, this.title);
+    const rows = this.links.map((link, i): Widget[] => {
+      const scale = Math.min(0.5, art.fit?.("bigFont", link.name, 250, 0.5) ?? 0.5);
+      const open = (art.measure?.("bigFont", "Open", { scale: 0.7 }).width ?? 50) + 20; // the frame past the caption [meas settings-support-links.png: 44 wide at 0.6]
+      return [
+        { kind: "fill", rect: rect(0, 0, list.w, LINK_ROW), tint: listRowTint(i) },
+        label(art, link.name, 15, LINK_ROW / 2, { scale, anchorX: 0 }),
+        {
+          kind: "button",
+          id: `link:${i}`,
+          rect: rect(list.w - 30 - (open * 0.6) / 2, LINK_ROW / 2 - 9, open * 0.6, 18),
+          frame: FRAMES.button,
+          label: { text: "Open", font: "bigFont", scale: 0.42 },
+          labelOffset: { x: 0, y: 0.5 },
+        },
+      ];
     });
-    out.push(textButton(art, "ok", cx, cy - h / 2 + 28, "OK", 40));
+    out.push({ kind: "list", id: "links", rect: list, rowSize: LINK_ROW, rows, scroll: this.scroll });
+    out.push(...tableBars(art, view, this.title));
     return out;
   }
 
@@ -1189,16 +1503,14 @@ class LinkListScreen implements Screen {
       if (link) openLink(link.url);
       return true;
     }
-    if (id !== "ok") return false;
-    this.game.stack.pop();
-    return true;
+    return super.onPress(id);
   }
 
-  onKey(code: string, down: boolean): boolean {
-    if (down && (code === "Escape" || code === "Enter")) {
-      this.game.stack.pop();
-      return true;
-    }
-    return false;
+  onDrag(id: string, _dx: number, dy: number): boolean {
+    if (id !== "links") return false;
+    const rows = this.links.map(() => []);
+    const metrics = listMetrics({ kind: "list", id, rect: tableRect(this.game.view), rowSize: LINK_ROW, rows, scroll: this.scroll });
+    this.scroll = Math.max(0, Math.min(metrics.maxScroll, this.scroll + dy));
+    return true;
   }
 }

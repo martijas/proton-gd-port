@@ -169,6 +169,9 @@ export class UiArt {
         unit: SHEET_UI,
         w: packed.w / packed.pxPerUnit,
         h: packed.h / packed.pxPerUnit,
+        ...(packed.offsetX !== undefined || packed.offsetY !== undefined
+          ? { offsetX: packed.offsetX ?? 0, offsetY: packed.offsetY ?? 0 }
+          : {}),
       };
     }
     const located = this.atlas.frame(name);
@@ -224,6 +227,13 @@ export const FRAMES = {
   button: "GJ_button_01",
   buttonGreen: "GJ_button_02",
   buttonRed: "GJ_button_04",
+  /** Grey: an unchosen tab, Clear Plat. Saves. [2209 TabbedPopupLayer::createTabButtons] */
+  buttonGrey: "GJ_button_05",
+  /** Pink: the key binding capture's Remove. [2209 KeybindCapturePopup::init] */
+  buttonPink: "GJ_button_06",
+  /** The key bindings' clear-search button and settings gear. [2209 KeybindingsLayer::init] */
+  longButton07: "GJ_longBtn07_001.png",
+  optionsSmall: "GJ_optionsBtn02_001.png",
   /** The vertical wash under every menu but the first; tinted per screen. */
   gradient: "GJ_gradientBG",
   logo: "GJ_logo_001.png",
@@ -340,6 +350,18 @@ export const FRAMES = {
   tabSwingOff: "gj_swingBtn_off_001.png",
   tabJetpackOn: "gj_jetpackBtn_on_001.png",
   tabJetpackOff: "gj_jetpackBtn_off_001.png",
+  /** The icon kit's special tab (trails, ship fire, extras) and death effect tab. [2209 GJGarageLayer::setupIconSelect] */
+  tabSpecialOn: "gj_streakBtn_on_001.png",
+  tabSpecialOff: "gj_streakBtn_off_001.png",
+  tabDeathOn: "gj_explosionBtn_on_001.png",
+  tabDeathOff: "gj_explosionBtn_off_001.png",
+  /** The shards button over the paint pot. [2209 GJGarageLayer::init] */
+  shards: "GJ_shardsBtn_001.png",
+  /** "What's your name?" beside a name never set. [2209 GJGarageLayer::init] */
+  nameHint: "GJ_nameTxt_001.png",
+  /** A colour swatch, tinted. [2209 ColorChannelSprite::init] */
+  colourSwatch: "GJ_colorBtn_001.png",
+  diamondShard: "currencyDiamondIcon_001.png",
 
   // --- the creator page [CreatorLayer::init]
   tileCreate: "GJ_createBtn_001.png",
@@ -391,6 +413,115 @@ export const FRAMES = {
   levelComplete: "GJ_levelComplete_001.png",
   practiceComplete: "GJ_practiceComplete_001.png",
   newBest: "GJ_newBest_001.png",
+  /** The faint eye that hides the pause menu or the end screen. [2209 PauseLayer::customSetup, EndLevelLayer::customSetup] */
+  hideButton: "hideBtn_001.png",
+  /** Practice's end screen: back to the last checkpoint. [2209 EndLevelLayer::customSetup] */
+  restartCheckpoint: "GJ_restartCheckBtn_001.png",
+  /** The end screen's coin slots and the coins in them. [2209 EndLevelLayer::customSetup] */
+  coinSlot: "secretCoin_b_01_001.png",
+  userCoinSlot: "secretCoin_2_b_01_001.png",
+  coinFace: "secretCoinUI_001.png",
+  userCoinFace: "secretCoinUI2_001.png",
+  /** The end screen's big reward icons. [2209 EndLevelLayer::playStarEffect, playDiamondEffect] */
+  bigStar: "GJ_bigStar_001.png",
+  bigMoon: "GJ_bigMoon_001.png",
+  bigDiamond: "GJ_bigDiamond_001.png",
+
+  // --- 2.209 additions, packed onto the interface page at hd (the 2.209 art
+  // has no uhd). Trimmed frames carry their sheet's trim offset.
+  // The main menu and the news popup [2209 MenuLayer::init, NewsPopup]
+  news: "GJ_newsBtn_001.png",
+  /** The red "!" on the News button while there is news the player has not seen. [2209 MenuLayer::updateNewsBadge] */
+  exMark: "exMark_001.png",
+  /** The hand-drawn hints under the kit and creator buttons on a new save. [2209 MenuLayer::init] */
+  hintCharacterSelect: "GJ_chrSel_001.png",
+  hintLevelEditor: "GJ_lvlEdit_001.png",
+  /** The gold corner pieces on the News popup. [2209 NewsPopup::init] */
+  newsCorner: "dailyLevelCorner_001.png",
+  /** The "new" tag on an item newer than what the player had seen. [2209 NewsPopup::rebuildPage] */
+  newMusicIcon: "newMusicIcon_001.png",
+  newsVideo: "youtubePlayButton_001.png",
+  // Keybindings [2209 KeybindingsLayer, KeybindCapturePopup]
+  padLB: "controllerBtn_LB_001.png",
+  padLT: "controllerBtn_LT_001.png",
+  padRB: "controllerBtn_RB_001.png",
+  padRT: "controllerBtn_RT_001.png",
+  padDpadNone: "controllerBtn_DPad_None_001.png",
+  searchIcon: "searchIcon_001.png",
+  controllerOutline: "controller_outline",
+  // The pause menu's side buttons, coin badges and volume icons [2209 PauseLayer::customSetup]
+  sideChat: "sideBtn_chat_001.png",
+  sideDamageOff: "sideBtn_damageOff_001.png",
+  sideDamageOn: "sideBtn_damageOn_001.png",
+  sideDeath: "sideBtn_death_001.png",
+  sideHide: "sideBtn_hide_001.png",
+  sideMarker: "sideBtn_marker_001.png",
+  sideOptions: "sideBtn_options_001.png",
+  sidePlatUI: "sideBtn_platUI_001.png",
+  sidePracticeUI: "sideBtn_practiceUI_001.png",
+  sideQuests: "sideBtn_quests_001.png",
+  sideTime: "sideBtn_time_001.png",
+  coinUi1Collected: "gjCoinUI_01_collected_001.png",
+  coinUi1Off: "gjCoinUI_01_off_001.png",
+  coinUi1On: "gjCoinUI_01_on_001.png",
+  coinUi2Collected: "gjCoinUI_02_collected_001.png",
+  coinUi2Off: "gjCoinUI_02_off_001.png",
+  coinUi2On: "gjCoinUI_02_on_001.png",
+  sfxIcon: "GJ_sfxIcon_001.png",
+  songIcon: "gj_songIcon_001.png",
+  // The death tracker [2209 DeathTrackerPopup, DeathMarkerLayer, LevelStatsInfoPopup]
+  attemptsIcon: "GJ_attemptsIcon_001.png",
+  flagIcon: "GJ_flagIcon_001.png",
+  trophyIcon: "GJ_trophyIcon_001.png",
+  dtrackGlobal: "dtrackBtn_global_001.png",
+  dtrackLocal: "dtrackBtn_local_001.png",
+  dtrackSearch: "dtrackBtn_search_001.png",
+  dtrackFull: "dtrack_full_001.png",
+  dtrackFullSp: "dtrack_fullsp_001.png",
+  dtrackGraph: "dtrack_graph_001.png",
+  dtrackList: "dtrack_list_001.png",
+  dtrackPillar: "dtrack_pillar_001.png",
+  dtrackPillar2: "dtrack_pillar2_001.png",
+  dtrackProg: "dtrack_prog_001.png",
+  dtrackRate: "dtrack_rate_001.png",
+  dtrackRaw: "dtrack_raw_001.png",
+  dtrackSp: "dtrack_sp_001.png",
+  deathMarkerBg: "deathMarker_bg_001.png",
+  deathMarkerGlobal: "deathMarker_red_global_001.png",
+  deathMarkerX: "deathMarker_x_white_001.png",
+  deathSkull: "death_skullIcon_001.png",
+  deathSkullGrey: "death_skullIconGray_001.png",
+  deathSkullGlow: "death_skullIcon_glow_001.png",
+  deathWall: "death_wallIcon_001.png",
+  deathWallGrey: "death_wallIconGray_001.png",
+  deathWallGlow: "death_wallIcon_glow_001.png",
+  /** A dark rounded square [2209 DeathMarkerLayer]. */
+  squareDark: "square02d_001",
+  /** A light rounded square [2209 LevelStatsInfoPopup::init]. */
+  squareLight: "square01_001",
+  // Online levels [2209 LevelBrowserLayer, LevelSearchLayer, InfoLayer, SongInfoLayer]
+  statInfo: "statInfoIcon_001.png",
+  noStars: "GJ_noStarsIcon_001.png",
+  followIcon: "GJ_followIcon_001.png",
+  importLevel: "GJ_importBtn_001.png",
+  manageBackup: "GJ_manageBackupBtn_001.png",
+  bonusLevelsLabel: "bonusLevelsLabel_001.png",
+  bonusButton: "GJ_bonusBtn_001.png",
+  listDelete: "threadBtn_delete_001.png",
+  listExport: "threadBtn_export_001.png",
+  listSelectAll: "threadBtn_selectAll_001.png",
+  filterTimeOn: "threadBtn_timeOn_001.png",
+  filterUncompletedOn: "threadBtn_uncompletedOn_001.png",
+  filterVaultOn: "threadBtn_vaultOn_001.png",
+  // The secret rooms [2209 SecretLayer2, SecretLayer4, SecretLayer5]
+  secretLock2: "GJ_secretLock2_001.png",
+  secretLock2b: "GJ_secretLock2_2_001.png",
+  secretLock3: "GJ_secretLock3_001.png",
+  secretLock4: "GJ_secretLock4_001.png",
+  secretLock4Eyes: "GJ_secretLock4_eyes_001.png",
+  vaultDoorClosed: "secretDoor_closed_001.png",
+  vaultDoorOpen: "secretDoor_open_001.png",
+  towerTorch: "towerTorchInner_001.png",
 } as const;
 
 export type FrameName = keyof typeof FRAMES;
@@ -423,6 +554,9 @@ export const INSETS: Record<string, { left: number; right: number; top: number; 
   square02b_small: { left: 6, right: 6, top: 6, bottom: 6 },
   // 160 px at uhd, 40 units, with the corner turning opaque 12 px in. [meas]
   square02_small: { left: 4, right: 4, top: 4, bottom: 4 },
+  // The alerts' blue square, 94 units at hd. A CCScale9Sprite given no cap
+  // insets keeps a third of the frame at each edge. [2209 FLAlertLayer::init]
+  square01_001: { left: 31, right: 31, top: 31, bottom: 31 },
   GJ_button_01: { left: 10, right: 10, top: 10, bottom: 10 },
   GJ_button_02: { left: 10, right: 10, top: 10, bottom: 10 },
   GJ_button_03: { left: 10, right: 10, top: 10, bottom: 10 },

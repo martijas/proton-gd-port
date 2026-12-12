@@ -8,14 +8,26 @@
 // does not understand.
 
 import type { OnlineLevel, OnlineSong } from "../online/api";
+import type { IconKind } from "../assets/iconTypes";
+import { mergeDeathData } from "../deathTracker/data";
+import { mergeDeathOptions } from "../deathTracker/options";
 import {
+  DEFAULT_PLAYER_NAME,
   defaultSave,
+  defaultOnlineExtras,
+  defaultSecrets,
   emptyProgress,
   SAVE_KEY,
   SAVED_LEVELS_MAX,
+  GV_FIELDS,
+  GV_KEY,
   TEXTURE_QUALITIES,
   type LevelProgress,
+  type MenuOpened,
+  type OnlineExtras,
   type SaveV1,
+  type SearchFilters,
+  type SecretsState,
   type Settings,
   type TextureQuality,
 } from "./schema";
@@ -28,7 +40,10 @@ export interface KeyValueStore {
 }
 
 /** A save bigger than this is a bug, and writing it risks the per-game quota. */
-const MAX_BYTES = 512 * 1024;
+// The death tracker keeps every level's deaths and marker cells in the save
+// (src/deathTracker/data.ts), so the cap leaves room for them while staying
+// well under the catalog's 6 MB per-game quota.
+const MAX_BYTES = 4 * 1024 * 1024;
 const WRITE_DELAY_MS = 1000;
 const CORRUPT_KEY = `${SAVE_KEY}:unreadable`;
 /** The official platformer levels, whose deaths the game keeps no percentage for. */
@@ -55,6 +70,12 @@ function quality(raw: Record<string, unknown>, fallback: TextureQuality): Textur
   return fallback;
 }
 
+/** Practice's button spot and opacity: numbers, the opacity 0 to 1. */
+function mergePracticeButtons(raw: unknown, base: Settings["practiceButtons"]): Settings["practiceButtons"] {
+  if (!isObject(raw)) return { ...base };
+  return { x: num(raw.x, base.x), y: num(raw.y, base.y), opacity: num(raw.opacity, base.opacity, 0, 1) };
+}
+
 function mergeSettings(raw: unknown, base: Settings): Settings {
   if (!isObject(raw)) return base;
   return {
@@ -69,8 +90,42 @@ function mergeSettings(raw: unknown, base: Settings): Settings {
     menuMusic: bool(raw.menuMusic, base.menuMusic),
     orbGuide: bool(raw.orbGuide, base.orbGuide),
     disablePortalGuide: bool(raw.disablePortalGuide, base.disablePortalGuide),
+    noExplode: bool(raw.noExplode, base.noExplode),
+    flipPauseButton: bool(raw.flipPauseButton, base.flipPauseButton),
+    confirmExit: bool(raw.confirmExit, base.confirmExit),
+    percentDecimals: bool(raw.percentDecimals, base.percentDecimals),
+    showPlayTime: bool(raw.showPlayTime, base.showPlayTime),
+    doNot: bool(raw.doNot, base.doNot),
+    practiceButtons: mergePracticeButtons(raw.practiceButtons, base.practiceButtons),
+    gv: mergeGv(raw.gv),
+    musicOffsetMs: Math.trunc(num(raw.musicOffsetMs, base.musicOffsetMs, -10000, 10000)),
+    practiceMusicSync: bool(raw.practiceMusicSync, base.practiceMusicSync),
   };
 }
+
+/** The ticked Options boxes: four-digit ids set to true, nothing else. Empty for a save from before they were kept. */
+function mergeGv(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (!isObject(raw)) return out;
+  for (const [key, on] of Object.entries(raw)) {
+    if (GV_KEY.test(key) && on === true && !(key in GV_FIELDS)) out[key] = true;
+  }
+  return out;
+}
+
+/** Key bindings by action id, each a list of chords; undefined (the defaults) when there are none to keep. */
+function mergeKeybinds(raw: unknown): Record<string, string[]> | undefined {
+  if (!isObject(raw)) return undefined;
+  const out: Record<string, string[]> = {};
+  for (const [id, chords] of Object.entries(raw)) {
+    if (!/^\d{1,6}$/.test(id) || !Array.isArray(chords)) continue;
+    out[id] = [...new Set(chords.filter((c): c is string => typeof c === "string" && CHORD.test(c)))].slice(0, 8);
+  }
+  return out;
+}
+
+/** A chord as the save writes it: modifiers, then a KeyboardEvent.code. */
+const CHORD = /^(Ctrl\+)?(Alt\+)?(Shift\+)?[A-Za-z0-9]{1,24}$/;
 
 function mergeProgress(raw: unknown): LevelProgress {
   const base = emptyProgress();
@@ -83,8 +138,20 @@ function mergeProgress(raw: unknown): LevelProgress {
     completions: Math.trunc(num(raw.completions, base.completions, 0)),
     coins: [coins[0] === true, coins[1] === true, coins[2] === true],
     firstCompletedAt: typeof raw.firstCompletedAt === "string" ? raw.firstCompletedAt : undefined,
+    ...(raw.deathTracker !== undefined && mergeDeathData(raw.deathTracker) ? { deathTracker: mergeDeathData(raw.deathTracker) } : {}),
+    ...(raw.jumps !== undefined ? { jumps: Math.trunc(num(raw.jumps, 0, 0)) } : {}),
+    ...(raw.practiceAttempts !== undefined ? { practiceAttempts: Math.trunc(num(raw.practiceAttempts, 0, 0)) } : {}),
   };
 }
+
+/** A saved name, kept to what the field lets in; an empty one is the default. */
+export function playerName(v: unknown): string {
+  const clean = typeof v === "string" ? v.replace(/[^A-Za-z0-9]/g, "").slice(0, PLAYER_NAME_MAX) : "";
+  return clean || DEFAULT_PLAYER_NAME;
+}
+
+/** The name field's limit. [2209 GJGarageLayer::init: +600 = 15] */
+export const PLAYER_NAME_MAX = 15;
 
 function text(v: unknown, max: number): string {
   return typeof v === "string" ? v.slice(0, max) : "";
@@ -190,6 +257,16 @@ export function migrate(raw: unknown): SaveV1 {
       colour1: Math.trunc(num(player.colour1, base.player.colour1, 0)),
       colour2: Math.trunc(num(player.colour2, base.player.colour2, 0)),
       glow: bool(player.glow, base.player.glow),
+      glowColour: Math.trunc(num(player.glowColour, base.player.glowColour, -1)),
+      kind: typeof player.kind === "string" && player.kind in base.player.icons ? (player.kind as IconKind) : base.player.kind,
+      trail: Math.trunc(num(player.trail, base.player.trail, 1)),
+      shipFire: Math.trunc(num(player.shipFire, base.player.shipFire, 1)),
+      deathEffect: Math.trunc(num(player.deathEffect, base.player.deathEffect, 1)),
+      items: Array.isArray(player.items)
+        ? [...new Set(player.items.filter((n): n is number => Number.isInteger(n) && n >= 1 && n <= 100))].slice(0, 16)
+        : [],
+      name: playerName(player.name),
+      nameSet: bool(player.nameSet, base.player.nameSet),
     },
     settings,
     totals: {
@@ -204,10 +281,80 @@ export function migrate(raw: unknown): SaveV1 {
       menuKills: Math.max(0, Math.trunc(num(totals.menuKills, 0, 0))),
       orbs: Math.trunc(num(totals.orbs, -1, -1)),
       earned: Array.isArray(totals.earned)
-        ? [...new Set(totals.earned.filter((id): id is string => typeof id === "string" && /^geometry\.ach\.[\w]+$/.test(id)))].slice(0, 64)
+        ? [...new Set(totals.earned.filter((id): id is string => typeof id === "string" && /^geometry\.ach\.[\w.]+$/.test(id)))].slice(0, 64)
         : [],
     },
+    newsReadId: Math.max(0, Math.trunc(num(raw.newsReadId, 0, 0))),
+    menuOpened: mergeMenuOpened(raw.menuOpened),
+    secrets: mergeSecrets(raw.secrets),
+    onlineExtras: mergeOnlineExtras(raw.onlineExtras),
+    deathOptions: mergeDeathOptions(raw.deathOptions),
+    ...keybindsField(raw.keybinds),
+    ...(Array.isArray(raw.shopItems)
+      ? { shopItems: [...new Set(raw.shopItems.filter((k): k is string => typeof k === "string" && /^\d{1,3}:\d{1,4}$/.test(k)))].slice(0, 256) }
+      : {}),
   };
+}
+
+function keybindsField(raw: unknown): { keybinds?: Record<string, string[]> } {
+  const keybinds = mergeKeybinds(raw);
+  return keybinds ? { keybinds } : {};
+}
+
+/** Favourites and search filters, the defaults for a save from before they were kept. */
+export function mergeOnlineExtras(raw: unknown): OnlineExtras {
+  const base = defaultOnlineExtras();
+  if (!isObject(raw)) return base;
+  const ids = (v: unknown, max: number, lo: number, hi: number): number[] =>
+    Array.isArray(v) ? [...new Set(v.filter((n): n is number => Number.isInteger(n) && n >= lo && n <= hi))].slice(0, max) : [];
+  const f = isObject(raw.searchFilters) ? raw.searchFilters : {};
+  const d = base.searchFilters;
+  const flag = (k: keyof SearchFilters): boolean => bool(f[k], d[k] as boolean);
+  return {
+    favourites: ids(raw.favourites, SAVED_LEVELS_MAX, 1, 2 ** 31),
+    searchFilters: {
+      faces: ids(f.faces, 8, 0, 7),
+      demon: Math.trunc(num(f.demon, 0, 0, 5)),
+      lengths: ids(f.lengths, 6, 0, 5),
+      star: flag("star"),
+      noStar: flag("noStar"),
+      uncompleted: flag("uncompleted"),
+      completed: flag("completed"),
+      original: flag("original"),
+      coins: flag("coins"),
+      twoPlayer: flag("twoPlayer"),
+      songFilter: flag("songFilter"),
+      customSong: flag("customSong"),
+      officialSong: Math.trunc(num(f.officialSong, 0, 0, 999)),
+      customSongId: Math.trunc(num(f.customSongId, 0, 0, 999_999_999)),
+      featured: flag("featured"),
+      epic: flag("epic"),
+      legendary: flag("legendary"),
+      mythic: flag("mythic"),
+    },
+  };
+}
+
+/** The secret rooms' flags and coins, empty for a save from before they were kept. */
+function mergeSecrets(raw: unknown): SecretsState {
+  const base = defaultSecrets();
+  if (!isObject(raw)) return base;
+  return {
+    flags: Array.isArray(raw.flags)
+      ? [...new Set(raw.flags.filter((f): f is string => typeof f === "string" && /^\d{1,3}$/.test(f)))].slice(0, 64)
+      : base.flags,
+    vaultCoins: Math.max(0, Math.min(16, Math.trunc(num(raw.vaultCoins, 0, 0)))),
+  };
+}
+
+/**
+ * The menu's hint arrows are for a new player. A save written before the
+ * flags were kept belongs to someone who has already found the kit and the
+ * creator, so it counts both as opened.
+ */
+function mergeMenuOpened(raw: unknown): MenuOpened {
+  if (!isObject(raw)) return { garage: true, creator: true };
+  return { garage: bool(raw.garage, true), creator: bool(raw.creator, true) };
 }
 
 export class SaveStore {
@@ -221,6 +368,31 @@ export class SaveStore {
 
   get(): SaveV1 {
     return this.value;
+  }
+
+  private readonly settingsListeners = new Set<(key: string) => void>();
+
+  /**
+   * Calls `listener` whenever the Options change a setting, with what changed:
+   * a game variable ("0040"), or a name ("bar", "offset", "practiceMusicSync",
+   * "keybinds"). How a level reacts to a box ticked from its pause menu without
+   * the options screen knowing about the level. Returns the unsubscribe.
+   * [2209 GameSettingsLayer::didChangeGV]
+   */
+  onSettingsChange(listener: (key: string) => void): () => void {
+    this.settingsListeners.add(listener);
+    return () => void this.settingsListeners.delete(listener);
+  }
+
+  /** Tells every `onSettingsChange` listener that `key` changed. */
+  settingsChanged(key: string): void {
+    for (const listener of [...this.settingsListeners]) {
+      try {
+        listener(key);
+      } catch (e) {
+        console.error(e);
+      }
+    }
   }
 
   /** The stored progress for a level, or a fresh one. Never undefined. */
@@ -250,10 +422,40 @@ export class SaveStore {
     });
   }
 
+  /** The online screens' memory, filled in for a save that has none. */
+  onlineExtras(): OnlineExtras {
+    if (!this.value.onlineExtras) this.value.onlineExtras = defaultOnlineExtras();
+    return this.value.onlineExtras;
+  }
+
+  isFavourite(id: number): boolean {
+    return this.onlineExtras().favourites.includes(id);
+  }
+
+  /** Marks a saved level as a favourite, or not. [2209 LevelInfoLayer::onFavorite] */
+  setFavourite(id: number, on: boolean): void {
+    this.set((save) => {
+      const extras = save.onlineExtras ?? defaultOnlineExtras();
+      const rest = extras.favourites.filter((f) => f !== id);
+      extras.favourites = on ? [id, ...rest] : rest;
+      save.onlineExtras = extras;
+    });
+  }
+
+  /** Keeps the search page's filters. */
+  setSearchFilters(change: (f: SearchFilters) => void): void {
+    this.set((save) => {
+      const extras = save.onlineExtras ?? defaultOnlineExtras();
+      change(extras.searchFilters);
+      save.onlineExtras = extras;
+    });
+  }
+
   /** Takes a level off the saved list. Its progress stays, as the game's does. */
   forgetOnlineLevel(id: number): void {
     this.set((save) => {
       save.savedLevels = save.savedLevels.filter((l) => l.id !== id);
+      if (save.onlineExtras) save.onlineExtras.favourites = save.onlineExtras.favourites.filter((f) => f !== id);
     });
   }
 
@@ -288,6 +490,7 @@ export class SaveStore {
       const table = online ? save.online : save.levels;
       const progress = table[key] ?? emptyProgress();
       progress.attempts++;
+      if (practice) progress.practiceAttempts = (progress.practiceAttempts ?? 0) + 1;
       const field = practice ? "practiceBest" : "best";
       if (percent > progress[field]) {
         progress[field] = percent;
@@ -312,6 +515,75 @@ export class SaveStore {
     this.set((save) => {
       save.totals.menuKills++;
       if (secret && !save.totals.earned.includes(secret)) save.totals.earned.push(secret);
+    });
+  }
+
+  /** Jumps made in one level, added to its own count as well as the total. */
+  recordLevelJumps(id: number, jumps: number, online = false): void {
+    if (!(jumps > 0)) return;
+    this.set((save) => {
+      save.totals.jumps += jumps;
+      const table = online ? save.online : save.levels;
+      const progress = (table[String(id)] ??= emptyProgress());
+      progress.jumps = (progress.jumps ?? 0) + jumps;
+    });
+  }
+
+  /** An achievement earned by something that happened once, such as opening the News. */
+  recordEarned(id: string): void {
+    if (this.value.totals.earned.includes(id)) return;
+    this.set((save) => {
+      save.totals.earned.push(id);
+    });
+  }
+
+  /** The icon kit or the creator has been opened: its hint arrow is gone for good. [2209 MenuLayer::onGarage, onCreator] */
+  markMenuOpened(which: keyof MenuOpened): void {
+    if (this.value.menuOpened[which]) return;
+    this.set((save) => {
+      save.menuOpened[which] = true;
+    });
+  }
+
+  /**
+   * An achievement earned in a secret room by a code. False when it was
+   * already earned, which is how the rooms know to answer as usual instead.
+   */
+  earnSecret(id: string): boolean {
+    if (!/^geometry\.ach\.[\w.]+$/.test(id) || this.value.totals.earned.includes(id)) return false;
+    this.set((save) => {
+      save.totals.earned.push(id);
+    });
+    return true;
+  }
+
+  /** Whether one of the game's unlock flags is set. [2209 GameManager::getUGV] */
+  secretFlag(key: string): boolean {
+    return this.value.secrets?.flags.includes(key) ?? false;
+  }
+
+  /** Sets one of the game's unlock flags for good. [2209 GameManager::setUGV] */
+  setSecretFlag(key: string): void {
+    if (this.secretFlag(key)) return;
+    this.set((save) => {
+      save.secrets ??= defaultSecrets();
+      save.secrets.flags.push(key);
+    });
+  }
+
+  /** A secret coin handed out in a vault. [2209 GameStatsManager::storeSecretCoin, incrementStat "8"] */
+  addVaultCoin(): void {
+    this.set((save) => {
+      save.secrets ??= defaultSecrets();
+      save.secrets.vaultCoins++;
+    });
+  }
+
+  /** The news up to `id` has been seen. Never goes back. [2209 NewsPopup::refreshFromManager] */
+  markNewsRead(id: number): void {
+    if (!(id > this.value.newsReadId)) return;
+    this.set((save) => {
+      save.newsReadId = Math.trunc(id);
     });
   }
 

@@ -1,0 +1,29 @@
+{
+ "version": 1,
+ "images": {
+  "mapPromo": {
+   "image": "pictures/mapPromo.png",
+   "w": 890,
+   "h": 590,
+   "pxPerUnit": 2
+  },
+  "chest_01_01_001": {
+   "image": "pictures/chest_01_01_001.png",
+   "w": 199,
+   "h": 161,
+   "pxPerUnit": 2
+  },
+  "chest_02_01_001": {
+   "image": "pictures/chest_02_01_001.png",
+   "w": 249,
+   "h": 201,
+   "pxPerUnit": 2
+  },
+  "particle_228_001": {
+   "image": "pictures/particle_228_001.png",
+   "w": 26,
+   "h": 32,
+   "pxPerUnit": 2
+  }
+ }
+}

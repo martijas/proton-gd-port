@@ -24,7 +24,12 @@ import type { IconKind } from "../assets/iconTypes";
 import type { AchievementFacts } from "../assets/stringTypes";
 import { totalAttempts, totalCoins, type LevelProgress, type SaveV1 } from "./schema";
 
-export type RewardKind = IconKind | "colour1" | "colour2" | "death" | "special";
+/**
+ * `special` is a trail and `death` a death effect, as the reward strings name
+ * them; `shipFire` the ship's fire and `item` one of the Mechanic's extras,
+ * which no achievement gives.
+ */
+export type RewardKind = IconKind | "colour1" | "colour2" | "death" | "special" | "shipFire" | "item";
 
 export interface Reward {
   kind: RewardKind;
@@ -113,9 +118,33 @@ export interface Progress {
   earned: ReadonlySet<string>;
 }
 
+/**
+ * Achievements a secret room hands out for a code, kept in `totals.earned`
+ * like the menu's. [2209 SecretLayer::onSubmit, SecretLayer2::onSubmit,
+ *  SecretLayer4::onSubmit]
+ */
+export const CODE_SECRETS: readonly string[] = [
+  ...["05", "06", "07", "08", "09", "10", "13", "14", "15", "16", "17", "19"].map((n) => `geometry.ach.secret${n}`),
+  ...["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"].map((n) => `geometry.ach.v2.secret${n}`),
+  ...["01", "02", "03", "04", "05", "06", "07"].map((n) => `geometry.ach.v3.secret${n}`),
+];
+
+/**
+ * The secret coin hidden on the level select's Coming Soon page, kept in
+ * `totals.earned` once taken. [2209 LevelPage::ccTouchBegan]
+ */
+export const LEVEL_SELECT_COIN = "geometry.ach.secret04";
+
 function menuSecret(id: string): boolean {
-  return Object.values(MENU_CUBE_SECRETS).includes(id);
+  return Object.values(MENU_CUBE_SECRETS).includes(id) || id === NEWS_ACHIEVEMENT || CODE_SECRETS.includes(id) || id === LEVEL_SELECT_COIN;
 }
+
+/**
+ * Earned by opening the News popup, which took over More Games' button and
+ * its achievement. Kept in `totals.earned` like the menu's secret cubes.
+ * [2209 MenuLayer::onNews]
+ */
+export const NEWS_ACHIEVEMENT = "geometry.ach.moreGames";
 
 export function progressOf(
   save: SaveV1,
@@ -139,7 +168,9 @@ export function progressOf(
   }
   return {
     stars,
-    secretCoins: totalCoins(save),
+    // Stat 8 counts the coins handed out in the vaults as well as the levels'.
+    // [2209 SecretLayer::onSubmit incrementStat "8"]
+    secretCoins: totalCoins(save) + (save.secrets?.vaultCoins ?? 0),
     demons,
     attempts: totalAttempts(save),
     jumps: save.totals.jumps,
@@ -247,6 +278,7 @@ export function describeAchievement(id: string, facts: AchievementFacts, levelNa
   for (const [cube, secret] of Object.entries(MENU_CUBE_SECRETS)) {
     if (secret === id) return `Tap cube ${cube} as it runs past on the main menu`;
   }
+  if (id === NEWS_ACHIEVEMENT) return "Open the News on the main menu";
   const level = achievementLevel(id);
   if (level) {
     const name = levelName(level.level);
@@ -290,7 +322,9 @@ export type Availability =
 export function freeByDefault(kind: RewardKind, index: number): boolean {
   if (kind === "colour1" || kind === "colour2") return index >= 0 && index <= 3;
   if (kind === "cube") return index >= 1 && index <= 4;
-  if (kind === "death" || kind === "special") return index <= 1;
+  if (kind === "death" || kind === "special" || kind === "shipFire") return index <= 1;
+  // The extras are bought. [2209 GJGarageLayer::setupSpecialPage]
+  if (kind === "item") return false;
   return index === 1;
 }
 

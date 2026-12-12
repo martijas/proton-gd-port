@@ -77,11 +77,18 @@ export type Widget =
       value: number;
       fill: Tint;
       scale?: number;
+      /** Scales the bar vertically instead of by `scale`, for a squashed bar. [2209 MapPackCell::loadFromMapPack] */
+      scaleY?: number;
       /** A second frame stretched inside the bar, instead of cropping the bar itself. */
       fillFrame?: string;
       /** How far in the fill starts, in units of the unscaled frame. */
       fillInset?: { x: number; y: number };
       alpha?: number;
+      /**
+       * Leaves out the black copy behind a self-filling bar, for a second fill
+       * drawn over a first on the same bar. [2209 GameToolbox::addProgressBarFill]
+       */
+      noBack?: boolean;
     }
   /**
    * The main menu's scrolling sky and ground. `offset` is how far the ground
@@ -109,12 +116,25 @@ export type Widget =
       rider?: number;
       /** Draws every layer in this one colour and leaves out the second colour, as a locked icon is shown. */
       darken?: Tint;
+      /**
+       * Colours given outright instead of by `colour1`/`colour2`: the icon
+       * kit's grid draws every icon grey and white. [2209 GJItemIcon::createBrowserItem]
+       */
+      tint1?: Tint;
+      tint2?: Tint;
+      /** The glow's own colour by the colour table's index, when it is not colour 2's. */
+      glowColour?: number;
       /** A robot's or spider's clip and how far into it, instead of the resting pose. */
       clip?: string;
       clipSeconds?: number;
     }
   /** A scrolling strip of rows. Children are placed relative to the list. */
-  | { kind: "list"; id: string; rect: Rect; rowSize: number; rows: Widget[][]; scroll: number; horizontal?: boolean };
+  | { kind: "list"; id: string; rect: Rect; rowSize: number; rows: Widget[][]; scroll: number; horizontal?: boolean }
+  /**
+   * A picture that is not on any atlas page, stretched over `rect`: the news
+   * feed's downloaded images. Drawn on a borrowed unit in a draw call of its own.
+   */
+  | { kind: "image"; rect: Rect; image: TexImageSource; alpha?: number };
 
 /** Widgets a pointer can land on. */
 function pressable(w: Widget): w is Extract<Widget, { id: string }> {
@@ -177,6 +197,7 @@ export function shifted(w: Widget, dx: number, dy: number): Widget {
   switch (w.kind) {
     case "panel":
     case "fill":
+    case "image":
       return { ...w, rect: move(w.rect) };
     case "button":
     case "toggle":

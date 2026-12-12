@@ -6,6 +6,8 @@
 import { NoGraphicsError } from "./engine/gl/context";
 import { Game } from "./game/game";
 import { LoadingScreen, MainMenuScreen } from "./ui/screens/menu";
+// The death tracker's buttons in the pause and level-complete menus.
+import "./deathTracker/hooks";
 
 const canvas = document.getElementById("gl") as HTMLCanvasElement | null;
 const fallback = document.getElementById("fallback") as HTMLElement | null;

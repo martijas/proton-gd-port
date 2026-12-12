@@ -12,14 +12,18 @@ import { OFFICIAL_LEVELS } from "../../assets/levels";
 import { DEMO_LEVELS, demoLevel } from "../../game/demoLevel";
 import type { Game } from "../../game/game";
 import { awardedOrbs, baseOrbs } from "../../game/orbs";
+import { LEVEL_SELECT_COIN, progressOf } from "../../save/unlocks";
 import { FRAMES, levelPageFace } from "../art";
 import { backArrow, corners, gradient, label, NO_ART, popup, scrollDots, shade, spriteButton, TRANSPARENT, type ArtLookup } from "../chrome";
+import { DialogScreen, type DialogLine } from "../dialog";
+import { MessageAlertScreen } from "./messageAlert";
+import { openDeathTracker } from "./deathTracker";
 import { SongsScreen } from "./settings";
 import type { Tint } from "../draw";
 import { UI_COLOURS } from "../render";
 import type { Screen } from "../screen";
 import { rect, type Rect, type UiViewport } from "../viewport";
-import { snapPage, type Widget } from "../widgets";
+import type { Widget } from "../widgets";
 
 /** The level panel. [gdp LevelPage::init :338762-338780] */
 const PANEL_W = 340;
@@ -38,6 +42,58 @@ const COIN_PITCH = 26;
 const TITLE_MAX_WIDTH = 250;
 /** How fast a page settles after a swipe. [meas] */
 const SETTLE_RATE = 12;
+
+/**
+ * Secret coins a level asks for before it opens: Clubstep, 10.
+ * [2209 LevelTools::getLevel: +0x454 = 10 for level 14 only]
+ */
+const REQUIRED_COINS: Readonly<Record<number, number>> = { 14: 10 };
+
+export function requiredCoins(id: number): number {
+  return REQUIRED_COINS[id] ?? 0;
+}
+
+/** Whether a level is still locked with this many secret coins. [2209 LevelPage::updateDynamicPage, onPlay] */
+export function levelLocked(id: number, secretCoins: number): boolean {
+  return secretCoins < requiredCoins(id);
+}
+
+/** The Locked alert's text. [2209 LevelPage::onPlay] */
+export function lockedText(id: number, secretCoins: number): string {
+  return `Collect ${requiredCoins(id) - secretCoins} more <cy>Secret Coins</c> to unlock this <cl>level</c>!`;
+}
+
+/** An uncollected coin's tint. [2209 LevelPage::updateDynamicPage: 0xe1] */
+const COIN_MISSING: Tint = { r: 225, g: 225, b: 225 };
+
+/**
+ * How far into the slide from one page to the next the sky has turned: it
+ * holds for the first stretch, turns, and holds again.
+ * [2209 LevelSelectLayer::getColorValue: t / 0.6667 - 0.2 clamped, then modifyValue]
+ */
+export function skyBlend(t: number): number {
+  const a = Math.max(0, Math.min(1, t / 0.6666667 - 0.2));
+  if (a <= 0.2) return 0;
+  if (a >= 0.8) return 1;
+  return (a - 0.2) / 0.6;
+}
+
+/** A page number brought into 0 to count - 1: the pages go round. [2209 BoomScrollLayer looped] */
+export function wrapPage(page: number, count: number): number {
+  return ((page % count) + count) % count;
+}
+
+/**
+ * Whether the Coming Soon page carries the hidden secret coin: not taken yet,
+ * and scrolled more than two and a half times round to get there.
+ * [2209 LevelSelectLayer::updatePageWithObject]
+ */
+export function secretCoinDue(absolutePage: number, pageCount: number, taken: boolean): boolean {
+  return !taken && absolutePage > pageCount * 2.5;
+}
+
+/** The coin is taken by a touch this close to it. [2209 LevelPage::ccTouchBegan] */
+const SECRET_COIN_REACH = 30;
 
 /**
  * The sky colour behind each page: the game's colour table by page number,
@@ -102,7 +158,7 @@ function groundTop(view: UiViewport): number {
   return Math.min(view.height / 2 - 110, 128);
 }
 
-/** The ground is the sky at four fifths. [gdp LevelSelectLayer::updateColors :338500] */
+/** The ground is the sky at four fifths. [2209 LevelSelectLayer::scrollLayerMoved: ground 1 at 0.8] */
 const GROUND_SHADE = 0.8;
 
 /** The Tower's door bobs 5 up and back over 2.5 s each way. [gdp LevelPage::updateDynamicPage :340228-340245] */
@@ -110,6 +166,20 @@ const DOOR_BOB = { distance: 5, seconds: 2.5 };
 
 /** The completed star count's colour. [:340450-340460] */
 const STARS_DONE: Tint = { r: 255, g: 255, b: 50 };
+/** The star beside the count, always the yellow one. [2209 LevelPage::init: GJ_starsIcon_001 at 0.7] */
+const STAR_SCALE = 0.7;
+
+/** Scratch at the Tower door the first time. [2209 LevelPage::onTheTower] */
+const TOWER_TALK: readonly DialogLine[] = [
+  { name: "Scratch", text: "Where do you <cl>think</c> you're going?", icon: 10 },
+  { name: "Scratch", text: "There's nothing over there, that place has been <cr>abandoned</c> for years.", icon: 13 },
+  { name: "Scratch", text: "<d010>.<d010>.<d010>.", icon: 8 },
+  { name: "Scratch", text: "We can take a <cg>quick</c> look if you want, <d030>but we can't stay long.", icon: 13 },
+  { name: "Scratch", text: "<co>RubRub is always watching.<d010>.<d010>.<d010>.</c>", icon: 12 },
+];
+
+/** The game's flag for having heard it. [2209 LevelPage::onTheTower: UGV 28] */
+const TOWER_TALK_FLAG = "28";
 
 function lerp(a: Tint, b: Tint, t: number): Tint {
   return { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t };
@@ -123,8 +193,10 @@ export class LevelSelectScreen implements Screen {
   private page = 0;
   private dragging = false;
   private lastDx = 0;
-  private info = false;
   private tower = false;
+  /** Whether the hidden coin has turned up on Coming Soon, and when it was taken. */
+  private secretCoin = false;
+  private coinTakenAt: number | null = null;
   private wheelCooldown = 0;
   private clock = 0;
 
@@ -145,7 +217,19 @@ export class LevelSelectScreen implements Screen {
   }
 
   private get popupOpen(): boolean {
-    return this.info || this.tower;
+    return this.tower;
+  }
+
+  private get count(): number {
+    return PAGES.length;
+  }
+
+  private secretCoins(): number {
+    return progressOf(
+      this.game.save.get(),
+      (id) => this.game.strings.facts(id)?.stars ?? 0,
+      (id) => this.game.strings.facts(id)?.demon ?? false,
+    ).secretCoins;
   }
 
   enter(): void {
@@ -155,6 +239,10 @@ export class LevelSelectScreen implements Screen {
   update(dt: number): void {
     this.clock += dt;
     this.wheelCooldown = Math.max(0, this.wheelCooldown - dt);
+    const width = this.game.view.width;
+    const at = Math.floor(this.offset / width + 0.5);
+    const taken = this.game.save.get().totals.earned.includes(LEVEL_SELECT_COIN);
+    if (!this.secretCoin && PAGES[wrapPage(at, this.count)]?.kind === "soon" && secretCoinDue(at, this.count, taken)) this.secretCoin = true;
     if (this.dragging) return;
     const target = this.page * this.game.view.width;
     const gap = target - this.offset;
@@ -169,17 +257,18 @@ export class LevelSelectScreen implements Screen {
     return this.game.ui?.art ?? NO_ART;
   }
 
+  /** The sky: this page's colour turning into the next one's, the last page's into the first's. [2209 LevelSelectLayer::scrollLayerMoved] */
   private skyTint(): Tint {
     const width = this.game.view.width;
-    const at = Math.max(0, this.offset / width);
+    const at = this.offset / width;
     const from = Math.floor(at);
     const t = at - from;
     const colour = (page: number): Tint => {
-      const index = pageColourIndex(PAGES[page]?.colour ?? page);
+      const index = pageColourIndex(PAGES[wrapPage(page, this.count)].colour);
       if (index === "tower" || !this.game.strings) return TOWER_SKY;
       return this.game.strings.playerColour(index);
     };
-    return lerp(colour(from), colour(Math.min(PAGES.length - 1, from + 1)), t);
+    return lerp(colour(from), colour(from + 1), skyBlend(t));
   }
 
   build(view: UiViewport): Widget[] {
@@ -193,9 +282,12 @@ export class LevelSelectScreen implements Screen {
     out.push({ kind: "backdrop", tint: sky, groundTint: { r: sky.r * GROUND_SHADE, g: sky.g * GROUND_SHADE, b: sky.b * GROUND_SHADE }, offset: 0, groundTop: ground, noSky: true });
     out.push({ kind: "fill", rect: { x: 0, y: ground - 0.75, w, h: 1.5 }, frame: FRAMES.floorLine, tint: { r: 255, g: 255, b: 255, additive: true } });
 
-    // The pages, side by side.
-    const rows = PAGES.map((page) => this.pageWidgets(page, view));
-    out.push({ kind: "list", id: "pages", rect: rect(0, 0, w, h), rowSize: w, rows, scroll: this.offset, horizontal: true });
+    // The two pages in view, side by side; the pages go round, so these are
+    // whichever two the slide is between.
+    const base = Math.floor(this.offset / w);
+    const coins = this.secretCoins();
+    const rows = [base, base + 1].map((n) => this.pageWidgets(PAGES[wrapPage(n, this.count)], view, coins));
+    out.push({ kind: "list", id: "pages", rect: rect(0, 0, w, h), rowSize: w, rows, scroll: this.offset - base * w, horizontal: true });
 
     // The chrome over them. The arrow art points right. [gdp LevelSelectLayer::init :339374-339463]
     out.push({ kind: "sprite", x: w / 2, y: h + 1, frame: FRAMES.topBar, originY: 1 });
@@ -204,15 +296,16 @@ export class LevelSelectScreen implements Screen {
     out.push(...spriteButton(art, "next", w - 25, h / 2, FRAMES.navArrow, { sizeMult: 2 }));
     out.push(...backArrow(art, view, "green"));
     out.push(...spriteButton(art, "info", w - 20, h - 20, FRAMES.infoIcon, { sizeMult: 2 }));
-    out.push(...scrollDots(art, w / 2, 15, PAGES.length, this.page));
+    // The death tracker's skull under the info, on a level's page only.
+    // [2209 LevelSelectLayer::init: sideBtn_death_001 at (0, -40), sizeMult 2; updateDeathButton]
+    if (PAGES[wrapPage(this.page, this.count)].kind === "level") out.push(...spriteButton(art, "deathTracker", w - 20, h - 60, FRAMES.sideDeath, { sizeMult: 2 }));
+    out.push(...scrollDots(art, w / 2, 15, this.count, wrapPage(this.page, this.count)));
     // Opens the soundtrack list over this screen. [gdp LevelSelectLayer::onDownload :337454]
     const download = "Download the soundtrack";
     const downloadW = (art.measure?.("bigFont", download, { scale: 0.5 }).width ?? 200) * 1.1;
     out.push(label(art, download, w / 2, 35, { scale: 0.5 }));
     out.push({ kind: "button", id: "soundtrack", rect: rect(w / 2 - downloadW / 2, 25, downloadW, 20), label: { text: "", scale: 0 }, tint: TRANSPARENT });
 
-    const page = PAGES[this.page];
-    if (this.info && page?.kind === "level") out.push(...this.infoPopup(view, page.id));
     if (this.tower) out.push(...this.towerPopup(view));
     return out;
   }
@@ -233,11 +326,15 @@ export class LevelSelectScreen implements Screen {
   }
 
   /** One page, laid out relative to its own box. [gdp LevelPage::init, LevelPage::updateDynamicPage] */
-  private pageWidgets(page: Page, view: UiViewport): Widget[] {
+  private pageWidgets(page: Page, view: UiViewport, secretCoins: number): Widget[] {
     const art = this.art;
     const cx = view.width / 2;
     const cy = view.height / 2;
-    if (page.kind === "soon") return [label(art, "Coming Soon!", cx, cy + 50)];
+    if (page.kind === "soon") {
+      const out: Widget[] = [label(art, "Coming Soon!", cx, cy + 50)];
+      if (this.secretCoin) out.push(...this.secretCoinWidgets(cx, cy));
+      return out;
+    }
     if (page.kind === "tower") {
       // The door, the label 23 above its top, the whole thing bobbing. [:340210-340245]
       const door = art.quad(FRAMES.towerDoor);
@@ -253,6 +350,7 @@ export class LevelSelectScreen implements Screen {
     }
     const { id, name } = page;
     const demo = demoLevel(id);
+    const locked = !demo && levelLocked(id, secretCoins);
     const progress = demo ? this.game.save.onlineLevel(id) : this.game.save.level(id);
     const facts = this.game.strings.facts(id);
     const stars = demo ? demo.stars : (facts?.stars ?? 0);
@@ -271,15 +369,28 @@ export class LevelSelectScreen implements Screen {
     const group = faceW / 2 + titleW + 5 + 30;
     const faceX = panel.x + PANEL_W / 2 - group / 2 + faceW / 2;
     const midY = panel.y + PANEL_H / 2 + 3;
+    const bars = this.barWidgets(art, cx, cy, progress.best, progress.practiceBest);
+    if (locked) {
+      // The face, name, stars and coins give way to the big lock, and the
+      // secret coins it wants go bottom right. [2209 LevelPage::updateDynamicPage]
+      const need = requiredCoins(id);
+      const coinX = panel.x + PANEL_W - 15;
+      const coinY = panel.y + 15;
+      out.push({ kind: "sprite", x: panel.x + PANEL_W / 2, y: panel.y + PANEL_H / 2, frame: "GJLargeLock_001.png" });
+      out.push({ kind: "sprite", x: coinX, y: coinY, frame: FRAMES.coin });
+      out.push(label(art, `${secretCoins}/${need}`, coinX - 15, coinY + 0.5, { scale: 0.7, anchorX: 1 }));
+      return [...out, ...bars];
+    }
     out.push({ kind: "sprite", x: faceX, y: midY, frame: face });
     out.push(label(art, name, faceX + 30, midY, { scale, anchorX: 0 }));
 
-    // Stars top right, when the level awards any.
+    // Stars top right, when the level awards any: the star always yellow, the
+    // count yellow once the level is done.
     const done = progress.completions > 0;
     if (stars > 0) {
       const starX = panel.x + PANEL_W - STAR_INSET.x;
       const starY = panel.y + PANEL_H - STAR_INSET.y;
-      out.push({ kind: "sprite", x: starX, y: starY, frame: done ? FRAMES.star : FRAMES.starGrey, scale: 0.55 });
+      out.push({ kind: "sprite", x: starX, y: starY, frame: FRAMES.star, scale: STAR_SCALE });
       out.push(label(art, String(stars), starX - 12, starY + 0.5, { scale: 0.5, anchorX: 1, tint: done ? STARS_DONE : undefined }));
     }
 
@@ -306,13 +417,18 @@ export class LevelSelectScreen implements Screen {
         x: panel.x + PANEL_W - COIN_INSET.x - i * COIN_PITCH,
         y: panel.y + COIN_INSET.y,
         frame: progress.coins[2 - i] ? FRAMES.coin : FRAMES.coinGrey,
+        tint: progress.coins[2 - i] ? undefined : COIN_MISSING,
       });
     }
+    return [...out, ...bars];
+  }
 
-    // The two bars and their names. [:338818-338900]
+  /** The two bars and their names. [:338818-338900] */
+  private barWidgets(art: ArtLookup, cx: number, cy: number, best: number, practiceBest: number): Widget[] {
+    const out: Widget[] = [];
     const bars: Array<{ y: number; title: string; value: number; fill: Tint }> = [
-      { y: cy - NORMAL_BAR_BELOW_CENTRE, title: "Normal Mode", value: progress.best, fill: UI_COLOURS.barNormal },
-      { y: cy - PRACTICE_BAR_BELOW_CENTRE, title: "Practice Mode", value: progress.practiceBest, fill: UI_COLOURS.barPractice },
+      { y: cy - NORMAL_BAR_BELOW_CENTRE, title: "Normal Mode", value: best, fill: UI_COLOURS.barNormal },
+      { y: cy - PRACTICE_BAR_BELOW_CENTRE, title: "Practice Mode", value: practiceBest, fill: UI_COLOURS.barPractice },
     ];
     for (const bar of bars) {
       out.push({ kind: "progress", x: cx, y: bar.y, frame: FRAMES.progressBar, value: bar.value / 100, fill: bar.fill });
@@ -322,31 +438,89 @@ export class LevelSelectScreen implements Screen {
     return out;
   }
 
-  /** What the info button shows: the song and the numbers behind the bars. */
-  private infoPopup(view: UiViewport, id: number): Widget[] {
-    const art = this.art;
-    const cx = view.width / 2;
-    const cy = view.height / 2;
-    const box = rect(cx - 170, cy - 90, 340, 180);
-    const demo = demoLevel(id);
-    const song = demo ? { title: demo.song, artist: demo.artist } : this.game.strings.songForLevel(id);
-    const progress = demo ? this.game.save.onlineLevel(id) : this.game.save.level(id);
-    const name = demo ? demo.name : this.game.levelName(id);
-    const out: Widget[] = [shade(view, 0.5), ...popup(art, box)];
-    out.push(label(art, name, cx, box.y + box.h - 30, { scale: art.fit?.("bigFont", name, 300, 0.7) ?? 0.6 }));
-    if (song) {
-      out.push(label(art, song.title, cx, box.y + box.h - 62, { font: "goldFont", scale: 0.55, maxWidth: 300 }));
-      if (song.artist) out.push(label(art, `by ${song.artist}`, cx, box.y + box.h - 82, { font: "goldFont", scale: 0.45 }));
+  /**
+   * The hidden coin on Coming Soon, at the screen's centre, turning through
+   * its four frames a twentieth of a second each; once taken it swells and
+   * fades with a ring round it.
+   * [2209 LevelPage::addSecretCoin; LevelPage::playCoinEffect]
+   */
+  private secretCoinWidgets(cx: number, cy: number): Widget[] {
+    const frame = `secretCoin_01_00${1 + (Math.floor(this.clock / 0.05) % 4)}.png`;
+    if (this.coinTakenAt === null) {
+      return [
+        { kind: "sprite", x: cx, y: cy, frame },
+        { kind: "button", id: "secretCoin", rect: rect(cx - SECRET_COIN_REACH, cy - SECRET_COIN_REACH, SECRET_COIN_REACH * 2, SECRET_COIN_REACH * 2), label: { text: "", scale: 0 }, tint: TRANSPARENT },
+      ];
     }
-    const lines = [`Attempts: ${progress.attempts}`, `Completions: ${progress.completions}`];
-    if (!demo) lines.push(`Coins: ${progress.coins.filter(Boolean).length} of 3`);
-    lines.forEach((line, i) => out.push(label(art, line, cx, box.y + 62 - i * 20, { font: "goldFont", scale: 0.5 })));
-    return out;
+    const t = Math.min(1, (this.clock - this.coinTakenAt) / 0.4);
+    if (t >= 1) return [];
+    const ring = (this.art.quad(FRAMES.circle)?.w ?? 32) || 32;
+    return [
+      { kind: "sprite", x: cx, y: cy, frame, scale: 1 + t * 0.6, alpha: 1 - t },
+      { kind: "sprite", x: cx, y: cy, frame: FRAMES.circle, scale: (20 + 80 * t) / ring, alpha: 0.6 * (1 - t), tint: { r: 255, g: 255, b: 255, additive: true } },
+    ];
   }
 
+  /** The info button: each page has its own alert. [2209 LevelSelectLayer::onInfo, LevelPage::onInfo] */
+  private openInfo(): void {
+    const page = PAGES[wrapPage(this.page, this.count)];
+    if (page.kind === "soon") {
+      this.game.stack.push(new MessageAlertScreen(this.game, { title: "It's a secret...", width: 360, text: "<cr>Roses are red</c>\n<cl>Violets are blue</c>\n<cg>Welcome to</c>\n<cy>2.2</c>" }));
+      return;
+    }
+    if (page.kind === "tower") {
+      this.game.stack.push(
+        new MessageAlertScreen(this.game, {
+          title: "The Tower",
+          width: 360,
+          text: "The path leads to an <cr>old tower</c>. It's been left alone for <cg>years</c>, with little reason to <co>explore</c>.",
+        }),
+      );
+      return;
+    }
+    this.game.stack.push(new MessageAlertScreen(this.game, { title: "Level Stats", width: 300, text: levelStatsText(this.statsOf(page)) }));
+  }
+
+  private statsOf(page: { id: number; name: string }): LevelStats {
+    const progress = demoLevel(page.id) ? this.game.save.onlineLevel(page.id) : this.game.save.level(page.id);
+    return {
+      name: page.name,
+      attempts: progress.attempts,
+      practiceAttempts: progress.practiceAttempts ?? 0,
+      jumps: progress.jumps ?? 0,
+      normal: Math.floor(progress.best),
+      practice: Math.floor(progress.practiceBest),
+    };
+  }
+
+  /**
+   * The Tower door: Scratch's warning the first time, the Tower's floors
+   * after. Once the warning is tapped away the door goes straight on in.
+   * [2209 LevelPage::onTheTower; LevelPage::dialogClosed: tag 1 calls onTheTower again]
+   */
+  private openTower(): void {
+    if (this.game.save.secretFlag(TOWER_TALK_FLAG)) {
+      this.tower = true;
+      return;
+    }
+    this.game.save.setSecretFlag(TOWER_TALK_FLAG);
+    this.game.stack.push(new DialogScreen(this.game, TOWER_TALK, { colour: 2, onClose: () => this.openTower() }));
+  }
+
+  /** A level page's play: a locked level says what it wants instead. [2209 LevelPage::onPlay] */
+  private play(id: number): void {
+    const coins = this.secretCoins();
+    if (!demoLevel(id) && levelLocked(id, coins)) {
+      this.game.stack.push(new MessageAlertScreen(this.game, { title: "Locked", width: 300, text: lockedText(id, coins) }));
+      return;
+    }
+    this.game.audio.ui("play");
+    this.start(id);
+  }
+
+  /** The pages go round: no end to stop at. [2209 LevelSelectLayer::onPrev, onNext] */
   private go(delta: number): void {
-    const n = PAGES.length;
-    this.page = Math.max(0, Math.min(n - 1, this.page + delta));
+    this.page += delta;
   }
 
   onPress(id: string): boolean {
@@ -354,13 +528,20 @@ export class LevelSelectScreen implements Screen {
       this.tower = false;
     } else if (this.popupOpen) {
       if (id === "close") {
-        this.info = false;
         this.tower = false;
       }
       return true;
     }
     if (id === "tower") {
-      this.tower = true;
+      this.openTower();
+      return true;
+    }
+    if (id === "secretCoin") {
+      if (this.coinTakenAt === null) {
+        this.coinTakenAt = this.clock;
+        // [2209 LevelPage::ccTouchBegan: reportAchievement secret04, storeSecretCoin, stat 8]
+        if (this.game.save.earnSecret(LEVEL_SELECT_COIN)) this.game.save.addVaultCoin();
+      }
       return true;
     }
     if (id === "soundtrack") {
@@ -380,13 +561,22 @@ export class LevelSelectScreen implements Screen {
       this.go(1);
       return true;
     }
+    if (id === "deathTracker") {
+      // [2209 LevelPage::onDeathTracker]
+      const page = PAGES[wrapPage(this.page, this.count)];
+      if (page.kind === "level") openDeathTracker(this.game, { level: { id: page.id, online: demoLevel(page.id) !== undefined }, name: page.name });
+      return true;
+    }
     if (id === "info") {
-      this.info = true;
+      this.openInfo();
       return true;
     }
     if (id.startsWith("level:")) {
-      this.game.audio.ui("play");
-      this.start(Number(id.slice(6)));
+      const level = Number(id.slice(6));
+      if (TOWER_FLOORS.some((f) => f.id === level)) {
+        this.game.audio.ui("play");
+        this.start(level);
+      } else this.play(level);
       return true;
     }
     return false;
@@ -404,23 +594,20 @@ export class LevelSelectScreen implements Screen {
     }
     this.dragging = true;
     this.lastDx = dx;
-    const width = this.game.view.width;
-    const max = (PAGES.length - 1) * width;
-    this.offset = Math.max(-width * 0.25, Math.min(max + width * 0.25, this.offset - dx));
+    this.offset -= dx;
     return true;
   }
 
   onRelease(id: string): void {
     if (id !== "pages" || !this.dragging) return;
     this.dragging = false;
-    this.page = snapPage(this.offset, this.game.view.width, PAGES.length, -this.lastDx);
+    this.page = snapLooped(this.offset, this.game.view.width, -this.lastDx);
   }
 
   onKey(code: string, down: boolean): boolean {
     if (!down) return false;
     if (code === "Escape") {
       if (this.popupOpen) {
-        this.info = false;
         this.tower = false;
       } else this.game.stack.pop();
       return true;
@@ -434,11 +621,9 @@ export class LevelSelectScreen implements Screen {
       return true;
     }
     if (code === "Enter" || code === "Space") {
-      const page = PAGES[this.page];
-      if (page?.kind === "level") {
-        this.game.audio.ui("play");
-        this.start(page.id);
-      } else if (page?.kind === "tower") this.tower = true;
+      const page = PAGES[wrapPage(this.page, this.count)];
+      if (page.kind === "level") this.play(page.id);
+      else if (page.kind === "tower") this.openTower();
       return true;
     }
     return false;
@@ -448,4 +633,39 @@ export class LevelSelectScreen implements Screen {
     if (demoLevel(id)) void this.game.startDemoLevel(id);
     else void this.game.startLevel(id, false);
   }
+}
+
+/** What the Level Stats alert reads from a level's progress. */
+export interface LevelStats {
+  name: string;
+  attempts: number;
+  practiceAttempts: number;
+  jumps: number;
+  normal: number;
+  practice: number;
+}
+
+/**
+ * The Level Stats alert's text: the name, the attempts (and the practice
+ * ones, when there are any), the jumps and the two bests.
+ * [2209 LevelPage::onInfo]
+ */
+export function levelStatsText(s: LevelStats): string {
+  let text = `<cy>${s.name}</c>\n<cg>Total Attempts</c>: ${s.attempts}`;
+  if (s.practiceAttempts > 0) text += `\n<co>Practice Attempts</c>: ${s.practiceAttempts}`;
+  return `${text}\n<cl>Total Jumps</c>: ${s.jumps}\n<cp>Normal</c>: ${s.normal}%\n<co>Practice</c>: ${s.practice}%`;
+}
+
+/**
+ * The page a swipe settles on, with no ends: the nearest, or the next one
+ * along when the swipe was moving that way and had gone a quarter of the way.
+ */
+export function snapLooped(offset: number, pageWidth: number, velocity = 0): number {
+  if (pageWidth <= 0) return 0;
+  const at = offset / pageWidth;
+  const floor = Math.floor(at);
+  const partial = at - floor;
+  if (velocity > 0 && partial > 0.25 && partial < 0.5) return floor + 1;
+  if (velocity < 0 && partial < 0.75 && partial > 0.5) return floor;
+  return Math.round(at) || 0;
 }

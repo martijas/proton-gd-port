@@ -32,20 +32,20 @@
   "preferred": "uhd"
  },
  "files": {
-  "anims/BlackSludge.json": 3702,
-  "anims/GJBeast01.json": 10813,
-  "anims/GJBeast02.json": 3829,
-  "anims/GJBeast03.json": 4100,
-  "anims/GJBeast04.json": 45767,
-  "anims/GJBeast05.json": 29175,
-  "anims/GJShopKeeper.json": 87862,
-  "anims/GJShopKeeper2.json": 74050,
-  "anims/GJShopKeeper3.json": 74050,
-  "anims/GJShopKeeper4.json": 74050,
-  "anims/GJShopKeeper5.json": 74050,
+  "anims/BlackSludge.json": 3728,
+  "anims/GJBeast01.json": 10839,
+  "anims/GJBeast02.json": 3857,
+  "anims/GJBeast03.json": 4128,
+  "anims/GJBeast04.json": 45795,
+  "anims/GJBeast05.json": 29203,
+  "anims/GJShopKeeper.json": 87890,
+  "anims/GJShopKeeper2.json": 74078,
+  "anims/GJShopKeeper3.json": 74078,
+  "anims/GJShopKeeper4.json": 74078,
+  "anims/GJShopKeeper5.json": 74078,
   "anims/index.json": 2400,
-  "anims/Robot.json": 115662,
-  "anims/Spider.json": 45561,
+  "anims/Robot.json": 115687,
+  "anims/Spider.json": 45586,
   "atlas/hd/FireSheet_01.png": 1455126,
   "atlas/hd/GJ_GameSheet.png": 1595505,
   "atlas/hd/GJ_GameSheet02.png": 913104,
@@ -543,7 +543,7 @@
   "loose/streak_07_001.png": 12473,
   "loose/sun.png": 2340,
   "loose.json": 5360,
-  "objects.json": 1136610,
+  "objects.json": 1138302,
   "particles.json": 63798,
   "scenery/bg_01.png": 25952,
   "scenery/bg_02.png": 80889,
@@ -649,11 +649,27 @@
   "scenery/ground_22_2.png": 9786,
   "scenery.json": 8509,
   "shaderlayer.json": 15115,
-  "strings.json": 49930,
+  "strings.json": 128272,
   "ui/menu-bg.png": 17144,
   "ui/menu-ground.png": 10106,
-  "ui/ui-0.png": 317456,
-  "ui.json": 6091
+  "ui/ui-0.png": 652386,
+  "ui.json": 17434,
+  "pictures.json": 484,
+  "pictures/chest_01_01_001.png": 24977,
+  "pictures/chest_02_01_001.png": 29475,
+  "pictures/mapPromo.png": 304662,
+  "pictures/particle_228_001.png": 1175,
+  "ui/dialog/dialogIcon_001.png": 4196,
+  "ui/dialog/dialogIcon_002.png": 16688,
+  "ui/dialog/dialogIcon_003.png": 10562,
+  "ui/dialog/dialogIcon_004.png": 10105,
+  "ui/dialog/dialogIcon_005.png": 7445,
+  "ui/dialog/dialogIcon_006.png": 5630,
+  "ui/dialog/dialogIcon_007.png": 4336,
+  "ui/dialog/dialogIcon_008.png": 5544,
+  "ui/dialog/dialogIcon_010.png": 6441,
+  "ui/dialog/dialogIcon_012.png": 5595,
+  "ui/dialog/dialogIcon_013.png": 5950
  },
  "categories": {
   "anims": {
@@ -685,24 +701,28 @@
    "bytes": 260952
   },
   "data": {
-   "files": 7,
-   "bytes": 1285290
+   "files": 8,
+   "bytes": 1377158
   },
   "scenery": {
    "files": 102,
    "bytes": 8861730
   },
   "ui": {
-   "files": 3,
-   "bytes": 344829
+   "files": 14,
+   "bytes": 762128
+  },
+  "pictures": {
+   "files": 4,
+   "bytes": 360405
   }
  },
  "totals": {
-  "files": 622,
-  "bytes": 154339905,
+  "files": 638,
+  "bytes": 155209477,
   "warnBytes": 209715200,
   "failBytes": 230686720,
-  "headroomBytes": 107804095
+  "headroomBytes": 75477243
  },
  "have": {
   "levels": [

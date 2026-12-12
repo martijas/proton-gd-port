@@ -7,3 +7,6 @@ resources/
 test/_*
 # The asset build's cache: absolute paths and timestamps from one machine.
 data/asset-build.json
+# The 2.209 Android decompile and its Ghidra project: large, and built locally
+# (data/ref-2209/README.md says how).
+data/ref-2209/

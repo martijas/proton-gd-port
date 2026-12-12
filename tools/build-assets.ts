@@ -20,7 +20,7 @@
 // Deliberately not shipped, so nobody "fixes" it later: LevelStats.dat, the
 // menu/shop/tower/editor sheets (--meta-sheets), GJ_GameSheetTemp-hd.png (it
 // has no plist), GJ_GameSheetIcons (sd/hd only and superseded by the repacked
-// icon pages), dialog portraits, menu chrome, gjFont01..59 (--fonts=all) and
+// icon pages), the dialog portraits other than the few the menus use (pictures.ts), menu chrome, gjFont01..59 (--fonts=all) and
 // the sd/hd duplicates of everything except the gameplay sheets.
 
 import { existsSync, statSync } from "node:fs";
@@ -38,6 +38,7 @@ import { fontsStep } from "./assets/fonts";
 import { iconsStep } from "./assets/icons";
 import { levelsStep } from "./assets/levels";
 import { looseStep } from "./assets/loose";
+import { picturesStep } from "./assets/pictures";
 import { particlesStep } from "./assets/particles";
 import { reportStep } from "./assets/report";
 import { sceneryStep } from "./assets/scenery";
@@ -65,6 +66,7 @@ const STEPS: StepModule[] = [
   sceneryStep,
   looseStep,
   uiStep,
+  picturesStep,
   levelsStep,
   stringsStep,
   shadersStep,

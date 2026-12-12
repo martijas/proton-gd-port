@@ -1,28 +1,36 @@
 // The Rewards page behind the main menu's chest: the small and the large
 // chest side by side on a blue window, with the free chest in the corner.
 //
-// The chests pay out in orbs, diamonds and keys, and nothing in this port
-// spends any of them, so both chests sit ready and say so when tapped.
+// The chests' timers come from the game's servers, and until they have come
+// the game shows both chests closed with no timer under them, and a tap on
+// one does nothing. This port never has them, so that is how it stays.
 //
-// [gdp RewardsPage::init, gd-ida-decomp.cpp:560723-561120: shade 150, a
-//  GJ_square02 340×220, the label 32 below its top, a rewardCorner 145 and 85
-//  out from the centre at each corner, the close button and the free chest 10
-//  in from the top corners, the chests 70 either side of cy-10 with "Open"
-//  at cy-74 under them at 0.5, the small one lowered by a tenth of the large one's
-//  height. RewardsPage::updateTimers :560571: a ready chest is frame 02.]
+// [2209 RewardsPage::init: shade 150, a GJ_square02 340x220, the label 32
+//  below its top, a rewardCorner 145 and 85 out from the centre at each
+//  corner, the close button and the free chest 10 in from the top corners;
+//  the chests getRewardFrame(type, 1) (closed) at (cx +-70, cy - 24 + 14),
+//  the small one lowered by a tenth of the big one's height, sizeMult 1.08;
+//  the "00:00:00" timers at (cx -+70, cy - 74) hidden until the rewards have
+//  loaded. RewardsPage::onReward: a chest that is not ready only flashes its
+//  hidden timer.]
 
 import type { Game } from "../../game/game";
 import { FRAMES } from "../art";
-import { label, NO_ART, shade, spriteButton, type ArtLookup } from "../chrome";
+import { NO_ART, shade, spriteButton, TRANSPARENT, type ArtLookup } from "../chrome";
+import { notInPort } from "../notInPort";
+import { picture } from "../pictures";
 import type { Screen } from "../screen";
 import { rect, type UiViewport } from "../viewport";
 import type { Widget } from "../widgets";
 
 const BOX = { w: 340, h: 220 };
 const CORNER = { x: 145, y: 85 };
-const CHEST = { x: 70, y: -10, label: -74 };
+const CHEST = { x: 70, y: -10, sizeMult: 1.08 };
 
-/** The free chest breathes between full size and a tenth over, half a second each way, eased. [:561019-561025] */
+/** The closed chests: the small wooden one and the big steel one. [2209 RewardsPage::getRewardFrame(1 | 2, 1)] */
+const CLOSED = { small: "chest_01_01_001", big: "chest_02_01_001" } as const;
+
+/** The free chest breathes between full size and a tenth over, half a second each way, CCEaseInOut at rate 2. [2209 RewardsPage::init] */
 const FREE_PULSE = { seconds: 0.5, grow: 0.1 };
 
 export class RewardsScreen implements Screen {
@@ -53,10 +61,10 @@ export class RewardsScreen implements Screen {
       out.push({ kind: "sprite", x: cx + sx * CORNER.x, y: cy + sy * CORNER.y, frame: FRAMES.rewardCorner, flipX: sx > 0, flipY: sy > 0 });
     }
 
-    const bigH = art.quad(FRAMES.chestBig)?.h ?? 100;
-    out.push(...spriteButton(art, "chest:small", cx - CHEST.x, cy + CHEST.y - bigH * 0.1, FRAMES.chestSmall));
-    out.push(...spriteButton(art, "chest:big", cx + CHEST.x, cy + CHEST.y, FRAMES.chestBig));
-    for (const side of [-1, 1]) out.push(label(art, "Open", cx + side * CHEST.x, cy + CHEST.label, { scale: 0.5 }));
+    const big = picture(CLOSED.big);
+    const bigH = big?.h ?? 100;
+    out.push(...chest("chest:small", picture(CLOSED.small), cx - CHEST.x, cy + CHEST.y - bigH * 0.1));
+    out.push(...chest("chest:big", big, cx + CHEST.x, cy + CHEST.y));
 
     const t = (performance.now() / 1000 / FREE_PULSE.seconds) % 2;
     const leg = t < 1 ? t : 2 - t;
@@ -71,8 +79,10 @@ export class RewardsScreen implements Screen {
       this.game.stack.pop();
       return true;
     }
-    if (id === "chest:small" || id === "chest:big" || id === "free") {
-      this.game.say("Chest rewards aren't in this version yet.");
+    // A chest that is not ready does nothing anyone can see. [2209 RewardsPage::onReward]
+    if (id === "chest:small" || id === "chest:big") return true;
+    if (id === "free") {
+      notInPort(this.game);
       return true;
     }
     return false;
@@ -85,4 +95,16 @@ export class RewardsScreen implements Screen {
     }
     return false;
   }
+}
+
+/** A chest as a button: its picture, once it has loaded, and the area a tap takes. */
+function chest(id: string, pic: ReturnType<typeof picture>, x: number, y: number): Widget[] {
+  const w = pic?.w ?? 100;
+  const h = pic?.h ?? 80;
+  const out: Widget[] = [];
+  if (pic) out.push({ kind: "image", rect: rect(x - w / 2, y - h / 2, w, h), image: pic.image });
+  const hw = w * CHEST.sizeMult;
+  const hh = h * CHEST.sizeMult;
+  out.push({ kind: "button", id, rect: rect(x - hw / 2, y - hh / 2, hw, hh), label: { text: "", scale: 0 }, tint: TRANSPARENT });
+  return out;
 }

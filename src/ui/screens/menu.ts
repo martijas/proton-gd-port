@@ -20,15 +20,19 @@ import { clipFor, gravitySign } from "../../render/player";
 import { MENU_CUBE_SECRETS } from "../../save/unlocks";
 import { FRAMES } from "../art";
 import { hostConfig } from "../../online/hostConfig";
+import { news } from "../../online/news";
+import { NEWS_ACHIEVEMENT } from "../../save/unlocks";
 import { backArrow, label, openLink, spriteButton, type ArtLookup } from "../chrome";
 import type { Tint } from "../draw";
 import { UI_COLOURS } from "../render";
 import type { Screen } from "../screen";
 import type { UiViewport } from "../viewport";
 import type { Widget } from "../widgets";
+import { ConfirmScreen, richText } from "./alert";
 import { CreatorScreen } from "./creator";
 import { IconKitScreen } from "./iconKit";
 import { LevelSelectScreen } from "./levelSelect";
+import { NewsScreen } from "./news";
 import { RewardsScreen } from "./rewards";
 import { SettingsScreen } from "./settings";
 import { AchievementsScreen, StatsScreen } from "./stats";
@@ -49,17 +53,40 @@ const SKY_STEP_SECONDS = 4;
 /** The ground is the sky's colour at four fifths. [gdp MenuGameLayer::updateColor :237106] */
 const GROUND_SHADE = 0.8;
 
-/** The game's links, which its buttons open in the browser. */
-const LINKS = {
-  robtop: "https://www.robtopgames.com/",
+/**
+ * The game's links, which its buttons open in the browser.
+ * [2209 MenuLayer::onRobTop, onFacebook, onTwitter, onYouTube, onTwitch,
+ *  onDiscord; FLAlert_Clicked tag 3 for Newgrounds]
+ */
+export const MENU_LINKS = {
+  robtop: "https://www.geometrydash.com",
   facebook: "https://www.facebook.com/geometrydash",
-  twitter: "https://twitter.com/RobTopGames",
+  twitter: "https://twitter.com/robtopgames",
   youtube: "https://www.youtube.com/user/RobTopGames",
-  twitch: "https://www.twitch.tv/robtop",
-  discord: "https://discord.gg/geometrydash",
+  twitch: "https://www.twitch.tv/directory/category/geometry-dash",
+  discord: "https://discord.com/invite/geometrydash",
   newgrounds: "https://www.newgrounds.com/audio",
-  moreGames: "https://www.robtopgames.com/",
 } as const;
+
+/**
+ * The News button: the globe at 0.85, and where the red "!" sits on it — in
+ * the sprite's own box, 163 x 140 px at hd, which is 81.5 x 70.
+ * [2209 MenuLayer::init (scale 0x3f59999a); MenuLayer::updateNewsBadge:
+ *  ((w - 8) * 0.8, h - 7), scale 0.8, z 10]
+ */
+export const NEWS_BUTTON = { scale: 0.85, w: 81.5, h: 70 };
+
+/** Where the badge goes from the button's centre, on screen, and how big it is drawn. */
+export function newsBadgeOffset(): { x: number; y: number; scale: number } {
+  const { scale, w, h } = NEWS_BUTTON;
+  return { x: ((w - 8) * 0.8 - w / 2) * scale, y: (h - 7 - h / 2) * scale, scale: 0.8 * scale };
+}
+
+/**
+ * The hint arrows on a new save: 50 out and 50 down from the kit's and the
+ * creator's buttons. [2209 MenuLayer::init]
+ */
+export const MENU_HINT = { dx: 50, dy: -50 };
 
 function lerpTint(a: Tint, b: Tint, t: number): Tint {
   return { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t };
@@ -70,22 +97,30 @@ function shaded(c: Tint, by: number): Tint {
 }
 
 /**
+ * Where the loading screen puts its pieces, from the window's centre: the bar
+ * 60 under it, the tip 100 under it in gold at 0.7, wrapped at 440 before
+ * scaling with 28 between lines, and the cocos2d-x mark in the bottom-right
+ * corner at 0.6. [2209 LoadingLayer::init]
+ */
+export const LOADING_LAYOUT = { barDy: -60, tipDy: -100, tipScale: 0.7, tipWidth: 440, tipLine: 28, cocosRight: 34, cocosY: 13, cocosScale: 0.6 };
+
+/**
  * What the game shows while it decodes 142 MiB of art: the logo over the
  * blue sky, a bar, and one of the game's own loading tips picked the way the
- * game picks them.
- * [gdp LoadingLayer::init, gd-ida-decomp.cpp:83330-83450]
+ * game picks them. The RobTop logo over the title and the fmod mark over
+ * cocos2d-x's are not drawn: the interface page has no room left for them.
+ * [2209 LoadingLayer::init, updateProgress]
  */
 export class LoadingScreen implements Screen {
   readonly name = "loading";
   readonly opaque = true;
-  private what = "Loading";
   private tip = "Loading resources";
   private progress = 0;
 
   constructor(private readonly game: Game) {}
 
-  step(what: string, fraction: number): void {
-    this.what = what;
+  /** `what` names the step for whoever is loading; the game's screen shows only the bar and the tip. */
+  step(_what: string, fraction: number): void {
     this.progress = fraction;
     // The tips only exist once the strings have loaded, which is most of the way
     // through; before that the game's own "Loading resources" is right anyway.
@@ -98,21 +133,32 @@ export class LoadingScreen implements Screen {
     const art = this.game.ui?.art;
     const logoWidth = art?.quad(FRAMES.logo)?.w ?? 425;
     const out: Widget[] = [];
+    const L = LOADING_LAYOUT;
     // The sky alone, in the game's blue; the loading screen has no ground.
     out.push({ kind: "backdrop", tint: UI_COLOURS.menuBlue, groundTint: UI_COLOURS.menuBlue, offset: 0, groundTop: -1000 });
     out.push({ kind: "sprite", x: cx, y: cy, frame: FRAMES.logo, scale: Math.min(1, (view.width - 40) / logoWidth) });
+    out.push({ kind: "sprite", x: view.width - L.cocosRight, y: L.cocosY, frame: FRAMES.cocosLogo, scale: L.cocosScale });
     out.push({
       kind: "progress",
       x: cx,
-      y: cy - 40,
+      y: cy + L.barDy,
       frame: FRAMES.sliderGroove,
       fillFrame: FRAMES.sliderBar,
       fillInset: { x: 2, y: 4 },
       value: this.progress,
       fill: { r: 255, g: 255, b: 255 },
     });
-    out.push({ kind: "text", x: cx, y: cy - 78, text: this.tip, font: "goldFont", scale: 0.7, align: "center", maxWidth: view.width - 60 });
-    out.push({ kind: "text", x: cx, y: cy - 100, text: this.what, font: "goldFont", scale: 0.5, align: "center", tint: UI_COLOURS.dim });
+    // A TextArea centred on its point: each line centred, the block's middle at the point.
+    const tip = richText(art ?? { quad: () => null }, this.tip, cx, cy + L.tipDy + 0, {
+      font: "goldFont",
+      scale: L.tipScale,
+      maxWidth: L.tipWidth * L.tipScale,
+      lineHeight: L.tipLine * L.tipScale,
+      align: "center",
+    });
+    const lines = new Set(tip.map((w) => (w.kind === "text" ? w.y : 0))).size || 1;
+    const lift = (lines * L.tipLine * L.tipScale) / 2;
+    out.push(...tip.map((w) => (w.kind === "text" ? { ...w, y: w.y + lift } : w)));
     return out;
   }
 }
@@ -261,6 +307,8 @@ export class MainMenuScreen implements Screen {
     void this.game.audio.playMenuMusic("menu");
     this.runner = this.newRunner();
     this.bindRunnerPages();
+    // Checks for news once a session, for the badge. [2209 MenuLayer::init: tryUpdateNewsFeed]
+    void news.update();
   }
 
   /** The kinds a runner draws: its mode's own and, in a ship or UFO, the cube. */
@@ -532,6 +580,11 @@ export class MainMenuScreen implements Screen {
     const logoWidth = art.quad(FRAMES.logo)?.w ?? 425;
     out.push({ kind: "sprite", x: cx, y: h - 50, frame: FRAMES.logo, scale: Math.min(1, (w - 20) / logoWidth) });
 
+    // A new save's hints, until the kit and the creator have each been opened. [2209 MenuLayer::init]
+    const opened = this.game.save.get().menuOpened;
+    if (!opened.garage) out.push({ kind: "sprite", x: cx - 110 - MENU_HINT.dx, y: cy + 10 + MENU_HINT.dy, frame: FRAMES.hintCharacterSelect });
+    if (!opened.creator) out.push({ kind: "sprite", x: cx + 110 + MENU_HINT.dx, y: cy + 10 + MENU_HINT.dy, frame: FRAMES.hintLevelEditor });
+
     // The three big buttons. [gdp MenuLayer::init :81936-81975]
     out.push(...spriteButton(art, "play", cx, cy + 10, FRAMES.play));
     out.push(...spriteButton(art, "icons", cx - 110, cy + 10, FRAMES.garage));
@@ -568,8 +621,14 @@ export class MainMenuScreen implements Screen {
     out.push(...spriteButton(art, "twitch", 109, 55, FRAMES.twitch, social));
     out.push(...spriteButton(art, "discord", 109, 26, FRAMES.discord, social));
 
-    // More games bottom right, the daily chest at the right edge. [:82107-82118, :82257-82268]
-    out.push(...spriteButton(art, "moreGames", w - 43, 45, FRAMES.moreGames, { scale: 0.9 }));
+    // The News globe bottom right, with its "!" while there is news the
+    // player has not seen; the daily chest at the right edge.
+    // [2209 MenuLayer::init, updateNewsBadge; :82257-82268]
+    out.push(...spriteButton(art, "news", w - 43, 45, FRAMES.news, { scale: NEWS_BUTTON.scale }));
+    if (news.hasUnread(this.game.save.get().newsReadId)) {
+      const badge = newsBadgeOffset();
+      out.push({ kind: "sprite", x: w - 43 + badge.x, y: 45 + badge.y, frame: FRAMES.exMark, scale: badge.scale, pressedBy: "news" });
+    }
     out.push(...spriteButton(art, "daily", w - 40, cy + 20, FRAMES.daily, { sizeMult: 1.5 }));
     return out;
   }
@@ -584,8 +643,10 @@ export class MainMenuScreen implements Screen {
       case "play":
         return forward(new LevelSelectScreen(this.game));
       case "icons":
+        this.game.save.markMenuOpened("garage");
         return forward(new IconKitScreen(this.game));
       case "creator":
+        this.game.save.markMenuOpened("creator");
         return forward(new CreatorScreen(this.game));
       case "settings":
         return forward(new SettingsScreen(this.game));
@@ -596,17 +657,44 @@ export class MainMenuScreen implements Screen {
       case "daily":
         this.game.stack.push(new RewardsScreen(this.game));
         return true;
+      case "news": {
+        // [2209 MenuLayer::onNews: NewsPopup, then the More Games achievement]
+        this.game.stack.push(new NewsScreen(this.game));
+        const before = this.game.earnedAchievements();
+        this.game.save.recordEarned(NEWS_ACHIEVEMENT);
+        this.game.announceAchievements(before);
+        return true;
+      }
+      case "newgrounds":
+        // [2209 MenuLayer::onNewgrounds, FLAlert_Clicked tag 3]
+        this.game.stack.push(
+          new ConfirmScreen(this.game, {
+            title: "Newgrounds",
+            text: "Visit Newgrounds to find awesome music?",
+            cancel: "Cancel",
+            ok: "Open",
+            onOk: () => openLink(MENU_LINKS.newgrounds),
+          }),
+        );
+        return true;
       case "robtop":
       case "facebook":
       case "twitter":
       case "youtube":
       case "twitch":
       case "discord":
-      case "newgrounds":
-      case "moreGames":
-        openLink(LINKS[id]);
+        openLink(MENU_LINKS[id]);
         return true;
     }
+    return false;
+  }
+
+  /** Enter or Space plays, as on the game's menu. [2209 MenuLayer::keyDown: 0x0d, 0x20] */
+  onKey(code: string, down: boolean): boolean {
+    // Only the menu itself: a popup over it (settings, the chest, stats) takes
+    // the keyboard in the game, and keys fall through to here otherwise.
+    if (!down || this.game.stack.top !== this) return false;
+    if (code === "Enter" || code === "NumpadEnter" || code === "Space") return this.onPress("play");
     return false;
   }
 }

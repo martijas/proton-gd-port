@@ -32,7 +32,7 @@ import type { SceneryImage, UiArtFile } from "../../src/assets/miscTypes";
 import { PX_PER_UNIT } from "./config";
 import { ensureDir, fileSize, listFiles, pngSize, copyIfChanged, writeJson } from "./fsx";
 import { packGroups, type PackPlacement } from "./pack";
-import { dict, readPlist, rect, str } from "./plist";
+import { dict, point, readPlist, rect, str, type PlistDict } from "./plist";
 import type { StepContext, StepModule, StepResult } from "./step";
 
 /** Nine-slice window frames, the buttons, the sliders and the progress bar. */
@@ -73,7 +73,85 @@ const WANTED: readonly string[] = [
   // The swing's three thrusters (PlayerFireBoostSprite, fireBoost_001.png),
   // a loose PNG the player draws behind its icon.
   "fireBoost_001",
+  // 2.209's loose squares and outline: the level-stats popup's panel
+  // [2209 LevelStatsInfoPopup::init], the death tracker's dark field
+  // [2209 DeathMarkerLayer] and the controller picture the key capture shows
+  // [2209 KeybindCapturePopup::init].
+  "square01_001", "square02d_001", "controller_outline",
 ];
+
+/**
+ * Frames GD 2.209 added to sheets the port ships (GJ_GameSheet03 and 04) and
+ * the secret rooms' sheets. The port's gameplay atlas predates them, so they
+ * ride on this page rather than rebuilding the gameplay sheets. Each is read
+ * from the best resolution whose sheet actually lists it: the 2.209 Android
+ * art has hd and sd only, so these come in at hd.
+ */
+const NEW_IN_2209: readonly { sheet: string; frame: string }[] = [
+  // The main menu's News button and the news popup's video badge
+  // [2209 MenuLayer::init, NewsPopup].
+  ...frames("GJ_GameSheet04", ["GJ_newsBtn_001", "youtubePlayButton_001"]),
+  // Keybindings [2209 KeybindingsLayer]: the shoulder buttons and the search glass.
+  ...frames("GJ_GameSheet04", ["controllerBtn_LB_001", "controllerBtn_LT_001", "controllerBtn_RB_001", "controllerBtn_RT_001", "searchIcon_001"]),
+  ...frames("GJ_GameSheet03", ["controllerBtn_DPad_None_001"]),
+  // The pause menu's side buttons, coin badges and volume icons [2209 PauseLayer::customSetup].
+  ...frames("GJ_GameSheet03", [
+    "sideBtn_chat_001", "sideBtn_damageOff_001", "sideBtn_damageOn_001", "sideBtn_hide_001",
+    "sideBtn_options_001", "sideBtn_platUI_001", "sideBtn_practiceUI_001", "sideBtn_quests_001",
+    "sideBtn_time_001", "GJ_sfxIcon_001", "gj_songIcon_001",
+  ]),
+  ...frames("GJ_GameSheet04", [
+    "sideBtn_death_001", "sideBtn_marker_001",
+    "gjCoinUI_01_collected_001", "gjCoinUI_01_off_001", "gjCoinUI_01_on_001",
+    "gjCoinUI_02_collected_001", "gjCoinUI_02_off_001", "gjCoinUI_02_on_001",
+  ]),
+  // The death tracker [2209 DeathTrackerPopup, DeathMarkerLayer].
+  ...frames("GJ_GameSheet04", [
+    "GJ_attemptsIcon_001", "GJ_flagIcon_001", "GJ_trophyIcon_001",
+    "dtrackBtn_global_001", "dtrackBtn_local_001", "dtrackBtn_search_001",
+    "dtrack_full_001", "dtrack_fullsp_001", "dtrack_graph_001", "dtrack_list_001",
+    "dtrack_pillar_001", "dtrack_pillar2_001", "dtrack_prog_001", "dtrack_rate_001",
+    "dtrack_raw_001", "dtrack_sp_001",
+    "deathMarker_bg_001", "deathMarker_red_global_001", "deathMarker_x_white_001",
+    "death_skullIcon_001", "death_skullIconGray_001", "death_skullIcon_glow_001",
+    "death_wallIcon_001", "death_wallIconGray_001", "death_wallIcon_glow_001",
+  ]),
+  // Online levels [2209 LevelBrowserLayer, LevelSearchLayer, InfoLayer, SongInfoLayer].
+  ...frames("GJ_GameSheet04", [
+    "statInfoIcon_001", "GJ_noStarsIcon_001", "GJ_followIcon_001", "GJ_importBtn_001",
+    "GJ_manageBackupBtn_001", "bonusLevelsLabel_001", "GJ_bonusBtn_001",
+    "threadBtn_delete_001", "threadBtn_export_001", "threadBtn_selectAll_001",
+    "threadBtn_timeOn_001", "threadBtn_uncompletedOn_001", "threadBtn_vaultOn_001",
+  ]),
+  // The secret rooms' locks and door [2209 SecretLayer2, SecretLayer4, SecretLayer5].
+  ...frames("SecretSheet", [
+    "GJ_secretLock2_001", "GJ_secretLock2_2_001", "GJ_secretLock3_001", "GJ_secretLock4_001",
+    "GJ_secretLock4_eyes_001", "secretDoor_closed_001", "secretDoor_open_001",
+  ]),
+  ...frames("TowerSheet", ["towerTorchInner_001"]),
+];
+
+/** The speakers' portraits the secret rooms' dialogs use: 1 The Guard, 2 The Keymaster, 3 The Gatekeeper, up to 7; and Scratch's faces at the Tower door (8, 10, 12, 13) [2209 LevelPage::onTheTower]. */
+export const DIALOG_ICONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13,
+  // Scratch (11, 26) and the Diamond Shopkeeper (40-42) for Options' Practice Music Sync. [2209 GameSettingsLayer::showPracticeMusicSyncUnlockInfo]
+  11, 26, 40, 41, 42];
+
+/** How To Play's pages, each with a picture. [2209 TutorialLayer::loadPage] */
+export const TUTORIAL_PAGES = 5;
+
+/** Where a How To Play picture is copied to, under assets/ (hd: 610 x 182). Read by src/ui/screens/settings.ts. */
+export function tutorialPath(n: number): string {
+  return `ui/tutorial/tutorial_${String(n).padStart(2, "0")}.png`;
+}
+
+/** Where a dialog portrait is copied to, under assets/. Read by src/ui/dialog.ts. */
+export function dialogIconPath(n: number): string {
+  return `ui/dialog/dialogIcon_${String(n).padStart(3, "0")}.png`;
+}
+
+function frames(sheet: string, names: readonly string[]): { sheet: string; frame: string }[] {
+  return names.map((n) => ({ sheet, frame: `${n}.png` }));
+}
 
 /** Frames cut out of sheets the port does not ship, keyed by their frame name. */
 const CUT: readonly { sheet: string; frame: string }[] = [
@@ -83,6 +161,7 @@ const CUT: readonly { sheet: string; frame: string }[] = [
   // The Rewards page's two chests, ready to open.
   { sheet: "GJ_ShopSheet", frame: "chest_01_02_001.png" },
   { sheet: "GJ_ShopSheet", frame: "chest_02_02_001.png" },
+  ...NEW_IN_2209,
 ];
 
 /**
@@ -131,16 +210,27 @@ interface Piece {
   image: Image;
   /** For a frame cut from a sheet: the region to copy, and whether it is stored turned. */
   region?: { x: number; y: number; w: number; h: number; rotated: boolean };
+  /**
+   * The frame's trim offset (cocos `spriteOffset`, y up) in units, for the
+   * 2.209 additions only: the older cut frames are drawn without it and the
+   * screens that use them were laid out that way.
+   */
+  offset?: { x: number; y: number };
 }
 
-/** The sheet a cut frame is read from, at the best resolution present. */
-function sheetFor(src: string, sheet: string, present: Set<string>): { plist: string; png: string; pxPerUnit: number } | null {
+/**
+ * The sheets a cut frame may be read from, best resolution first. A frame is
+ * taken from the first of these that lists it, so one that only exists at hd
+ * (2.209's additions, from the Android art) still comes in.
+ */
+function sheetsFor(src: string, sheet: string, present: Set<string>): { plist: string; png: string; pxPerUnit: number }[] {
+  const out: { plist: string; png: string; pxPerUnit: number }[] = [];
   for (const suffix of ["-uhd", "-hd", ""]) {
     if (present.has(`${sheet}${suffix}.png`) && present.has(`${sheet}${suffix}.plist`)) {
-      return { plist: join(src, `${sheet}${suffix}.plist`), png: join(src, `${sheet}${suffix}.png`), pxPerUnit: pxPerUnitOf(`${sheet}${suffix}.png`) };
+      out.push({ plist: join(src, `${sheet}${suffix}.plist`), png: join(src, `${sheet}${suffix}.png`), pxPerUnit: pxPerUnitOf(`${sheet}${suffix}.png`) });
     }
   }
-  return null;
+  return out;
 }
 
 /** Copies one region of a sheet onto the page, turning a rotated frame upright. */
@@ -178,10 +268,11 @@ export const uiStep: StepModule = {
     const out = WANTED.map((n) => fileFor(n, present))
       .filter((n): n is string => n !== null)
       .map((n) => join(ctx.src, n));
+    const sheets = new Set<string>();
     for (const cut of CUT) {
-      const sheet = sheetFor(ctx.src, cut.sheet, present);
-      if (sheet) out.push(sheet.plist, sheet.png);
+      for (const sheet of sheetsFor(ctx.src, cut.sheet, present)) sheets.add(sheet.plist).add(sheet.png);
     }
+    out.push(...sheets);
     for (const font of PACKED_FONTS) {
       const file = fileFor(font, present);
       if (file) out.push(join(ctx.src, file));
@@ -211,27 +302,39 @@ export const uiStep: StepModule = {
     const pieces: Piece[] = await Promise.all(
       found.map(async (f) => ({ ...f, pxPerUnit: pxPerUnitOf(f.file), image: await loadImage(join(ctx.src, f.file)) })),
     );
+    const plists = new Map<string, PlistDict>();
+    const sheetImages = new Map<string, Promise<Image>>();
     for (const cut of CUT) {
-      const sheet = sheetFor(ctx.src, cut.sheet, present);
-      if (!sheet) {
-        absent.push(cut.frame);
-        continue;
+      let placed = false;
+      for (const sheet of sheetsFor(ctx.src, cut.sheet, present)) {
+        let frames = plists.get(sheet.plist);
+        if (!frames) {
+          frames = dict(dict(readPlist(sheet.plist), cut.sheet).frames, `${cut.sheet}.frames`);
+          plists.set(sheet.plist, frames);
+        }
+        const frame = frames[cut.frame];
+        if (!frame) continue;
+        const f = dict(frame, cut.frame);
+        const r = rect(str(f.textureRect, `${cut.frame}.textureRect`), cut.frame);
+        let image = sheetImages.get(sheet.png);
+        if (!image) {
+          image = loadImage(sheet.png);
+          sheetImages.set(sheet.png, image);
+        }
+        pieces.push({
+          name: cut.frame,
+          file: sheet.png,
+          pxPerUnit: sheet.pxPerUnit,
+          image: await image,
+          region: { x: r.x, y: r.y, w: r.w, h: r.h, rotated: f.textureRotated === true },
+          offset: NEW_IN_2209.includes(cut) && typeof f.spriteOffset === "string"
+            ? (({ x, y }) => ({ x: x / sheet.pxPerUnit, y: y / sheet.pxPerUnit }))(point(f.spriteOffset, `${cut.frame}.spriteOffset`))
+            : undefined,
+        });
+        placed = true;
+        break;
       }
-      const frames = dict(dict(readPlist(sheet.plist), cut.sheet).frames, `${cut.sheet}.frames`);
-      const frame = frames[cut.frame];
-      if (!frame) {
-        absent.push(cut.frame);
-        continue;
-      }
-      const f = dict(frame, cut.frame);
-      const r = rect(str(f.textureRect, `${cut.frame}.textureRect`), cut.frame);
-      pieces.push({
-        name: cut.frame,
-        file: sheet.png,
-        pxPerUnit: sheet.pxPerUnit,
-        image: await loadImage(sheet.png),
-        region: { x: r.x, y: r.y, w: r.w, h: r.h, rotated: f.textureRotated === true },
-      });
+      if (!placed) absent.push(cut.frame);
     }
 
     const result = packGroups(
@@ -250,7 +353,7 @@ export const uiStep: StepModule = {
     const pageHeight = result.pages[0]?.h ?? PAGE;
     const canvas = createCanvas(PAGE, pageHeight);
     const g = canvas.getContext("2d");
-    const images: Record<string, SceneryImage & { x: number; y: number; pxPerUnit: number }> = {};
+    const images: UiArtFile["images"] = {};
     for (const placement of placements) {
       const piece = pieces.find((p) => p.name === placement.key);
       if (!piece) continue;
@@ -264,6 +367,10 @@ export const uiStep: StepModule = {
         h: size.h,
         pxPerUnit: piece.pxPerUnit,
       };
+      if (piece.offset && (piece.offset.x !== 0 || piece.offset.y !== 0)) {
+        images[placement.key].offsetX = piece.offset.x;
+        images[placement.key].offsetY = piece.offset.y;
+      }
     }
 
     ensureDir(join(ctx.out, "ui"));
@@ -288,6 +395,32 @@ export const uiStep: StepModule = {
       menu = { background: copy(bg, MENU.background.out), ground: copy(ground, MENU.ground.out) };
     } else {
       absent.push(MENU.background.name, MENU.ground.name);
+    }
+
+    // The dialog portraits [2209 DialogLayer::displayDialogObject] are loose
+    // PNGs in the install and too big for a page that is already full; they
+    // are copied at hd beside it, and drawn as pictures of their own.
+    for (const n of DIALOG_ICONS) {
+      const from = `dialogIcon_${String(n).padStart(3, "0")}-hd.png`;
+      if (!present.has(from)) {
+        absent.push(from);
+        continue;
+      }
+      const done = copyIfChanged(join(ctx.src, from), join(ctx.out, dialogIconPath(n)));
+      menuBytes += done.bytes;
+      if (done.copied) menuFiles++;
+    }
+
+    // How To Play's five pictures, the same way. [2209 TutorialLayer::loadPage: "tutorial_%02d.png"]
+    for (let n = 1; n <= TUTORIAL_PAGES; n++) {
+      const from = `tutorial_${String(n).padStart(2, "0")}-hd.png`;
+      if (!present.has(from)) {
+        absent.push(from);
+        continue;
+      }
+      const done = copyIfChanged(join(ctx.src, from), join(ctx.out, tutorialPath(n)));
+      menuBytes += done.bytes;
+      if (done.copied) menuFiles++;
     }
 
     const file: UiArtFile = { version: 1, page: "ui/ui-0.png", pageWidth: PAGE, pageHeight, images, packedFonts: PACKED_FONTS.filter((f) => f in images) };
