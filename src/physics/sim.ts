@@ -573,6 +573,11 @@ export class SimImpl implements Sim, PlayerWorld {
   private noclipTick = -1;
   /** Practice mode (see SimOptions.practice). Not part of a snapshot or the hash. */
   private practice: boolean;
+
+  /** Practice mode, for the renderer (the death shake). */
+  get practiceMode(): boolean {
+    return this.practice;
+  }
   /** The secret coins (142), by object index: see coinsTaken and respawnFrom. */
   private readonly secretCoins: Int32Array;
   private readonly onEvent: ((e: SimEvent) => void) | undefined;

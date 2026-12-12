@@ -86,7 +86,7 @@ export const MODS: readonly ModDef[] = [
   { id: "frameStepper", label: "Frame Stepper", window: "player", kind: "toggle", cheat: true, tip: "Freezes the level. Press C to move it on one step." },
   { id: "instantComplete", label: "Instant Complete", window: "player", kind: "action", cheat: true, tip: "Finishes the level now. It won't be saved." },
   { id: "hidePlayer", label: "Hide Player", window: "player", kind: "toggle", tip: "You can't see your icon." },
-  { id: "noDeathEffect", label: "No Death Effect", window: "player", kind: "toggle", tip: "No ring when you die." },
+  { id: "noDeathEffect", label: "No Death Effect", window: "player", kind: "toggle", tip: "No explosion when you die." },
   { id: "noRespawnFlash", label: "No Respawn Flash", window: "player", kind: "toggle", tip: "No rings when you start over." },
   { id: "noWaveTrail", label: "No Wave Trail", window: "player", kind: "toggle", tip: "The wave leaves no trail." },
   { id: "noTrail", label: "No Trail", window: "player", kind: "toggle", tip: "Your icon leaves no streak behind it." },

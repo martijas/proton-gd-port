@@ -321,25 +321,27 @@ export interface CountedRuns extends ZRuns {
 /**
  * What drawLayerRuns and drawParticleRuns hand each draw to: 0 for the
  * sprites' buffer, 1 for the particle systems', 2 for the circle waves', 3
- * for the copies a destroyed pickup leaves (pickupAnims.ts).
+ * for the copies a destroyed pickup leaves (pickupAnims.ts), 4 for the death
+ * effect's explosion and pieces (deathEffect.ts).
  */
-export type RunDraw = (buffer: 0 | 1 | 2 | 3, count: number, start: number) => void;
+export type RunDraw = (buffer: 0 | 1 | 2 | 3 | 4, count: number, start: number) => void;
 
-/** How many overlays there are: the particle systems, the circles, the pickup copies. */
-const OVERLAYS = 3;
-type Overlay = 0 | 1 | 2;
+/** How many overlays there are: the particle systems, the circles, the pickup copies, the death effect. */
+const OVERLAYS = 4;
+type Overlay = 0 | 1 | 2 | 3;
 
 /**
  * The overlays drawLayerRuns and drawParticleRuns walk among the batches —
  * [0] the particle systems' runs, [1] the circle waves', [2] the pickup
- * copies' — and how far each walk has got in the draw layer. The first two
+ * copies', [3] the death effect's (deathEffect.ts) — and how far each walk
+ * has got in the draw layer. The first two and the last
  * are children of the object layer at a z of their own. A pickup's copy is
  * a child of its object's batch node, which draws its children in one go,
  * so its run carries that batch's z and is drawn straight after the batch
  * (a tie goes to the batch). Each buffer is in z order. Module scratch, as
  * the draws never nest and run nine times a frame.
  */
-const overlayRuns: (ZRuns | null)[] = [null, null, null];
+const overlayRuns: (ZRuns | null)[] = [null, null, null, null];
 const overlayAt = new Int32Array(OVERLAYS);
 const overlayEnd = new Int32Array(OVERLAYS);
 
@@ -393,7 +395,7 @@ function drawOverlaysBelow(below: number, draw: RunDraw): void {
       count += runs.runCount[overlayAt[k]];
       overlayAt[k]++;
     }
-    draw((k + 1) as 1 | 2 | 3, count, start);
+    draw((k + 1) as 1 | 2 | 3 | 4, count, start);
   }
 }
 
@@ -424,17 +426,19 @@ export function drawLayerRuns(
   until = NO_NODE,
   circles: ZRuns | null = null,
   pickups: ZRuns | null = null,
+  deaths: ZRuns | null = null,
 ): void {
   openOverlay(0, particles, slot, -Infinity, until);
   openOverlay(1, circles, slot, -Infinity, until);
   openOverlay(2, pickups, slot, -Infinity, until);
+  openOverlay(3, deaths, slot, -Infinity, until);
   const r0 = sprites.layerRunFirst[slot];
   const rEnd = r0 + sprites.layerRuns[slot];
   let from = sprites.layerRuns[slot] > 0 ? sprites.runStart[r0] : 0;
   let held = 0;
   for (let r = r0; r < rEnd; r++) {
     const z = sprites.runZ[r];
-    if (overlayHead(0) < z || overlayHead(1) < z || overlayHead(2) < z) {
+    if (overlayHead(0) < z || overlayHead(1) < z || overlayHead(2) < z || overlayHead(3) < z) {
       if (held > 0) draw(0, held, from);
       from += held;
       held = 0;
@@ -457,9 +461,11 @@ export function drawParticleRuns(
   draw: RunDraw,
   circles: ZRuns | null = null,
   pickups: ZRuns | null = null,
+  deaths: ZRuns | null = null,
 ): void {
   openOverlay(0, particles, slot, from, Infinity);
   openOverlay(1, circles, slot, from, Infinity);
   openOverlay(2, pickups, slot, from, Infinity);
+  openOverlay(3, deaths, slot, from, Infinity);
   drawOverlaysBelow(Infinity, draw);
 }

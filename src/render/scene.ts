@@ -8,7 +8,7 @@
 // level exactly as its header describes it.
 
 import { GlContext } from "../engine/gl/context";
-import { SpriteBatch, MAX_SHEETS, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_PLAYER, SHEET_PLAYER_2, UPLOAD_UNIT } from "../engine/gl/spriteBatch";
+import { SpriteBatch, INSTANCE_BYTES, MAX_SHEETS, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_PLAYER, SHEET_PLAYER_2, UPLOAD_UNIT } from "../engine/gl/spriteBatch";
 import { AnimSet, type AnimEntity } from "../assets/anims";
 import { IconSet } from "../assets/icons";
 import { PlayerRenderer } from "./player";
@@ -18,7 +18,7 @@ import { uploadTexture } from "../engine/gl/texture";
 import { AtlasSet } from "../assets/atlas";
 import type { ObjectRecord } from "../assets/objectTypes";
 import type { GameMode, Level } from "../level/types";
-import { STREAK_ON, STREAK_SOFT_OFF, TICK_RATE, type PlayerState, type Sim } from "../physics/types";
+import { STREAK_ON, STREAK_SOFT_OFF, TICK_RATE, type PlayerState, type Sim, type SimWave } from "../physics/types";
 import { streakHead, streakStyle, TrailRenderer } from "./trail";
 import { MINI_SCALE } from "../physics/constants";
 import { lerp, lerpAngle } from "../engine/math";
@@ -54,6 +54,7 @@ import { SpiderDashes } from "./spiderDash";
 import { SpiderJumpLooks } from "./playerFlash";
 import { SwingFires } from "./swingFire";
 import { PickupAnims, pickupCopy, type PickupObject } from "./pickupAnims";
+import { DEATH_SHAKE_SECONDS, DEATH_SHAKE_STRENGTH, DeathEffects, deathShakeOffset } from "./deathEffect";
 import { objectFlag, OBJECT_KEY } from "../level/decode";
 import type { ParticleDef, BakedQuad } from "./particles";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
@@ -66,6 +67,10 @@ export interface FrameStats {
   buildMs: number;
   gatherMs: number;
 }
+
+/** The death's render texture: pixels per unit (the uhd sheets' density), and the most it may take. */
+const DEATH_CAPTURE_PX_PER_UNIT = 4;
+const DEATH_CAPTURE_MAX_PX = 256;
 
 /** How fast the shake re-rolls when the trigger asks for no interval. [gdp applyShake :431250] */
 const SHAKE_DEFAULT_INTERVAL = 0;
@@ -148,6 +153,21 @@ export class Scene {
   private readonly spiderLooks = new SpiderJumpLooks();
   /** The swing's thrusters, one set per player (swingFire.ts). */
   private readonly swingFires = new SwingFires();
+  /** The default death effect's explosion, shatter and icon fade (deathEffect.ts). */
+  private readonly deaths = new DeathEffects();
+  /**
+   * The layer's one shake from the death on, which the scene carries itself
+   * because the sim, and with it the Shake trigger's countdown, stops at the
+   * death: destroyPlayer's own shake, or in practice a Shake trigger still
+   * running. Seconds left (as the layer counts them, before this frame's
+   * step), strength and re-roll interval; null before a death.
+   */
+  private deathShake: { remaining: number; strength: number; interval: number } | null = null;
+  /** The render texture the death's pieces are cut from, and its framebuffer. */
+  private deathTexture: WebGLTexture | null = null;
+  private deathFbo: WebGLFramebuffer | null = null;
+  /** The death effect's runs this frame, drawn among the batches; null for none. */
+  private frameDeaths: CountedRuns | null = null;
   /** The level's sheets, which the spider's gust is drawn from. */
   private sheetAtlas: AtlasSet | null = null;
   /** The bands' blend, made when the level's first tick sees the player's colours. */
@@ -489,6 +509,8 @@ export class Scene {
     this.spiderDashes.clear();
     this.spiderLooks.clear();
     this.pickups.clear();
+    this.deaths.clear();
+    this.deathShake = null;
     this.destroyTick = sim ? sim.tick : -1;
     this.restartSwingFires();
     this.live = sim
@@ -733,6 +755,7 @@ export class Scene {
     if (sim.waves.length > 0) {
       const ctx = this.waveContext(sim);
       for (const w of sim.waves) {
+        if (w.cause === "death") this.playerDied(sim, w, ctx);
         if (this.mods.noDeathEffect && w.cause === "death") continue;
         for (const made of wavesFor(w, ctx)) this.waves.add(made);
         if (w.cause === "spiderDash") this.spiderLooks.add(w.player, sim.tick / TICK_RATE);
@@ -746,6 +769,57 @@ export class Scene {
     this.spawnDestroyEffects(sim);
     this.spawnTriggerParticles(sim);
     this.syncSceneryArt();
+  }
+
+  /**
+   * A player died (SimWave "death", made for the player that died only; a
+   * dual's other player vanishes with its ring). destroyPlayer's shake —
+   * not in practice, and not with the mod's No Shake — and
+   * playDeathEffect's default case past its circle: the icon's fade, the
+   * explosion and the shatter (deathEffect.ts). Nothing of it for a hidden
+   * player, nor with the mod's No Death Effect. The explosion and the
+   * pieces' trails are particles, which the particles setting turns off;
+   * the game's own Low Detail Mode does not touch any of it.
+   * [gdp PlayLayer::destroyPlayer :93159-93164; PlayerObject::
+   *  playerDestroyed :149956-149962 (+1483 → setOpacity(0), no effect);
+   *  playDeathEffect :685500-685592]
+   */
+  private playerDied(sim: Sim, w: SimWave, ctx: WaveContext): void {
+    // shakeCamera overwrites the layer's one shake, so a Shake trigger still
+    // running ends here; in practice it is skipped and the trigger's shake
+    // goes on, now rolled to corners too (+10976 is set either way).
+    // [gdp GJBaseGameLayer::shakeCamera :430753-430774; destroyPlayer
+    //  :93171-93177]
+    const v = this.live?.triggers.visual;
+    if (!sim.practiceMode) {
+      this.deathShake = { remaining: DEATH_SHAKE_SECONDS, strength: DEATH_SHAKE_STRENGTH, interval: 0 };
+    } else if (v && v.shakeRemaining > 0 && v.shakeStrength > 0) {
+      const interval = v.shakeInterval > SHAKE_DEFAULT_INTERVAL ? v.shakeInterval : 0;
+      this.deathShake = { remaining: v.shakeRemaining, strength: v.shakeStrength, interval };
+    } else {
+      this.deathShake = { remaining: 0, strength: 0, interval: 0 };
+    }
+    this.deaths.clear();
+    if (this.mods.noDeathEffect || this.mods.hidePlayer || !ctx.playerShown(w.player)) return;
+    const p = w.player === 2 ? sim.state2 : sim.state;
+    if (!p) return;
+    const particles = this.particlesEnabled;
+    this.deaths.start({
+      which: w.player,
+      x: w.x,
+      y: w.y,
+      size: w.size,
+      // The colour the icon wears, as its fade and its pieces are drawn:
+      // the mod's rainbow and Same Dual Colour included.
+      colour: this.deathColour(w.player),
+      xVelocity: sim.platformer ? p.xVel : p.xSpeed,
+      born: sim.tick / TICK_RATE,
+      explosion: particles ? this.effectSystem("explodeEffect") : null,
+      fire: particles ? this.effectSystem("fireballEffect") : null,
+      // gv 0153, the icon kit's Explode toggle, is not offered: off, as on
+      // a fresh save, so the player always shatters.
+      shatter: true,
+    });
   }
 
   /**
@@ -1152,6 +1226,8 @@ export class Scene {
     this.spiderDashes.clear();
     this.spiderLooks.clear();
     this.pickups.clear();
+    this.deaths.clear();
+    this.deathShake = null;
     this.destroyTick = this.sim ? this.sim.tick : -1;
     this.restartSwingFires();
     this.playerParticles.reset();
@@ -1231,7 +1307,28 @@ export class Scene {
     if (!live) return;
     live.triggers.updateVisuals(dt);
     const v = live.triggers.visual;
-    if (v.shakeRemaining > 0 && v.shakeStrength > 0) {
+    const death = this.deathShake;
+    if (death) {
+      // From the death on the layer's one shake is the scene's: rolled while
+      // the time left at the start of the frame is above 0, counted down
+      // after, and to a corner each roll.
+      // [gdp GJBaseGameLayer::update :470046-470052, :450788-450789;
+      //  applyShake :431250-431295]
+      const shaking = death.remaining > 0 && death.strength > 0;
+      if (death.remaining > 0) death.remaining -= dt;
+      if (shaking) {
+        this.shakeAt -= dt;
+        if (death.interval <= 0 || this.shakeAt <= 0) {
+          this.shakeAt = death.interval;
+          const [x, y] = deathShakeOffset(() => this.nextRandom());
+          this.shakeX = x * death.strength;
+          this.shakeY = y * death.strength;
+        }
+      } else {
+        this.shakeX = 0;
+        this.shakeY = 0;
+      }
+    } else if (v.shakeRemaining > 0 && v.shakeStrength > 0) {
       const interval = v.shakeInterval > SHAKE_DEFAULT_INTERVAL ? v.shakeInterval : 0;
       this.shakeAt -= dt;
       if (interval <= 0 || this.shakeAt <= 0) {
@@ -1291,6 +1388,9 @@ export class Scene {
 
     this.bindLevelPages();
 
+    // The death's render texture, before the frame's own view is set.
+    this.captureDeath(alpha);
+
     const centre = this.camera.centre(alpha);
     const shake = this.mods.noShake ? 0 : 1;
     this.frameCentreX = centre.x + this.shakeX * shake;
@@ -1316,6 +1416,7 @@ export class Scene {
     this.frameData = data;
     this.frameSeconds = seconds;
     this.framePickups = this.pickups.build(seconds + this.afterlife, this.sheetAtlas) > 0 ? this.pickups : null;
+    this.frameDeaths = this.deaths.build(seconds + this.afterlife) > 0 ? this.deaths : null;
     this.placeGradients(alpha);
 
     // The screen effects, when any is on: the band of layers they reach is
@@ -1478,7 +1579,7 @@ export class Scene {
         //  :436394-436486 (added to the object layer, the containers' parent,
         //  at maxZOrderForShaderZ plus its z order held to ±5)]
         this.drawBands(this.frameSeconds + this.afterlife);
-        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves, this.framePickups);
+        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves, this.framePickups, this.frameDeaths);
         this.drawGradients(GRADIENT_SLOT.BEHIND + B1_SLOT);
         return;
       case SCENE_PART.PARTICLES_UNDER:
@@ -1521,14 +1622,37 @@ export class Scene {
   private drawLayer(slot: number): void {
     const list = this.list;
     if (!this.batch || !list || !this.frameData || slot < 0) return;
-    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves, this.framePickups);
+    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves, this.framePickups, this.frameDeaths);
   }
 
-  /** Draws one run of this frame's sprites (0), particles (1), circles (2) or pickup copies (3); made once, as it runs nine times a frame. */
-  private readonly drawRun = (buffer: 0 | 1 | 2 | 3, count: number, start: number): void => {
+  /**
+   * Draws one run of this frame's sprites (0), particles (1), circles (2),
+   * pickup copies (3) or death effect (4); made once, as it runs nine times
+   * a frame.
+   */
+  private readonly drawRun = (buffer: 0 | 1 | 2 | 3 | 4, count: number, start: number): void => {
+    if (buffer === 4) {
+      this.drawDeathRun(count, start);
+      return;
+    }
     const data = buffer === 0 ? this.frameData : buffer === 1 ? this.frameCustom : buffer === 2 ? this.waves.buffer : this.pickups.data;
     if (data && this.batch) this.batch.draw(data, count, start);
   };
+
+  /**
+   * The death effect's run: its pieces sample the render texture on the
+   * scratch unit, bound just for this draw and taken off again.
+   */
+  private drawDeathRun(count: number, start: number): void {
+    const batch = this.batch;
+    if (!batch) return;
+    const gl = this.gl.gl;
+    gl.activeTexture(gl.TEXTURE0 + UPLOAD_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, this.deathTexture);
+    batch.draw(this.deaths.data, count, start);
+    gl.activeTexture(gl.TEXTURE0 + UPLOAD_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
 
   /**
    * Moves the draw on to the side of the band the next part falls on.
@@ -1898,14 +2022,7 @@ export class Scene {
     // The icon wears the colours as chosen, not the level's P1 and P2, which
     // are strengthened copies; only its outline is strengthened, which the
     // renderer works out from the pair. [gdp createPlayer :417905-417930]
-    const colours = this.colors;
-    let p1 = colours ? colours.iconColour(1) : { r: 0, g: 255, b: 119 };
-    let p2 = colours ? colours.iconColour(2) : { r: 0, g: 187, b: 255 };
-    if (this.mods.rainbow > 0) {
-      const turn = this.wallClock * this.mods.rainbow;
-      p1 = hueColour(turn);
-      p2 = hueColour(turn + 0.5);
-    }
+    const [p1, p2] = this.playerIconColours();
     const seconds = sim.tick / TICK_RATE;
     const options = this.live?.triggers.visual.options;
     // A spider jump's flash and pop, on the same clock as its gust.
@@ -1913,7 +2030,9 @@ export class Scene {
     const lookAt = this.frameSeconds + this.afterlife;
     if (!options?.hidePlayer1) {
       const look = looks.active(1, lookAt) ? looks.look(1, p1, p2, lookAt) : undefined;
-      const n = this.player.build(state, p1, p2, seconds, look, this.swingFires.of(1).look(lookAt));
+      const n = state.dead
+        ? this.buildDying(1, state, p1, p2, seconds, lookAt)
+        : this.player.build(state, p1, p2, seconds, look, this.swingFires.of(1).look(lookAt));
       if (n > 0) this.batch.draw(this.player.data, n);
     }
     if (second && !options?.hidePlayer2) {
@@ -1924,9 +2043,116 @@ export class Scene {
       //  for player 1 and :417963-417976 for player 2]
       const [c1, c2] = this.mods.sameDualColour ? [p1, p2] : [p2, p1];
       const look = looks.active(2, lookAt) ? looks.look(2, c1, c2, lookAt) : undefined;
-      const n = this.player.build(second, c1, c2, seconds, look, this.swingFires.of(2).look(lookAt));
+      const n = second.dead
+        ? this.buildDying(2, second, c1, c2, seconds, lookAt)
+        : this.player.build(second, c1, c2, seconds, look, this.swingFires.of(2).look(lookAt));
       if (n > 0) this.batch.draw(this.player.data, n);
     }
+  }
+
+  /** The player's instances' bytes, for the death's fade. */
+  private playerBytes: Uint8Array | null = null;
+
+  /**
+   * A dead player as the death effect leaves it: the one exploding fading
+   * to nothing over 0.05 s, the swing's flames already out (disableSwingFire)
+   * and no spider flash; any other not drawn at all, as setOpacity(0) leaves
+   * it. Returns how many instances were written. [gdp PlayerObject::
+   * playerDestroyed :149938-149963; playDeathEffect :685501-685503
+   * (CCFadeTo 0.05 s to 0, tag 4); setOpacity :140485-140500]
+   */
+  private buildDying(which: 1 | 2, state: PlayerState, c1: Rgb, c2: Rgb, seconds: number, clock: number): number {
+    const fade = this.deaths.iconOpacity(which, clock);
+    if (fade <= 0) return 0;
+    const n = this.player.build({ ...state, dead: false }, c1, c2, seconds, undefined, null);
+    if (fade >= 1) return n;
+    const data = this.player.data;
+    if (!this.playerBytes || this.playerBytes.buffer !== data.buffer) this.playerBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const bytes = this.playerBytes;
+    for (let i = 0; i < n; i++) {
+      const o = i * INSTANCE_BYTES + 43;
+      bytes[o] = Math.round(bytes[o] * fade);
+    }
+    return n;
+  }
+
+  /**
+   * The render texture the death's pieces are cut from: the player that
+   * died drawn into an N × N square around itself, turned as it was, at
+   * full opacity (the fade has not ticked yet), in its own colours, and
+   * cut off at the square's edges. Done once, at the first frame after the
+   * death, before anything else is drawn, so no band's framebuffer is open.
+   * [gdp PlayerObject::playDeathEffect :685537-685549 (CCRenderTexture of
+   *  (int)(s × 40), the player moved to its middle, beginWithClear(0, 0,
+   *  0, 0), the glow node (+1540) visited, then the player)]
+   */
+  private captureDeath(alpha: number): void {
+    const want = this.deaths.wantsCapture();
+    if (!want) return;
+    const sim = this.sim;
+    const batch = this.batch;
+    const raw = sim ? (want.which === 2 ? sim.state2 : sim.state) : null;
+    if (!sim || !batch || !raw || !this.player.ready) {
+      this.deaths.abandonCapture();
+      return;
+    }
+    const state = { ...(want.which === 1 ? this.interpolated(raw, alpha) : raw), dead: false };
+    const second = sim.state2;
+    // The pages are not in yet: try again next frame.
+    if (!this.bindUploaded(this.playerPages(sim.state.mode, second ? second.mode : null), this.ultra)) return;
+    const [p1, p2] = this.playerIconColours();
+    const [c1, c2] = want.which === 2 && !this.mods.sameDualColour ? [p2, p1] : [p1, p2];
+    const n = this.player.build(state, c1, c2, sim.tick / TICK_RATE, undefined, null);
+    const gl = this.gl.gl;
+    const px = Math.max(1, Math.min(DEATH_CAPTURE_MAX_PX, Math.ceil(want.size * DEATH_CAPTURE_PX_PER_UNIT)));
+    // A lost context takes both with it.
+    if (this.deathTexture && !gl.isTexture(this.deathTexture)) this.deathTexture = null;
+    if (this.deathFbo && !gl.isFramebuffer(this.deathFbo)) this.deathFbo = null;
+    if (!this.deathTexture) this.deathTexture = gl.createTexture();
+    if (!this.deathFbo) this.deathFbo = gl.createFramebuffer();
+    if (!this.deathTexture || !this.deathFbo) {
+      this.deaths.abandonCapture();
+      return;
+    }
+    // On the scratch unit, as every allocation is, and off it again before
+    // the draw: the sprite shader samples every unit, and a texture it is
+    // drawing into must not be one of them.
+    gl.activeTexture(gl.TEXTURE0 + UPLOAD_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, this.deathTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, px, px, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    const before = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+    const viewport = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.deathFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.deathTexture, 0);
+    gl.viewport(0, 0, px, px);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    batch.beginFrame(state.x, state.y, want.size, want.size, 0);
+    if (n > 0) batch.draw(this.player.data, n);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, before);
+    gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    this.deaths.captured();
+  }
+
+  /** The colour 1 player `which`'s icon wears this frame, as captureDeath and drawPlayer pair them. */
+  private deathColour(which: 1 | 2): Rgb {
+    const [p1, p2] = this.playerIconColours();
+    return which === 2 && !this.mods.sameDualColour ? p2 : p1;
+  }
+
+  /** The two colours player 1's icon wears this frame: as chosen, or the mod's rainbow. */
+  private playerIconColours(): [Rgb, Rgb] {
+    const colours = this.colors;
+    if (this.mods.rainbow > 0) {
+      const turn = this.wallClock * this.mods.rainbow;
+      return [hueColour(turn), hueColour(turn + 0.5)];
+    }
+    return [colours ? colours.iconColour(1) : { r: 0, g: 255, b: 119 }, colours ? colours.iconColour(2) : { r: 0, g: 187, b: 255 }];
   }
 
   /**

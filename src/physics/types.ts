@@ -494,6 +494,10 @@ export interface Sim {
   respawnFrom(s: SimSnapshot): number;
   /** Practice from the pause menu, mid-run. A snapshot does not carry it. */
   setPractice(on: boolean): void;
+  /** Whether the run is in practice mode now (PlayLayer +10908); read by the renderer. */
+  readonly practiceMode?: boolean;
+  /** A platformer level (kA22), whose x speed is the player's own velocity; read by the renderer. */
+  readonly platformer?: boolean;
   /**
    * The secret coins this attempt has picked up, by their own number (key 12,
    * 1 to 3), in level order: what a completion outside practice keeps.
