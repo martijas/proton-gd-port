@@ -141,6 +141,8 @@ void loadCases() {
     //  (ignoreDamage skips destroyPlayer); PlayerObject::
     //  collidedWithSlopeInternal @00859f00 (LAB_0085ab0c)]
     auto gm = GameManager::get();
+    log::info("Physics Probe: game variables before the run: 0009 (editor Ignore damage) {}, 0173 (Ignore Damage) {}",
+        gm->getGameVariable("0009"), gm->getGameVariable("0173"));
     R.savedIgnoreDamage = gm->getGameVariable("0009");
     R.ignoreDamageSaved = true;
     gm->setGameVariable("0009", false);
@@ -248,6 +250,7 @@ void noteDeath(GJBaseGameLayer* layer) {
         hit = true;
         p->m_maybeIsColliding = false;
     }
+    if (hit) log::info("Physics Probe: death flag at step {}", R.tick - 1);
     if (hit && R.deathTick < 0) R.deathTick = R.tick - 1;
 }
 
@@ -272,7 +275,14 @@ class $modify(ProbeMenu, MenuLayer) {
 class $modify(ProbeEditor, LevelEditorLayer) {
     // The last step of the frame: see noteDeath.
     void postUpdate(float dt) {
-        if (R.active && R.inCase && playtesting(this)) noteDeath(this);
+        static bool announced = false;
+        if (R.active && R.inCase && playtesting(this)) {
+            if (!announced) {
+                announced = true;
+                log::info("Physics Probe: postUpdate hook runs");
+            }
+            noteDeath(this);
+        }
         LevelEditorLayer::postUpdate(dt);
     }
 
@@ -290,6 +300,15 @@ class $modify(ProbeEditor, LevelEditorLayer) {
 
 class $modify(ProbeGame, GJBaseGameLayer) {
     void update(float dt) {
+        // The editor stops the playtest itself when it sees a death the
+        // flag check missed: that is a death too, and the case ends there
+        // instead of waiting for steps that never come.
+        if (R.active && R.inCase && R.tick > 0 && !playtesting(this) && typeinfo_cast<LevelEditorLayer*>(this)) {
+            log::info("Physics Probe: the playtest stopped at step {}", R.tick);
+            if (R.deathTick < 0) R.deathTick = R.tick - 1;
+            R.inCase = false;
+            queueInMainThread([] { endCase(); });
+        }
         if (!R.active || !R.inCase || !playtesting(this)) {
             GJBaseGameLayer::update(dt);
             return;

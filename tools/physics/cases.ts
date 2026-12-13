@@ -135,7 +135,27 @@ export function smoke(): PhysicsCase[] {
   return modeMatrix().filter((c) => c.name.includes("-1x-big-up-") && /-(tap|hold|taps)$/.test(c.name));
 }
 
+/**
+ * Cases the player cannot survive, to check the probe records deaths: a
+ * cube into a spike and into a wall; and a cube into a hazard slope, with a
+ * plain slope beside it as the control. The port and the game must die (or
+ * live) on the same step.
+ */
+export function deaths(): PhysicsCase[] {
+  const at = (x: number) => [object(8, x, 15)];
+  const wall = (x: number) => [object(1, x, 15), object(1, x, 45), object(1, x, 75)];
+  return [
+    { name: "death-cube-spike", level: level({ mode: "cube", speed: 0 }, at(300)), ticks: 360, inputs: [] },
+    { name: "death-cube-wall", level: level({ mode: "cube", speed: 0 }, wall(300)), ticks: 360, inputs: [] },
+    // The disputed one: a hazard slope (363), which the port kills on and
+    // treated as a floor before. [gdp customSetup :179710-179716]
+    { name: "death-cube-hazard-slope", level: level({ mode: "cube", speed: 0 }, [object(363, 300, 15)]), ticks: 360, inputs: [] },
+    { name: "death-cube-plain-slope", level: level({ mode: "cube", speed: 0 }, [object(289, 300, 15)]), ticks: 360, inputs: [] },
+  ];
+}
+
 export const SUITES: Record<string, () => PhysicsCase[]> = {
+  deaths,
   smoke,
   modes: modeMatrix,
 };
