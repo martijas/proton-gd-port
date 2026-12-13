@@ -5,21 +5,29 @@
 // decision in the same order solve() makes it, so the two find the same
 // inputs. A node's snapshot stays on the worker that made it, and so do its
 // children; when one worker ends up with far more of the beam than the rest
-// (after a dead end narrows the search to one line), snapshots are moved.
+// (after a dead end narrows the search to one line), snapshots are moved,
+// from worker to worker over their own ports as part of the step's expansion.
+//
+// In a two-player level's dual the players are split (see MoveSet): a node's
+// children are every pairing of player 1's input with player 2's, and the
+// workers are told each node's split and player 2's input so they step the
+// same moves this thread expects, in the same order.
 
-import { Worker } from "node:worker_threads";
-import { availableParallelism } from "node:os";
-import type { PlayerInput, Sim, SimSnapshot } from "../src/physics/types";
+import { MessageChannel, Worker, type MessagePort, type Transferable } from "node:worker_threads";
+import { availableParallelism, freemem } from "node:os";
+import type { Level } from "../src/level/types";
+import type { Sim, SimSnapshot } from "../src/physics/types";
 import {
   CLASSIC_BRANCHES,
   DEFAULT_BOT_CONFIG,
+  MoveSet,
   PLATFORMER_BRANCHES,
   RELEASE,
   bubbleMaxX,
-  formOf,
-  inputEvents,
   materializeInputs,
+  moveEvents,
   planFromCheckpoint,
+  rootNode,
   selectDiverse,
   type BotConfig,
   type Checkpoint,
@@ -30,12 +38,28 @@ import {
   type PlanStep,
   type SolveResult,
 } from "./bot";
-import type { ExportedSnapshot } from "./snapTransfer";
-import type { ExpandResult, WorkerInit, WorkerRequest } from "./botWorker";
+import type { WorkerInit, WorkerRequest } from "./botWorker";
+import {
+  EXPAND_FIELDS,
+  F_CHILD,
+  F_FORM,
+  F_FORM2,
+  F_OUTCOME,
+  F_SCORE,
+  F_SPLIT,
+  F_STEPPED,
+  F_X,
+  F_Y,
+  F_Y2,
+  KEY_SEPARATOR,
+  type ExpandResult,
+} from "./botProtocol";
 
 export interface ParallelOptions {
   threads: number;
   levelId: number;
+  /** The level, when the workers cannot load `levelId` themselves (a test's hand-built level). */
+  level?: Level;
   seed?: number;
   /** The inputs played before the solve starts, and the tick they were played to (--from). */
   prefix?: MacroInput[];
@@ -83,18 +107,29 @@ class Pool {
         }),
       );
     }
-    return { pool, starts: await Promise.all(ready) };
+    const starts = await Promise.all(ready);
+    // A port between every pair of workers, for moving snapshots without this thread.
+    const ports: (MessagePort | null)[][] = Array.from({ length: threads }, () => new Array(threads).fill(null));
+    for (let a = 0; a < threads; a++) {
+      for (let b = a + 1; b < threads; b++) {
+        const { port1, port2 } = new MessageChannel();
+        ports[a][b] = port1;
+        ports[b][a] = port2;
+      }
+    }
+    await Promise.all(ports.map((list, w) => pool.call(w, { op: "peers", ports: list }, list.filter((p) => p !== null))));
+    return { pool, starts };
   }
 
   get size(): number {
     return this.workers.length;
   }
 
-  call<T>(w: number, msg: WorkerRequest): Promise<T> {
+  call<T>(w: number, msg: WorkerRequest, transfer: Transferable[] = []): Promise<T> {
     const id = this.nextReq++;
     return new Promise<T>((resolve, reject) => {
       this.pending[w].set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.workers[w].postMessage({ id, msg });
+      this.workers[w].postMessage({ id, msg }, transfer);
     });
   }
 
@@ -103,8 +138,24 @@ class Pool {
   }
 }
 
-export function defaultThreads(): number {
-  return Math.max(1, Math.min(8, availableParallelism() - 2));
+/**
+ * Roughly what one worker needs for a level: its own sim, and the snapshots
+ * of the beam and the checkpoint ring it holds, which grow with the level's
+ * trigger state. GRIEF (189k objects) takes about 2.5 GB a worker a minute
+ * in, and more once dead ends widen the beam.
+ */
+export function workerBytes(level: Level): number {
+  return 128e6 + level.objects.length * 15e3;
+}
+
+/**
+ * One worker per hardware thread, as many as three quarters of the free
+ * memory holds: 32 workers on GRIEF would take 80 GB or more.
+ */
+export function defaultThreads(level: Level): { threads: number; memoryBound: boolean } {
+  const cores = Math.max(1, availableParallelism());
+  const fits = Math.max(1, Math.floor((freemem() * 0.75) / workerBytes(level)));
+  return { threads: Math.min(cores, fits), memoryBound: fits < cores };
 }
 
 const handleOf = (n: Node): Handle => n.snap as unknown as Handle;
@@ -113,10 +164,11 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
   const cfg: BotConfig = { ...DEFAULT_BOT_CONFIG, ...overrides };
   const t0 = performance.now();
   const platformer = sim.level.header.platformer;
-  const branches = platformer ? PLATFORMER_BRANCHES : CLASSIC_BRANCHES;
+  const moves = new MoveSet(platformer ? PLATFORMER_BRANCHES : CLASSIC_BRANCHES);
   const { log, onDeadEnd, ...plainCfg } = cfg;
   const { pool, starts } = await Pool.start(opts.threads, {
     levelId: opts.levelId,
+    level: opts.level ?? null,
     seed: opts.seed,
     prefix: opts.prefix ?? null,
     from: opts.from ?? null,
@@ -128,6 +180,7 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
       throw new Error("a worker's sim does not start where this one does");
     }
   }
+  log?.(`${opts.threads} worker threads ready in ${((performance.now() - t0) / 1000).toFixed(1)}s`);
   try {
     return await search();
   } finally {
@@ -148,11 +201,9 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
     };
 
     const startTick = sim.tick;
-    const root: Lineage = { parent: null, tick: startTick, input: RELEASE, ticks: 0, events: null, subtreeMaxX: sim.state.x };
+    const root: Lineage = { parent: null, tick: startTick, input: RELEASE, input2: null, ticks: 0, events: null, subtreeMaxX: sim.state.x };
     const rootHandle: Handle = { w: 0, id: 0, refs: 0 };
-    let beam: Node[] = [
-      { snap: rootHandle as unknown as SimSnapshot, input: RELEASE, lineage: root, score: 0, y: sim.state.y, form: formOf(sim.state) },
-    ];
+    let beam: Node[] = [rootNode(sim, rootHandle as unknown as SimSnapshot, root)];
     beam.forEach(retain);
     for (let w = 1; w < k; w++) pool.free[w].push(0);
     const setBeam = (next: Node[]): void => {
@@ -163,6 +214,7 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
 
     let tick = startTick;
     let used = 0;
+    let nodes = 0;
     let W = cfg.W;
     let D = cfg.D;
     let backoff = cfg.checkpointEvery;
@@ -203,7 +255,7 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
       const cp = latestCheckpoint();
       const viaCp = cp ? planFromCheckpoint(cp, lineage) : null;
       if (viaCp) return report(handleOf(viaCp.node), viaCp.plan, held);
-      return report(handleOf(parent), [{ input: lineage.input, ticks: lineage.ticks }], held);
+      return report(handleOf(parent), [{ input: lineage.input, input2: lineage.input2, ticks: lineage.ticks }], held);
     };
 
     const finish = (completed: boolean, lineage: Lineage | null, rep0: DeathReport | null): SolveResult => {
@@ -224,42 +276,35 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
         ticks: rep.furthest.tick,
         inputs: lineage ? materializeInputs(lineage) : [],
         simTicksUsed: used,
+        nodes,
         wallMs,
         stopReason: completed ? "completed" : stopReason,
       };
     };
 
-    /** Moves snapshots off a worker holding much more than its share of the beam. */
-    const balance = async (): Promise<void> => {
-      if (beam.length < 2 * k) return;
+    /**
+     * Which snapshots to move off a worker holding much more than its share
+     * of the beam, and where to. The moves ride along with this step's
+     * expansion: the holder hands each one straight to its new worker, which
+     * expands it there.
+     */
+    const balance = (): Map<Handle, number> => {
+      const plan = new Map<Handle, number>();
+      if (beam.length < 2 * k) return plan;
       const target = Math.ceil(beam.length / k);
       const byWorker: Node[][] = Array.from({ length: k }, () => []);
       for (const n of beam) byWorker[handleOf(n).w].push(n);
-      if (Math.max(...byWorker.map((l) => l.length)) <= target * 1.25) return;
+      if (Math.max(...byWorker.map((l) => l.length)) <= target * 1.25) return plan;
       const surplus: Node[] = [];
       for (const list of byWorker) if (list.length > target) surplus.push(...list.slice(target));
-      const moves = new Map<string, Node[]>();
       let si = 0;
       for (let w = 0; w < k && si < surplus.length; w++) {
         for (let room = target - byWorker[w].length; room > 0 && si < surplus.length; room--) {
-          const n = surplus[si++];
-          const key = `${handleOf(n).w}>${w}`;
-          (moves.get(key) ?? moves.set(key, []).get(key)!).push(n);
+          const h = handleOf(surplus[si++]);
+          if (!plan.has(h)) plan.set(h, w);
         }
       }
-      await Promise.all(
-        [...moves].map(async ([key, nodes]) => {
-          const [from, to] = key.split(">").map(Number);
-          const handles = [...new Set(nodes.map(handleOf))];
-          const items = await pool.call<ExportedSnapshot[]>(from, { op: "export", ids: handles.map((h) => h.id) });
-          const ids = await pool.call<number[]>(to, { op: "import", items });
-          handles.forEach((h, i) => {
-            pool.free[from].push(h.id);
-            h.w = to;
-            h.id = ids[i];
-          });
-        }),
-      );
+      return plan;
     };
 
     for (;;) {
@@ -283,20 +328,72 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
         deadEndFrontier = Number.NEGATIVE_INFINITY;
       }
 
-      await balance();
-      const perWorker: number[][] = Array.from({ length: k }, () => []);
+      const moving = balance();
+      // Each worker's request: see WorkerRequest "expand".
+      const send: { to: number; ids: number[] }[][] = Array.from({ length: k }, () => []);
+      const recv: number[][] = Array.from({ length: k }, () => []);
+      /** A moving snapshot's place among those its new worker receives this step. */
+      const arrival = new Map<Handle, number>();
+      {
+        const bySource = new Map<string, Handle[]>();
+        for (const [h, to] of moving) {
+          const key = `${h.w}>${to}`;
+          (bySource.get(key) ?? bySource.set(key, []).get(key)!).push(h);
+        }
+        const received = new Array<number>(k).fill(0);
+        for (const [key, handles] of bySource) {
+          const [from, to] = key.split(">").map(Number);
+          send[from].push({ to, ids: handles.map((h) => h.id) });
+          recv[to].push(from);
+          for (const h of handles) arrival.set(h, received[to]++);
+        }
+      }
+      const workerOf = (n: Node): number => moving.get(handleOf(n)) ?? handleOf(n).w;
+      const counts = new Array<number>(k).fill(0);
+      for (const n of beam) counts[workerOf(n)]++;
+      const reqs = counts.map((c, w) => {
+        const req = new Int32Array(3 + c * 3 + pool.free[w].length);
+        req[0] = D;
+        req[1] = c;
+        req[2] = pool.free[w].length;
+        req.set(pool.free[w].splice(0), 3 + c * 3);
+        return req;
+      });
+      const filled = new Array<number>(k).fill(0);
+      const children = new Array<number>(k).fill(0);
+      // Where each node's children start in its worker's result. (Their keys come in the same order, alive ones only.)
       const where: { w: number; at: number }[] = beam.map((n) => {
         const h = handleOf(n);
-        perWorker[h.w].push(h.id);
-        return { w: h.w, at: perWorker[h.w].length - 1 };
+        const w = workerOf(n);
+        const o = 3 + filled[w]++ * 3;
+        const req = reqs[w];
+        const arrived = arrival.get(h);
+        req[o] = arrived === undefined ? h.id : -(arrived + 1);
+        req[o + 1] = n.split ? 1 : 0;
+        req[o + 2] = moves.indexOf(n.input2);
+        const at = children[w];
+        children[w] += moves.of(n.split, n.input2).length;
+        return { w, at };
       });
       const results = await Promise.all(
-        perWorker.map((ids, w) => {
-          const free = pool.free[w].splice(0);
-          return ids.length || free.length ? pool.call<ExpandResult>(w, { op: "expand", ids, D, free }) : null;
-        }),
+        reqs.map((req, w) =>
+          req.length > 3 || send[w].length > 0
+            ? pool.call<ExpandResult>(w, { op: "expand", req, send: send[w], recv: recv[w] }, [req.buffer])
+            : null,
+        ),
       );
-      for (const r of results) if (r) used += r.used;
+      // The moved snapshots now live on their new workers; the old copies go next step.
+      for (const [h, to] of moving) {
+        pool.free[h.w].push(h.id);
+        h.w = to;
+        h.id = results[to]!.imported[arrival.get(h)!];
+      }
+      const keysOf: string[][] = results.map((r) => (r && r.keys.length ? r.keys.split(KEY_SEPARATOR) : []));
+      const nextKey = new Array<number>(k).fill(0);
+      for (const r of results) if (r) {
+        used += r.used;
+        nodes += r.num.length / EXPAND_FIELDS;
+      }
 
       const next: Node[] = [];
       const seen = new Map<string, number>();
@@ -304,38 +401,53 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
         const node = beam[bi];
         const { w, at } = where[bi];
         const r = results[w]!;
-        for (let b = 0; b < branches.length; b++) {
-          const input: PlayerInput = branches[b];
-          const j = at * branches.length + b;
-          const stepped = r.stepped[j];
+        const list = moves.of(node.split, node.input2);
+        for (let b = 0; b < list.length; b++) {
+          const move = list[b];
+          const { input, input2 } = move;
+          const o = (at + b) * EXPAND_FIELDS;
+          const num = r.num;
+          const stepped = num[o + F_STEPPED];
+          const x = num[o + F_X];
           const lineage: Lineage = {
             parent: node.lineage,
             tick: tick + stepped,
             input,
+            input2,
             ticks: stepped,
-            events: inputEvents(node.input, input, tick),
-            subtreeMaxX: r.x[j],
+            events: moveEvents(node, move, tick),
+            subtreeMaxX: x,
           };
-          const outcome = r.outcome[j];
+          const outcome = num[o + F_OUTCOME];
           if (outcome === 2) {
-            bubbleMaxX(node.lineage, r.x[j]);
+            bubbleMaxX(node.lineage, x);
             return finish(true, lineage, await reportFor(node, lineage, input.jump));
           }
           if (outcome === 1) {
-            bubbleMaxX(node.lineage, r.x[j]);
-            if (!best || r.x[j] > best.report.bestX) best = { report: await reportFor(node, lineage, input.jump), lineage };
+            bubbleMaxX(node.lineage, x);
+            if (!best || x > best.report.bestX) best = { report: await reportFor(node, lineage, input.jump), lineage };
             continue;
           }
           if (outcome === 3) continue;
-          const childHandle: Handle = { w, id: r.child[j], refs: 0 };
-          const key = r.keys[j];
-          const score = r.score[j];
+          const childHandle: Handle = { w, id: num[o + F_CHILD], refs: 0 };
+          const key = keysOf[w][nextKey[w]++];
+          const score = num[o + F_SCORE];
           const prevIdx = seen.get(key);
           if (prevIdx !== undefined && next[prevIdx].score >= score) {
             drop(childHandle);
             continue;
           }
-          const child: Node = { snap: childHandle as unknown as SimSnapshot, input, lineage, score, y: r.y[j], form: r.form[j] };
+          const child: Node = {
+            snap: childHandle as unknown as SimSnapshot,
+            input,
+            input2,
+            lineage,
+            score,
+            split: num[o + F_SPLIT] === 1,
+            y: num[o + F_Y],
+            form: num[o + F_FORM],
+            ...(num[o + F_SPLIT] === 1 ? { y2: num[o + F_Y2], form2: num[o + F_FORM2] } : {}),
+          };
           if (prevIdx !== undefined) {
             drop(handleOf(next[prevIdx]));
             next[prevIdx] = child;

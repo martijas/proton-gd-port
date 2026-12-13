@@ -147,6 +147,8 @@ export interface SolveResult extends DeathReport {
   ticks: number;
   inputs: MacroInput[];
   simTicksUsed: number;
+  /** Children stepped and scored: the search's throughput is this over wallMs. */
+  nodes: number;
   wallMs: number;
   stopReason: "completed" | "dead end" | "tick budget" | "wall clock";
 }
@@ -173,13 +175,96 @@ const BUTTONS: ReadonlyArray<{ key: "jump" | "left" | "right"; button: 1 | 2 | 3
   { key: "right", button: 3 },
 ];
 
-export function inputEvents(prev: PlayerInput, next: PlayerInput, frame: number): MacroInput[] | null {
+export function inputEvents(prev: PlayerInput, next: PlayerInput, frame: number, player2 = false): MacroInput[] | null {
   let out: MacroInput[] | null = null;
   for (const { key, button } of BUTTONS) {
     if (prev[key] === next[key]) continue;
-    (out ??= []).push({ frame, button, player2: false, down: next[key] });
+    (out ??= []).push({ frame, button, player2, down: next[key] });
   }
   return out;
+}
+
+/**
+ * Two-player levels give each player a button of their own, but only inside
+ * a dual does player 2's do anything: outside one the search (like the
+ * replay) feeds player 2 player 1's input, which the sim only remembers as
+ * "held" for the moment the dual starts. Inside one player 2 takes `input2`,
+ * which is null until the line has given player 2 an input of its own (a
+ * player 2 that has never pressed anything is released).
+ *
+ * In a one-player level player 2 always follows player 1, and the sim
+ * ignores `in2` anyway; this is what solve() has always passed.
+ */
+export function p2Input(sim: Sim, twoPlayer: boolean, input: PlayerInput, input2: PlayerInput | null | undefined): PlayerInput {
+  return twoPlayer && sim.state2 ? (input2 ?? RELEASE) : input;
+}
+
+/** One window's buttons. `input2` is player 2's own, carried unchanged outside a dual. */
+export interface Move {
+  input: PlayerInput;
+  input2: PlayerInput | null;
+}
+
+/**
+ * The moves a node branches over. Where the players have buttons of their own
+ * (`split`: a two-player level, in a dual) it is every pairing of player 1's
+ * branch with player 2's; elsewhere player 1's branches alone, with player 2's
+ * input carried along. Cached, so siblings share their Move objects.
+ */
+export class MoveSet {
+  private readonly carried = new Map<PlayerInput | null, Move[]>();
+  readonly split: readonly Move[];
+
+  constructor(readonly branches: readonly PlayerInput[]) {
+    this.split = branches.flatMap((input) => branches.map((input2) => ({ input, input2 })));
+  }
+
+  of(split: boolean, input2: PlayerInput | null): readonly Move[] {
+    if (split) return this.split;
+    let list = this.carried.get(input2);
+    if (!list) this.carried.set(input2, (list = this.branches.map((input) => ({ input, input2 }))));
+    return list;
+  }
+
+  /** Player 2's input as an index into the branches (-1 for null), for posting to a worker. */
+  indexOf(input2: PlayerInput | null): number {
+    if (input2 === null) return -1;
+    const i = this.branches.indexOf(input2);
+    if (i < 0) throw new Error("player 2's input is not one of the branches");
+    return i;
+  }
+
+  at(i: number): PlayerInput | null {
+    return i < 0 ? null : this.branches[i];
+  }
+}
+
+/**
+ * A window's macro events: player 1's changes, and player 2's. The first
+ * window a line spends with its players split always says where player 2's
+ * button is, even when that is a release it already had: the replay gives
+ * player 2 its own input only in a macro that has player 2 events, and one
+ * that never pressed player 2 must still replay that way.
+ */
+export function moveEvents(prev: Move, next: Move, frame: number): MacroInput[] | null {
+  const out = inputEvents(prev.input, next.input, frame);
+  if (next.input2 === prev.input2 || next.input2 === null) return out;
+  const e2 = inputEvents(prev.input2 ?? RELEASE, next.input2, frame, true) ??
+    (prev.input2 === null ? [{ frame, button: 1, player2: true, down: false } as MacroInput] : null);
+  if (!e2) return out;
+  return out ? [...out, ...e2] : e2;
+}
+
+/** Steps `move` for up to `D` ticks, stopping at a death or the finish. Returns the ticks stepped. */
+export function stepWindow(sim: Sim, twoPlayer: boolean, move: Move, D: number): number {
+  const { input, input2 } = move;
+  let stepped = 0;
+  while (stepped < D) {
+    sim.step(input, twoPlayer && sim.state2 ? (input2 ?? RELEASE) : input);
+    stepped++;
+    if (sim.state.dead || sim.state.finished) break;
+  }
+  return stepped;
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +836,8 @@ function describeKiller(sim: Sim, index: number | null): Killer | null {
 
 export interface PlanStep {
   input: PlayerInput;
+  /** Player 2's own input where the players are split (see p2Input); absent or null: released. */
+  input2?: PlayerInput | null;
   ticks: number;
 }
 
@@ -773,10 +860,11 @@ export function captureTrace(sim: Sim, snap: SimSnapshot, plan: PlanStep[], keep
   for (const p of plan) total += p.ticks;
   const trace: TracePoint[] = [];
   const near = new Map<number, NearMiss>();
+  const twoPlayer = sim.level.header.twoPlayer;
   let done = 0;
   outer: for (const p of plan) {
     for (let k = 0; k < p.ticks; k++) {
-      sim.step(p.input, p.input);
+      sim.step(p.input, p2Input(sim, twoPlayer, p.input, p.input2));
       done++;
       const st = sim.state;
       if (total - done < keep) {
@@ -838,7 +926,8 @@ function fmt(n: number): string {
 /** One-line summary, plus the trace and near misses when `verbose`. */
 export function formatReport(name: string, r: SolveResult, verbose = false): string {
   const lines: string[] = [];
-  const cost = `${(r.simTicksUsed / 1e6).toFixed(1)}M sim ticks, ${(r.wallMs / 1000).toFixed(1)}s`;
+  const rate = r.wallMs > 0 ? `, ${Math.round(r.nodes / (r.wallMs / 1000))} nodes/s` : "";
+  const cost = `${(r.simTicksUsed / 1e6).toFixed(1)}M sim ticks, ${(r.wallMs / 1000).toFixed(1)}s${rate}`;
   if (r.completed) {
     lines.push(`${name} 100% — completed at tick ${r.ticks} (${r.inputs.length} inputs, ${cost})`);
   } else {
@@ -879,6 +968,8 @@ export interface Lineage {
   /** Sim tick after this window was stepped. */
   tick: number;
   input: PlayerInput;
+  /** Player 2's own input in this window (see Move). */
+  input2: PlayerInput | null;
   /** Ticks actually stepped in this window (< D only when the player died/finished). */
   ticks: number;
   events: MacroInput[] | null;
@@ -889,11 +980,18 @@ export interface Lineage {
 export interface Node {
   snap: SimSnapshot;
   input: PlayerInput;
+  /** Player 2's own input, as the replay tracks it from player 2 events (null: none yet). */
+  input2: PlayerInput | null;
+  /** The players have buttons of their own here: a two-player level, in a dual. */
+  split: boolean;
   lineage: Lineage;
   score: number;
   y: number;
   /** Mode, size and gravity, packed; diversity buckets are per form. */
   form: number;
+  /** Where the players are split, player 2's y and form, so diversity keeps player 2's lines apart too. */
+  y2?: number;
+  form2?: number;
 }
 
 export function formOf(s: { mode: string; mini: boolean; flipped: boolean }): number {
@@ -924,7 +1022,7 @@ export function materializeInputs(l: Lineage): MacroInput[] {
  */
 const YVEL_BUCKET: Partial<Record<string, number>> = { ufo: 0.5, ship: 0.5, swing: 0.5 };
 
-export function bucketKey(sim: Sim, input: PlayerInput, platformer: boolean): string {
+export function bucketKey(sim: Sim, input: PlayerInput, platformer: boolean, input2: PlayerInput | null = null): string {
   const s = sim.state;
   const yb = YVEL_BUCKET[s.mode] ?? 8;
   let key =
@@ -933,6 +1031,15 @@ export function bucketKey(sim: Sim, input: PlayerInput, platformer: boolean): st
   if (platformer) key += `|${input.left ? 1 : 0}${input.right ? 1 : 0}|${Math.round(s.xVel / 8)}`;
   const s2 = sim.state2;
   if (s2) key += `|${s2.flipped ? 1 : 0}|${Math.round(s2.y * 2)}|${Math.round(s2.yVel / 8)}`;
+  // Player 2 on a button of its own is a second player to tell apart, as finely as player 1.
+  if (s2 && sim.level.header.twoPlayer) {
+    const i2 = input2 ?? RELEASE;
+    const yb2 = YVEL_BUCKET[s2.mode] ?? 8;
+    key +=
+      `|${s2.mode}${s2.mini ? 1 : 0}${i2.jump ? 1 : 0}${s2.onGround ? 1 : 0}${s2.dashing ? 1 : 0}${s2.orbReady ? 1 : 0}` +
+      `|${Math.round(s2.yVel / yb2)}|${s2.holdTicks >> 2}`;
+    if (platformer) key += `|${i2.left ? 1 : 0}${i2.right ? 1 : 0}|${Math.round(s2.x * 2)}|${Math.round(s2.xVel / 8)}`;
+  }
   return key;
 }
 
@@ -946,10 +1053,11 @@ export function bucketKey(sim: Sim, input: PlayerInput, platformer: boolean): st
 export function selectDiverse(sorted: Node[], W: number, cap: number): Node[] {
   const out: Node[] = [];
   const skipped: Node[] = [];
-  const counts = new Map<number, number>();
+  const counts = new Map<number | string, number>();
   for (const n of sorted) {
     if (out.length >= W) break;
-    const b = Math.floor(n.y / 5) * 65536 + n.form;
+    const b1 = Math.floor(n.y / 5) * 65536 + n.form;
+    const b = n.y2 === undefined ? b1 : `${b1}|${Math.floor(n.y2 / 5)}|${n.form2}`;
     const c = counts.get(b) ?? 0;
     if (c >= cap) {
       skipped.push(n);
@@ -978,11 +1086,12 @@ export function planFromCheckpoint(cp: Checkpoint, to: Lineage): { node: Node; p
   const node = cp.byLineage.get(cur);
   if (!node) return null;
   chain.reverse();
-  return { node, plan: chain.map((l) => ({ input: l.input, ticks: l.ticks })) };
+  return { node, plan: chain.map((l) => ({ input: l.input, input2: l.input2, ticks: l.ticks })) };
 }
 
 /**
- * Scores the node the sim is at, reached by holding `input`. Returns the
+ * Scores the node the sim is at, reached by holding `input` (and player 2
+ * `input2`, where the players are split). Returns the
  * snapshot it took for the coasting lookahead, if it ran one, and the sim
  * ticks that cost. Leaves the sim where it found it.
  */
@@ -991,7 +1100,8 @@ export function makeRanker(
   cfg: BotConfig,
   clearanceIndex: ClearanceIndex,
   guide: PlatformerGuide | null,
-): (input: PlayerInput) => { score: number; snap: SimSnapshot | null; used: number } {
+): (input: PlayerInput, input2?: PlayerInput | null) => { score: number; snap: SimSnapshot | null; used: number } {
+  const twoPlayer = sim.level.header.twoPlayer;
   /**
    * What a node pays for floating above the level instead of playing it.
    *
@@ -1008,7 +1118,7 @@ export function makeRanker(
     return over <= 0 ? 0 : Math.min(2000, over);
   };
 
-  return (input) => {
+  return (input, input2 = null) => {
     const st = sim.state;
     let clr = clearanceIndex.clearance(sim.playerRect(), st);
     const st2 = sim.state2;
@@ -1031,7 +1141,8 @@ export function makeRanker(
       snap = sim.snapshot();
       let alive = 0;
       for (; alive < cfg.N; alive++) {
-        sim.step(input, input);
+        // Either player dying ends the run (the sim kills both).
+        sim.step(input, twoPlayer && sim.state2 ? (input2 ?? RELEASE) : input);
         used++;
         if (sim.state.dead) break;
         if (sim.state.finished) {
@@ -1047,6 +1158,19 @@ export function makeRanker(
   };
 }
 
+/** The search's first node: the sim as it is, nothing pressed. */
+export function rootNode(sim: Sim, snap: SimSnapshot, lineage: Lineage): Node {
+  return { snap, input: RELEASE, input2: null, lineage, score: 0, ...childShape(sim, sim.level.header.twoPlayer) };
+}
+
+/** What a node records of the sim it was made at, besides its snapshot and score. */
+export function childShape(sim: Sim, twoPlayer: boolean): Pick<Node, "split" | "y" | "form" | "y2" | "form2"> {
+  const st = sim.state;
+  const s2 = twoPlayer ? sim.state2 : null;
+  if (!s2) return { split: false, y: st.y, form: formOf(st) };
+  return { split: true, y: st.y, form: formOf(st), y2: s2.y, form2: formOf(s2) };
+}
+
 /**
  * Searches for inputs that complete the level the sim was built for. Leaves
  * the sim restored to the state it had on entry, so the caller can replay the
@@ -1056,7 +1180,8 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
   const cfg: BotConfig = { ...DEFAULT_BOT_CONFIG, ...overrides };
   const t0 = performance.now();
   const platformer = sim.level.header.platformer;
-  const branches = platformer ? PLATFORMER_BRANCHES : CLASSIC_BRANCHES;
+  const twoPlayer = sim.level.header.twoPlayer;
+  const moves = new MoveSet(platformer ? PLATFORMER_BRANCHES : CLASSIC_BRANCHES);
   const clearanceIndex = new ClearanceIndex(sim, cfg.lookaheadUnits);
   const guide = platformer ? new PlatformerGuide(sim) : null;
 
@@ -1066,13 +1191,15 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
     parent: null,
     tick: startTick,
     input: RELEASE,
+    input2: null,
     ticks: 0,
     events: null,
     subtreeMaxX: sim.state.x,
   };
-  let beam: Node[] = [{ snap: startSnap, input: RELEASE, lineage: root, score: 0, y: sim.state.y, form: formOf(sim.state) }];
+  let beam: Node[] = [rootNode(sim, startSnap, root)];
   let tick = startTick;
   let used = 0;
+  let nodes = 0;
   let W = cfg.W;
   let D = cfg.D;
   let backoff = cfg.checkpointEvery;
@@ -1102,8 +1229,8 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
   };
 
   const ranker = makeRanker(sim, cfg, clearanceIndex, guide);
-  const rank = (input: PlayerInput): { score: number; snap: SimSnapshot | null } => {
-    const r = ranker(input);
+  const rank = (input: PlayerInput, input2: PlayerInput | null): { score: number; snap: SimSnapshot | null } => {
+    const r = ranker(input, input2);
     used += r.used;
     return r;
   };
@@ -1117,7 +1244,7 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
     const cp = latestCheckpoint();
     const viaCp = cp ? planFromCheckpoint(cp, lineage) : null;
     if (viaCp) return captureTrace(sim, viaCp.node.snap, viaCp.plan);
-    return captureTrace(sim, parent.snap, [{ input: lineage.input, ticks: lineage.ticks }]);
+    return captureTrace(sim, parent.snap, [{ input: lineage.input, input2: lineage.input2, ticks: lineage.ticks }]);
   };
 
   const finish = (completed: boolean, lineage: Lineage | null, report: DeathReport | null): SolveResult => {
@@ -1139,6 +1266,7 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
       ticks: rep.furthest.tick,
       inputs: lineage ? materializeInputs(lineage) : [],
       simTicksUsed: used,
+      nodes,
       wallMs,
       stopReason: completed ? "completed" : stopReason,
     };
@@ -1168,22 +1296,20 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
     const next: Node[] = [];
     const seen = new Map<string, number>();
     for (const node of beam) {
-      for (const input of branches) {
+      for (const move of moves.of(node.split, node.input2)) {
+        const { input, input2 } = move;
         sim.restore(node.snap);
-        let stepped = 0;
-        while (stepped < D) {
-          sim.step(input, input);
-          used++;
-          stepped++;
-          if (sim.state.dead || sim.state.finished) break;
-        }
+        const stepped = stepWindow(sim, twoPlayer, move, D);
+        used += stepped;
+        nodes++;
         const st = sim.state;
         const lineage: Lineage = {
           parent: node.lineage,
           tick: tick + stepped,
           input,
+          input2,
           ticks: stepped,
-          events: inputEvents(node.input, input, tick),
+          events: moveEvents(node, move, tick),
           subtreeMaxX: st.x,
         };
         if (st.finished) {
@@ -1202,11 +1328,12 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
           continue;
         }
         if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) continue;
-        const key = bucketKey(sim, input, platformer);
+        const key = bucketKey(sim, input, platformer, input2);
         const prevIdx = seen.get(key);
-        const { score, snap } = rank(input);
+        const shape = childShape(sim, twoPlayer);
+        const { score, snap } = rank(input, input2);
         if (prevIdx !== undefined && next[prevIdx].score >= score) continue;
-        const child: Node = { snap: snap ?? sim.snapshot(), input, lineage, score, y: st.y, form: formOf(st) };
+        const child: Node = { snap: snap ?? sim.snapshot(), input, input2, lineage, score, ...shape };
         if (prevIdx !== undefined) next[prevIdx] = child;
         else {
           seen.set(key, next.length);
@@ -1376,13 +1503,15 @@ export function runInputs(sim: Sim, inputs: MacroInput[], opts: RunOptions): Run
   const events = [...inputs].sort((a, b) => a.frame - b.frame);
   const p1: PlayerInput = { jump: false, left: false, right: false };
   const p2: PlayerInput = { jump: false, left: false, right: false };
-  // Single-player dual: both players get player 1's input, like the game.
+  // Single-player dual: both players get player 1's input, like the game. A
+  // two-player level's macro with no player 2 events at all is from before
+  // the search gave player 2 a button of its own, and replays that way too.
   const hasP2Events = inputs.some((i) => i.player2);
   let ei = 0;
   // Ring of recent snapshots + inputs so a death can be re-stepped for its trace.
   const ringSize = TRACE_TICKS + 1;
   const snaps: SimSnapshot[] = [];
-  const stepInputs: PlayerInput[] = [];
+  const stepInputs: PlanStep[] = [];
   let finished = false;
   let dead = false;
   while (sim.tick <= opts.maxTick) {
@@ -1408,7 +1537,8 @@ export function runInputs(sim: Sim, inputs: MacroInput[], opts: RunOptions): Run
     const tap2 = edges2 - (p2.jump !== was2 ? 1 : 0) >= 2;
     const inp2: PlayerInput = sim.state2 && hasP2Events ? (tap2 ? { ...p2, tap: true } : { ...p2 }) : inp1;
     snaps.push(sim.snapshot());
-    stepInputs.push(inp1);
+    // Player 2's input as stepped, so a death trace re-steps it exactly (taps included).
+    stepInputs.push({ input: inp1, input2: inp2, ticks: 1 });
     if (snaps.length > ringSize) {
       snaps.shift();
       stepInputs.shift();
@@ -1426,9 +1556,8 @@ export function runInputs(sim: Sim, inputs: MacroInput[], opts: RunOptions): Run
   const ticks = sim.tick;
   let report: DeathReport | null = null;
   if (dead || finished) {
-    const plan = stepInputs.map((input) => ({ input, ticks: 1 }));
-    const capture = captureTrace(sim, snaps[0], plan);
-    report = reportFromState(sim, stepInputs[stepInputs.length - 1]?.jump ?? false, capture);
+    const capture = captureTrace(sim, snaps[0], stepInputs);
+    report = reportFromState(sim, stepInputs[stepInputs.length - 1]?.input.jump ?? false, capture);
   }
   if (!opts.keepState) sim.restore(startSnap);
   return { finished, dead, ticks, report };
@@ -1547,6 +1676,7 @@ export function formatReplay(name: string, r: ReplayResult): string {
       ticks: r.death.furthest.tick,
       inputs: [],
       simTicksUsed: r.ticks,
+      nodes: 0,
       wallMs: 0,
       stopReason: "dead end",
     };

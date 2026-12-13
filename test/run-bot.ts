@@ -15,7 +15,9 @@
 // rare branch. --from=<tick> plays the saved furthest attempt (or the macro)
 // to that tick and solves on from there, for a run whose wrong turn came
 // further back than a dead end reopens. --threads=<n> spreads the search over
-// n worker threads (botParallel.ts); it finds the same inputs as one thread.
+// n worker threads (botParallel.ts), by default one per hardware thread (or
+// as many as the free memory holds, for a big level); it finds the same
+// inputs as one thread (--threads=1 runs the search in this thread alone).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { formatReplay, formatReport, playPrefix, recordMacro, replay, solve, type BotConfig, type MacroInput } from "./bot";
 import {
@@ -28,7 +30,7 @@ import {
   projectPath,
   readMacro,
 } from "./helpers";
-import { solveParallel } from "./botParallel";
+import { defaultThreads, solveParallel } from "./botParallel";
 
 interface CliArgs {
   levels: number[];
@@ -125,7 +127,12 @@ async function main(): Promise<number> {
         writeFileSync(projectPath(`test/deadends/${id}.json`), JSON.stringify(raw) + "\n");
       };
     }
-    const threads = args.threads ?? 1;
+    let threads = args.threads;
+    if (threads === undefined) {
+      const d = defaultThreads(level);
+      threads = d.threads;
+      if (d.memoryBound) console.log(`  ${name}: ${threads} worker threads, as many as the free memory holds (--threads=<n> to choose)`);
+    }
     const r =
       threads > 1
         ? await solveParallel(sim, config, {
