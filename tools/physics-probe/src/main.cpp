@@ -139,7 +139,7 @@ void endCase() {
     std::vector<std::string> spu;
     for (auto const& [steps, count] : R.stepsPerUpdate) spu.push_back(fmt::format("\"{}\":{}", steps, count));
     std::string out = fmt::format(
-        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"stepsPerUpdate\":{{{}}},"
+        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
         "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\"],\"rows\":[{}]}}",
         c.name, R.tick, R.deathTick, fmt::join(spu, ","), R.rows
     );
@@ -207,6 +207,17 @@ class $modify(ProbeMenu, MenuLayer) {
 };
 
 class $modify(ProbeEditor, LevelEditorLayer) {
+    // The editor's playtest never kills the player: GJBaseGameLayer's
+    // destroyPlayer does nothing, and LevelEditorLayer only marks the hit
+    // here. So the step this first happens on is where a real run would
+    // have died, and the case ends there as a real run would. [2209
+    // LevelEditorLayer::playerTookDamage @00881530; GJBaseGameLayer::
+    // destroyPlayer @008813b8 is empty]
+    void playerTookDamage(PlayerObject* player) {
+        LevelEditorLayer::playerTookDamage(player);
+        if (R.active && R.inCase && R.deathTick < 0) R.deathTick = R.tick;
+    }
+
     bool init(GJGameLevel* level, bool noUI) {
         if (!LevelEditorLayer::init(level, noUI)) return false;
         if (R.active && R.awaitingEditor) {
@@ -242,7 +253,6 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
         if (!R.rows.empty()) R.rows += ",";
         R.rows += fmt::format("[{},{:.9f},{},{}]", R.tick, dt, playerRow(m_player1), p2);
-        if (R.deathTick < 0 && m_player1->m_isDead) R.deathTick = R.tick;
         if (R.tick >= c.ticks || R.deathTick >= 0) {
             R.inCase = false;
             queueInMainThread([] { endCase(); });

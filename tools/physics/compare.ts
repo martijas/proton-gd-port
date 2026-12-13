@@ -24,6 +24,8 @@ const Y_OFFSET = 90;
 /** [x, y, yVelocity, rotation, onGround, upsideDown, mode, size, speed, dead, platformerXVelocity] */
 type GameRow = [number, number, number, number, number, number, number, number, number, number, number];
 interface GameResult {
+  /** The recording has the editor's first damage as deathTick (older ones never record a death). */
+  deaths?: boolean;
   name: string;
   ticks: number;
   deathTick: number;
@@ -71,7 +73,16 @@ function angleDiff(a: number, b: number): number {
 }
 
 export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 0.001, level?: Level): Drift {
-  const sim = makeSim(level ?? parseLevel(c.level));
+  // The mod records the game playtesting in the editor, where nothing kills
+  // the player: the editor keeps GJBaseGameLayer's destroyPlayer, which does
+  // nothing (only PlayLayer has one that kills), so a player that hits
+  // something carries on. The port plays it the same way — noclip, which
+  // makes its die() do nothing — and deathPort is the step where it would
+  // have died in a real run. The game's deathTick can only ever be -1.
+  // [2.209 GJBaseGameLayer::destroyPlayer @008813b8 (empty); LevelEditorLayer
+  //  has no destroyPlayer, only playerTookDamage @00881530, which marks the
+  //  player; PlayLayer::destroyPlayer @007fa840]
+  const sim = makeSim(level ?? parseLevel(c.level), undefined, { noclip: true });
   const inputs = inputsByTick(c.inputs, game.rows.length, offset);
   const drift: Drift = {
     name: c.name,
@@ -91,7 +102,7 @@ export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 
     const [, , g] = game.rows[i + 1];
     sim.step(inputs[i]);
     const p: PlayerState = sim.state;
-    if (drift.deathPort < 0 && p.dead) drift.deathPort = i;
+    if (drift.deathPort < 0 && (p.dead || sim.noclipHits > 0)) drift.deathPort = i;
     const errs = {
       x: Math.abs(p.x - g[0]),
       y: Math.abs(p.y + Y_OFFSET - g[1]),
@@ -107,6 +118,16 @@ export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 
     }
     if (p.onGround !== (g[4] === 1)) drift.groundMismatches++;
     if (p.dead) break;
+  }
+  // A recording that knows the game's deaths (the editor's first damage)
+  // matches only if the port dies on the same step.
+  if (game.deaths && game.deathTick !== drift.deathPort) {
+    const at = [game.deathTick, drift.deathPort].filter((t) => t >= 0);
+    const step = Math.min(...at);
+    if (drift.firstDrift === null || step < drift.firstDrift) {
+      drift.firstDrift = step;
+      drift.firstDriftField = "death";
+    }
   }
   return drift;
 }

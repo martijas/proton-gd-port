@@ -2081,6 +2081,11 @@ export class SimImpl implements Sim, PlayerWorld {
         return o.turned[i] === 0 || this.playerBoxMeets(p, o.cx[i], o.cy[i], o.boxHw[i], o.boxHh[i], o.cosR[i], o.sinR[i]);
       }
       default: {
+        // The rect first, as for any object: one a negative scale turned
+        // inside out (kA33 off) meets no player that does not span it.
+        // [gdp checkCollisions :465009-465052; collisionCheckObjects
+        //  :463454-463460; getObjectRect :170812-170847]
+        if (!rectsTouch(x0, y0, x1, y1, o.x0[i], o.y0[i], o.x1[i], o.y1[i])) return false;
         const t = this.tri;
         o.triangle(i, t);
         return rectHitsTriangle(x0, y0, x1, y1, t[0], t[1], t[2], t[3], t[4], t[5]);

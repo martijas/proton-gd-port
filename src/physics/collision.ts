@@ -549,6 +549,22 @@ export class ObjectSet {
         if (orient.solidAbove) flags |= F_SOLID_ABOVE;
         // getSlopeAngle(): atan(height / width) of the object rect.
         this.param2[i] = Math.atan2(h, w);
+        // Without kA33 a slope's rect, like any other, takes its scale's
+        // sign: a negative scale turns it inside out, and the collision
+        // pass's test against it — the rect at twice its size, read by
+        // CCRect's getMinX/getMaxX — then only meets a player spanning it,
+        // so the slope is never met. Which way the slope faces is the flip
+        // flags' alone (isFlipX/isFlipY are the bools at +0x2c5/+0x2c6), so
+        // the triangle keeps the orientation worked out above.
+        // [gdp GameObject::getObjectRect(float, float) :170812-170847, the
+        //  sign kept unless +729 (kA33); the slope's getObjectRect(2, 2) and
+        //  the test, checkCollisions :463441-463460; 2.209
+        //  GameObject::getObjectRect @0086b520 (+0x365), isFlipX @00866758,
+        //  determineSlopeDirection gd-ida-decomp.cpp:168720-168721 (+704/+708)]
+        if (signedScale) {
+          if ((orient.swapped ? o.scaleY : o.scaleX) < 0) this.hw[i] = -this.hw[i];
+          if ((orient.swapped ? o.scaleX : o.scaleY) < 0) this.hh[i] = -this.hh[i];
+        }
       } else if (hb.type === "circle") {
         let ox = hb.ox;
         let oy = hb.oy;
@@ -794,10 +810,12 @@ export class ObjectSet {
 
   /** Slope triangle corners: a, b = hypotenuse ends, c = right angle. */
   triangle(i: number, out: Float64Array): void {
-    const x0 = this.x0[i];
-    const x1 = this.x1[i];
-    const y0 = this.y0[i];
-    const y1 = this.y1[i];
+    // A box a negative scale turned inside out (kA33 off) still draws its
+    // triangle the way the flips set it.
+    const x0 = Math.min(this.x0[i], this.x1[i]);
+    const x1 = Math.max(this.x0[i], this.x1[i]);
+    const y0 = Math.min(this.y0[i], this.y1[i]);
+    const y1 = Math.max(this.y0[i], this.y1[i]);
     const uphill = (this.flags[i] & F_UPHILL) !== 0;
     const above = (this.flags[i] & F_SOLID_ABOVE) !== 0;
     if (uphill) {
@@ -1550,6 +1568,12 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
       p.runBallRotation(ballRot);
     }
   }
+  // Every other player turns towards the slope there and then, with the
+  // collision's own dt, on top of the turn updateRotation gives it at the
+  // end of the step — so the step it lands on a slope it turns twice.
+  // [gd-ida-decomp.cpp:157918-157923; 2.209 collidedWithSlopeInternal
+  //  @00859f00, the tail before LAB_0085a5ec]
+  if (!p.isBall) p.updateSlopeRotation(p.stepDt);
   return R_LAND;
 }
 
@@ -1669,11 +1693,11 @@ export function applyGroupTransform(
     live.sinR[i] = turned ? Math.sin(rot * DEG) : 0;
     return;
   }
-  // Without kA33 a scale trigger's negative scale turns an upright box inside
-  // out as the object's own does (see the ObjectSet constructor). [the scale
+  // Without kA33 a scale trigger's negative scale turns an upright box or a
+  // slope inside out as the object's own does (see the ObjectSet constructor). [the scale
   // trigger's updateCustomScaleX/Y :167444-167493 into +1000/+1004, read by
   // getObjectRect :170826-170830]
-  const signed = !base.level.header.fixNegativeScale && shape === S_AABB;
+  const signed = !base.level.header.fixNegativeScale && (shape === S_AABB || shape === S_TRI);
   let hw = base.hw[i] * (signed ? sx : Math.abs(sx));
   let hh = base.hh[i] * (signed ? sy : Math.abs(sy));
   const rot = normDeg(base.rotDeg[i] + spin);
