@@ -1,0 +1,97 @@
+// Runs a physics suite in the real game through the Physics Probe mod and
+// collects the results into data/physics-gd/<runId>/.
+//
+//   npm run physics:probe -- --suite=smoke [--mod=path/to/proton.physics-probe.geode]
+//
+// It writes the cases where the mod reads them, backs up the game's save
+// files, installs the mod if given (keeping any older copy as .geode.bak),
+// starts the game through Steam, waits for the mod to finish and quit, and
+// copies the results here. The game must not be running when it starts.
+//
+// Paths are this machine's Steam install of GD (Proton); override with
+// GD_STEAM_DIR (the game folder) and GD_PREFIX_SAVE (its AppData/Local/GeometryDash).
+
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { SUITES } from "./cases";
+import { projectPath } from "../../test/helpers";
+
+const MOD_ID = "proton.physics-probe";
+const STEAM = join(homedir(), ".local/share/Steam/steamapps");
+const GAME_DIR = process.env.GD_STEAM_DIR ?? join(STEAM, "common/Geometry Dash");
+const SAVE_DIR = process.env.GD_PREFIX_SAVE ?? join(STEAM, "compatdata/322170/pfx/drive_c/users/steamuser/AppData/Local/GeometryDash");
+const MOD_SAVE = join(SAVE_DIR, "geode/mods", MOD_ID);
+
+function arg(name: string): string | undefined {
+  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
+  return hit?.slice(name.length + 3);
+}
+
+function gameRunning(): boolean {
+  try {
+    execFileSync("pgrep", ["-f", "GeometryDash.exe"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function main(): Promise<void> {
+  const suiteName = arg("suite") ?? "smoke";
+  const suite = SUITES[suiteName];
+  if (!suite) throw new Error(`No suite "${suiteName}"; have ${Object.keys(SUITES).join(", ")}`);
+  if (gameRunning()) throw new Error("Geometry Dash is running; close it first.");
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const runId = `${suiteName}-${stamp}`;
+  const cases = suite();
+
+  // The save, before the game opens with the mod in it.
+  const backup = join(homedir(), "gd-backup", `physics-${stamp}`);
+  mkdirSync(backup, { recursive: true });
+  for (const f of readdirSync(SAVE_DIR)) if (/^CC.*\.dat$/.test(f)) copyFileSync(join(SAVE_DIR, f), join(backup, f));
+  console.log(`Save backed up to ${backup}`);
+
+  const mod = arg("mod");
+  if (mod) {
+    const dest = join(GAME_DIR, "geode/mods", `${MOD_ID}.geode`);
+    if (existsSync(dest)) copyFileSync(dest, `${dest}.bak`);
+    copyFileSync(mod, dest);
+    console.log(`Installed ${mod}`);
+  }
+
+  mkdirSync(MOD_SAVE, { recursive: true });
+  writeFileSync(join(MOD_SAVE, "cases.json"), JSON.stringify({ runId, quitWhenDone: true, cases }));
+  console.log(`${cases.length} cases written as run ${runId}`);
+
+  spawn("steam", ["-applaunch", "322170"], { detached: true, stdio: "ignore" }).unref();
+  const done = join(MOD_SAVE, "results", runId, "done.json");
+  const timeoutMs = Number(arg("timeout") ?? 60 * 60) * 1000;
+  const started = Date.now();
+  let seenGame = false;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    if (existsSync(done)) break;
+    const running = gameRunning();
+    if (running) seenGame = true;
+    if (seenGame && !running) throw new Error("The game closed before the run finished; see its Geode log.");
+    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for the run.");
+    const files = existsSync(join(MOD_SAVE, "results", runId)) ? readdirSync(join(MOD_SAVE, "results", runId)).length : 0;
+    process.stdout.write(`\r${files}/${cases.length} cases recorded`);
+  }
+  process.stdout.write("\n");
+
+  const out = projectPath(`data/physics-gd/${runId}`);
+  mkdirSync(out, { recursive: true });
+  cpSync(join(MOD_SAVE, "results", runId), out, { recursive: true });
+  writeFileSync(join(out, "cases.json"), JSON.stringify({ runId, cases }));
+  const summary = JSON.parse(readFileSync(join(out, "done.json"), "utf8")) as { cases: unknown[] };
+  console.log(`${summary.cases.length} results in ${out}`);
+}
+
+main().catch((e: unknown) => {
+  console.error(e instanceof Error ? e.message : e);
+  process.exit(1);
+});

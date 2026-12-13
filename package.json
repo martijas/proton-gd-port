@@ -11,7 +11,9 @@
     "test": "node --import tsx --test test/*.test.ts",
     "bot": "node --import tsx test/run-bot.ts",
     "triggers": "node --import tsx tools/trigger-report.ts",
-    "start": "node server/serve.mjs"
+    "start": "node server/serve.mjs",
+    "physics:probe": "node --import tsx tools/physics/probe.ts",
+    "physics:compare": "node --import tsx tools/physics/compare.ts"
   },
   "devDependencies": {
     "@types/node": "22.19.17",

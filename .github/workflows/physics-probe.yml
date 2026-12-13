@@ -1,5 +1,5 @@
 # Builds the Physics Probe Geode mod (tools/physics-probe) for Windows, for
-# the GD 2.2091 + Geode 6.1.0 install the physics tests run in. The .geode
+# GD 2.209 (build 2.2091) with Geode 6.1.0, where the physics tests run. The .geode
 # file is the run's artifact.
 name: Physics Probe mod
 
