@@ -38,6 +38,15 @@ function gameRunning(): boolean {
   }
 }
 
+/** Closes the game: its Windows process and the Proton wrapper that waits on it. */
+function killGame(): void {
+  try {
+    execFileSync("pkill", ["-9", "-f", "Geometry Dash.GeometryDash.exe"], { stdio: "ignore" });
+  } catch {
+    // already gone
+  }
+}
+
 async function main(): Promise<void> {
   // --level=<id> [--macro=<file>]: a real level with the autoplayer's inputs
   // (its saved macro, or else its furthest attempt) instead of a suite.
@@ -130,11 +139,7 @@ async function main(): Promise<void> {
     if (!modStarted && Date.now() - launchedAt > startLimitMs) {
       if (launches > 2) throw new Error("The game hung while loading three times; see its Geode logs.");
       console.log(`\nThe game hung while loading; closing it and starting it again.`);
-      try {
-        execFileSync("pkill", ["-9", "-f", "Geometry Dash.GeometryDash.exe"], { stdio: "ignore" });
-      } catch {
-        // already gone
-      }
+      killGame();
       while (gameRunning()) await new Promise((r) => setTimeout(r, 2000));
       await new Promise((r) => setTimeout(r, 5000));
       seenGame = false;
@@ -142,7 +147,11 @@ async function main(): Promise<void> {
       continue;
     }
     if (seenGame && !running) throw new Error("The game closed before the run finished; see its Geode log.");
-    if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for the run.");
+    if (Date.now() - started > timeoutMs) {
+      // Close it, so a hung game doesn't hold up the next run.
+      killGame();
+      throw new Error("Timed out waiting for the run; closed the game.");
+    }
     const files = existsSync(join(MOD_SAVE, "results", runId)) ? readdirSync(join(MOD_SAVE, "results", runId)).length : 0;
     process.stdout.write(`\r${files}/${cases.length} cases recorded`);
   }
