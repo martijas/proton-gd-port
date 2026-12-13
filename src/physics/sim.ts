@@ -256,6 +256,7 @@ interface SnapData {
   p2: Player | null;
   floorY: number;
   ceilingY: number;
+  lastMaxPortalY: number;
   ground: GroundState;
   camera: Camera;
   dual: boolean;
@@ -363,6 +364,9 @@ function swapPlayerAxes(p: Player): void {
   const lx = p.lastX;
   p.lastX = p.lastY;
   p.lastY = lx;
+  const px = p.lastPosX;
+  p.lastPosX = p.lastPosY;
+  p.lastPosY = px;
 }
 
 const objectSetCache = new WeakMap<Level, WeakMap<ObjectTable, ObjectSet>>();
@@ -518,6 +522,18 @@ export class SimImpl implements Sim, PlayerWorld {
    * [gdp GJBaseGameLayer::updateCameraMode `this+689`, gd-ida-decomp.cpp:451196]
    */
   private corridorFree = false;
+  /**
+   * The band's top as the last step left it, before the camera moved it
+   * (+1372, a float in the game's space; here in this port's, as ceilingY
+   * is). The collision pass compares the band's top now with it: while the
+   * band is moving, a ship, wave, ball, UFO or swing landing on the band's
+   * edge keeps the velocity it came in with. The layer starts it at 0, and a
+   * reset leaves it be, so the first step of a level always sees a moving
+   * band. [gdp GJBaseGameLayer::update, gd-ida-decomp.cpp:469967; read in
+   *  checkCollisions :464765-464767; 2.209 PlayLayer::create and
+   *  LevelEditorLayer::create zero it (+0x6bc), and only update writes it]
+   */
+  lastMaxPortalY = -GAME_GROUND_Y;
   /**
    * Whether the corridor floor skips the 30-unit snap. Off in every official
    * level; key 370 on a mode or dual portal or a Camera Mode trigger switches
@@ -724,6 +740,17 @@ export class SimImpl implements Sim, PlayerWorld {
 
   get corridorSlide(): number {
     return this.ground.slide;
+  }
+
+  /**
+   * Whether player 1's last collision pass met a floor (its collision log's
+   * bottom), in any mode. Unlike m_isOnGround, which a ship, UFO or wave
+   * keeps through a flight once it has met a floor, this is only the pass's.
+   * [gdp PlayerObject::updateCollideBottom :142767-142800; emptied as each
+   *  pass begins, preCollision :154030-154033]
+   */
+  get onFloor(): boolean {
+    return this.p1.collideBottom !== 0;
   }
 
   get state2(): PlayerState | null {
@@ -1433,6 +1460,17 @@ export class SimImpl implements Sim, PlayerWorld {
     }
     p1.updateRotation(rotateDt);
     if (this.p2) this.p2.updateRotation(rotateDt);
+    // m_lastPosition, which the next step's tilt is aimed from, then the
+    // band's top as the collision pass will compare it, both before the
+    // camera moves. [gdp GJBaseGameLayer::update, gd-ida-decomp.cpp:
+    //  469955-469967]
+    p1.lastPosX = p1.x;
+    p1.lastPosY = p1.y;
+    if (this.p2) {
+      this.p2.lastPosX = this.p2.x;
+      this.p2.lastPosY = this.p2.y;
+    }
+    this.lastMaxPortalY = this.ceilingY;
     // Touch triggers fire from the collision pass, pass-by triggers after it.
     trig.checkTouch(p1.x, p1.y, p1.hitboxSize() * 0.5, 1);
     if (p2moves && this.p2 === p2moves) trig.checkTouch(p2moves.x, p2moves.y, p2moves.hitboxSize() * 0.5, 2);
@@ -3131,6 +3169,13 @@ export class SimImpl implements Sim, PlayerWorld {
     }
     // [:464763]
     if (band && !teleported) {
+      // v22: how far the band's top has moved since the last step's
+      // rotation (see lastMaxPortalY), a float. [:464765-464767]
+      const top = this.ceilingY;
+      const last = this.lastMaxPortalY;
+      const moved = top === last ? 0 : Math.fround(floatY(top) - floatY(last));
+      // v24: a ship's button. [:464768-464771]
+      const shipHeld = p.isShip && p.holding;
       // v25 and v26, floats. [:464773, 464826]
       const ceilingLine = floatY(this.ceilingY - half + slack);
       const floorLine = floatY(this.floorY + half - slack);
@@ -3141,6 +3186,10 @@ export class SimImpl implements Sim, PlayerWorld {
         if ((p.wasOnSlope && p.y > ceilingLine + half) || (head && !p.isSafeHeadTest())) {
           edgeOut = true;
         } else {
+          // v27 and v28: the velocity it came in with, which an upside-down
+          // player that can stick keeps while the band moves. [:464783-464784]
+          const before = p.yVel;
+          const keep = p.flipped && p.canStickToGround() && moved !== 0;
           p.setY(ceilingLine);
           if (head) p.pushDown();
           else if (p.yVel > 0) {
@@ -3152,6 +3201,8 @@ export class SimImpl implements Sim, PlayerWorld {
           const edge = p.y + p.hitboxSize() * 0.5;
           if (p.flipped) p.updateCollideBottom(edge);
           else p.updateCollideTop(edge);
+          // And a ship held against a band moving up keeps it too. [:464797-464802]
+          if ((keep && before > p.yVel) || (!p.flipped && shipHeld && moved > 0)) p.setYVelocity(Math.fround(before));
           p.wasOnSlope = false;
         }
       } else if (p.y < floorLine) {
@@ -3161,12 +3212,24 @@ export class SimImpl implements Sim, PlayerWorld {
         if ((p.wasOnSlope && p.y < floorLine - half) || (head && !p.isSafeHeadTest())) {
           edgeOut = true;
         } else {
-          p.setY(floorLine);
+          // v78 and v79: the velocity it came in with, which a normal-gravity
+          // player that can stick keeps while the band moves — the first step
+          // of a level among them, so a ship, ball, UFO or swing that starts
+          // on the ground keeps one step of gravity. [:464848-464849]
+          const before = p.yVel;
+          const keep = !p.flipped && p.canStickToGround() && moved !== 0;
+          // v80: one unit up while a zoom is on its way, for a ship or wave
+          // that cannot stick. [:464850-464855]
+          const zoom = this.triggers.camera.zoomTween;
+          const lift = !head && !p.canStickToGround() && zoom !== null && Math.fround(this.triggers.camera.zoom) !== Math.fround(zoom.to) ? 1 : 0;
+          p.setY(lift === 0 ? floorLine : floatY(floorLine + lift));
           if (head) p.pushDown();
           else if ((!p.isShip && !p.isSwing) || p.yVel < 0) p.hitGround(-1, p.flipped);
           const edge = p.y - p.hitboxSize() * 0.5;
           if (p.flipped) p.updateCollideTop(edge);
           else p.updateCollideBottom(edge);
+          // And an upside-down ship held against a band moving down. [:464862-464868]
+          if ((keep && before < p.yVel) || (p.flipped && shipHeld && moved < 0)) p.setYVelocity(Math.fround(before));
           p.wasOnSlope = false;
         }
       }
@@ -4304,6 +4367,7 @@ export class SimImpl implements Sim, PlayerWorld {
       p2,
       floorY: this.floorY,
       ceilingY: this.ceilingY,
+      lastMaxPortalY: this.lastMaxPortalY,
       ground: { ...this.ground, tween: this.ground.tween ? { ...this.ground.tween } : null },
       camera: this.snapshotCamera(),
       dual: this.dual,
@@ -4337,6 +4401,7 @@ export class SimImpl implements Sim, PlayerWorld {
     }
     this.floorY = d.floorY;
     this.ceilingY = d.ceilingY;
+    this.lastMaxPortalY = d.lastMaxPortalY;
     this.ground = { ...d.ground, tween: d.ground.tween ? { ...d.ground.tween } : null };
     this.camera.copyFrom(d.camera);
     this.dual = d.dual;
@@ -4392,7 +4457,11 @@ export class SimImpl implements Sim, PlayerWorld {
 
   respawnFrom(s: SimSnapshot): number {
     const levelTime = this.triggers.levelTime;
+    // The band's last top is the layer's, and a reset leaves it as the dead
+    // run left it. [gdp GJBaseGameLayer::update :469967, its only writer]
+    const lastMaxPortalY = this.lastMaxPortalY;
     this.restore(s);
+    this.lastMaxPortalY = lastMaxPortalY;
     this.triggers.respawned(levelTime);
     // Checkpoint Respawn. [gdp PlayLayer::resetLevel :105975]
     this.triggers.gameEvent(EVENT_CHECKPOINT_RESPAWN, 0, 0);

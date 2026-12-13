@@ -428,6 +428,12 @@ export interface Sim {
   readonly state: PlayerState;
   /** Second player while in dual mode, else null. */
   readonly state2: PlayerState | null;
+  /**
+   * Whether player 1's last collision pass met a floor. Unlike
+   * `state.onGround`, which a ship, UFO or wave keeps through a flight once
+   * it has met a floor, this is the pass's alone.
+   */
+  readonly onFloor: boolean;
   readonly events: SimEvent[];
   /**
    * The circles the last step made, in the order it made them (SimWave).

@@ -1081,8 +1081,16 @@ test("a cube in the air stops emitting, and what is already out finishes", { ski
 });
 
 test("a ship trails exhaust instead of dust", { skip: NO_PARTICLES }, () => {
-  const ship = stepped({ mode: "ship", onGround: false, y: 150 });
+  // A flying ship keeps m_isOnGround from its first floor on (the Physics
+  // Probe's recordings), and the exhaust runs off that flag unless the ship
+  // is falling faster than 1. [gdp PlayerObject::update :161330-161357]
+  const ship = stepped({ mode: "ship", onGround: true, yVel: 0, y: 150 });
   assert.ok(ship.instances > 0, "the ship should be trailing something");
+  const unlanded = stepped({ mode: "ship", onGround: false, yVel: 0, y: 150 });
+  assert.equal(unlanded.instances, 0, "a ship that has never met a floor trails nothing");
+  // (The first update's touch-down puff is there either way.)
+  const diving = stepped({ mode: "ship", onGround: true, yVel: -2, y: 150 });
+  assert.ok(diving.instances < ship.instances, "nor one falling faster than 1");
   const cube = stepped({ mode: "cube", onGround: false, y: 150 });
   assert.equal(cube.instances, 0, "a cube in the air leaves nothing behind");
 });
@@ -1140,7 +1148,7 @@ test("the dust and dash spray go under the player, the landing puff and exhaust 
   const running = stepped({ onGround: true }, 120);
   assert.ok(running.instances > 0);
   assert.equal(running.underCount, running.instances, "all dust");
-  const ship = stepped({ mode: "ship", onGround: false, y: 150 });
+  const ship = stepped({ mode: "ship", onGround: true, yVel: 0, y: 150 });
   assert.ok(ship.instances > 0);
   assert.equal(ship.underCount, 0, "all exhaust");
   const p = new PlayerParticles();

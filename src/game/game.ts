@@ -270,6 +270,13 @@ export class Game {
     this.scene.orbGuide = this.save.get().settings.orbGuide;
     this.scene.portalGuide = !this.save.get().settings.disablePortalGuide;
 
+    // The key bindings are read live, so a change in Key Bindings applies at once.
+    const save = this.save;
+    this.input.binds = {
+      get keybinds() {
+        return save.get().keybinds;
+      },
+    };
     this.input.attach(this.canvas);
     this.mods.attach(this);
     attachHostBridge(this.save, { onReset: () => this.onSaveReset?.() });
@@ -478,6 +485,9 @@ export class Game {
     }
     this.currentStart = spoof ? spoof.key : sim.startPosition;
     this.sim = sim;
+    // Which keys move which player: the level's 2-player flag and the
+    // option that flips them.
+    this.input.setPlayers(run.level.header.twoPlayer, gvOn(this.save.get().settings, "0010"));
     this.eventCursor = 0;
     this.checkpoints.length = 0;
     this.groundedSince = 0;
@@ -888,7 +898,10 @@ export class Game {
   private autoCheckpoint(sim: Sim): void {
     if (!gvOn(this.save.get().settings, "0027")) return;
     if (sim.state.dead || sim.state.finished) return;
-    if (!sim.state.onGround) {
+    // A flyer keeps m_isOnGround through its flight, so for one it is the
+    // floor this step met that counts.
+    const flying = sim.state.mode === "ship" || sim.state.mode === "ufo" || sim.state.mode === "wave" || sim.state.mode === "swing";
+    if (!(flying ? sim.onFloor : sim.state.onGround)) {
       this.groundedSince = 0;
       return;
     }

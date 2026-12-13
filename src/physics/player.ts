@@ -466,6 +466,21 @@ export class Player implements PlayerState {
   lastX = 0;
   lastY = 0;
   /**
+   * m_lastPosition (+2024): where the player stood after the last step's
+   * rotation, the point the ship, UFO, wave and swing tilt is aimed from.
+   * GJBaseGameLayer::update writes it after updateRotation, and nothing a
+   * reset does touches it: a new player starts it at the game's (0, 0), so
+   * the first step of a level aims from there. Not lastX/lastY (+1052, set
+   * as update begins), which a teleport, a spider jump or a turn resets.
+   * [gdp PlayerObject::updateShipRotation, gd-ida-decomp.cpp:144631-144645
+   *  (v2 + 506 and 507); GJBaseGameLayer::update :469955-469965; 2.209
+   *  PlayerObject::create, gd-2209-decomp.c:1151157 (+0x9b0 = (0, 0)), with
+   *  copyAttributes, saveToCheckpoint and loadFromCheckpoint its only other
+   *  writers]
+   */
+  lastPosX = 0;
+  lastPosY = -GAME_GROUND_Y;
+  /**
    * The gravity-side half of the last update's step, taken before rotated
    * gameplay swaps it onto x (+2164, a float). The move commands hold player 1's y
    * delta against it. [gdp PlayerObject::update :161027, :161081; read by
@@ -1615,11 +1630,10 @@ export class Player implements PlayerState {
     let v16 = this.mini ? MINI_JUMP_FACTOR : 1;
 
     if (this.isFlying) {
-      // The decomp never clears m_isOnGround in the flying branch (only the
-      // collision pass sets it), which leaves the flag stuck after any floor
-      // contact. Clearing it here makes onGround mean "touched a floor this
-      // tick" for every mode; the collision pass re-sets it right after. [meas]
-      this.onGround = false;
+      // m_isOnGround is left alone here: a ship, UFO or wave that has met a
+      // floor keeps the flag through the flight that follows, until
+      // something else clears it. [gdp updateJump, gd-ida-decomp.cpp:
+      //  155485-155706 never writes +2044 in the flying branch]
       if (this.mini) v16 = MINI_FLY_DIVISOR;
       // m_isAccelerating ends once the velocity is back inside 8 up and 6.4
       // down, over the size factor, as floats. [gdp updateJump,
@@ -1836,6 +1850,17 @@ export class Player implements PlayerState {
   }
 
   /**
+   * canStickToGround: a ship or wave holding a press nothing has spent does
+   * not; everything else does. The band's edges use it to decide whether a
+   * landing on a moving band keeps its velocity, and whether a zoom lifts the
+   * floor by 1. [gdp PlayerObject::canStickToGround, gd-ida-decomp.cpp:
+   *  144405-144411 (+1961 ship, +1964 wave, +1910 m_stateRingJump)]
+   */
+  canStickToGround(): boolean {
+    return this.isShip || this.isWave ? !this.stateRingJump : true;
+  }
+
+  /**
    * getModifiedSlopeYVel: the stored slope velocity, scaled down when the slope
    * was only touched briefly (time on it × 10, floor 0.4). [osgp]
    */
@@ -2026,9 +2051,12 @@ export class Player implements PlayerState {
     this.x = src.x;
     this.y = src.y;
     this.axesSwapped = src.axesSwapped;
-    // +2024, the previous position the ship's tilt is aimed along.
     this.lastX = src.lastX;
     this.lastY = src.lastY;
+    // +2024, the previous position the ship's tilt is aimed along.
+    // [gdp copyAttributes, gd-ida-decomp.cpp:153312-153313]
+    this.lastPosX = src.lastPosX;
+    this.lastPosY = src.lastPosY;
     this.flipGravity(src.flipped);
     this.doReversePlayer(src.reversed);
     this.setMode(src.mode);
@@ -2628,8 +2656,10 @@ export class Player implements PlayerState {
 
   updateShipRotation(dt: number): void {
     if (this.onSlope || this.dashing) return;
-    let dx = this.x - this.lastX;
-    const dy = -(this.y - this.lastY);
+    // From m_lastPosition, where the last step's rotation left the player.
+    // [gdp updateShipRotation, gd-ida-decomp.cpp:144631-144645]
+    let dx = this.x - this.lastPosX;
+    const dy = -(this.y - this.lastPosY);
     if (this.reversed) dx = Math.abs(dx);
     if (dt * SHIP_ROTATION_MIN_MOVE > dx * dx + dy * dy) return;
     const from = this.rotation * DEG;
@@ -2726,6 +2756,8 @@ export class Player implements PlayerState {
     this.wasOnGround = o.wasOnGround;
     this.lastX = o.lastX;
     this.lastY = o.lastY;
+    this.lastPosX = o.lastPosX;
+    this.lastPosY = o.lastPosY;
     this.stepY = o.stepY;
     this.lastFloorObj = o.lastFloorObj;
     this.passFloorObj = o.passFloorObj;

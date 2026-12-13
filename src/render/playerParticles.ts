@@ -275,8 +275,11 @@ export class PlayerParticles {
       // A landing puff is the puff of hitting the ground, so it comes off the
       // part that hit it.
       land,
-      // Exhaust comes out of the back of the ship for the same reason.
-      wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => EXHAUST_MODES.has(s.mode) && !s.onGround, behindBody, true),
+      // Exhaust comes out of the back of the ship for the same reason. It
+      // runs while m_isOnGround is set, which a flyer keeps from its first
+      // floor on, and stops while it falls faster than 1 (rises, upside
+      // down). [gdp PlayerObject::update, gd-ida-decomp.cpp:161329-161357]
+      wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => EXHAUST_MODES.has(s.mode) && s.onGround && (s.flipped ? s.yVel < 1 : s.yVel > -1), behindBody, true),
       dash,
       // The swing's two spark systems, under the player with the dust.
       sparks(file, "lower", 5),

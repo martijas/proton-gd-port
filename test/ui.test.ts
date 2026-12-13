@@ -544,6 +544,7 @@ test("the attempt label, and the end screen's replay starting the visit over", (
       strings: { playerColour: () => ({ r: 255, g: 255, b: 255 }) },
       scene: { player: {}, camera, refreshPlayerPages: () => undefined, useSim: () => undefined, resetInterpolation: () => undefined, playSpawnEffect: () => undefined },
       audio: { startAttempt: () => undefined },
+      input: { setPlayers: () => undefined },
       mods: noMods(),
       checkpoints: [],
       restart(this: Game) {
@@ -644,7 +645,7 @@ function stubGame(level: ReturnType<typeof emptyLevel>) {
     mods: noMods(),
     checkpoints: [],
     stack: { ticks: true },
-    input: { input: () => NO_INPUT },
+    input: { input: () => NO_INPUT, setPlayers: () => undefined },
     loading: false,
   }) as unknown as Game;
   const tick = () => (game as unknown as { tick(): void }).tick();
