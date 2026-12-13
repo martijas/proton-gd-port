@@ -145,7 +145,7 @@ export const SUITES: Record<string, () => PhysicsCase[]> = {
  * furthest attempt, to see whether the game does what the port does with
  * the same presses. Runs to the macro's last input and `extra` steps on.
  */
-export async function macroCase(levelId: number, macroPath: string, extra = 240): Promise<PhysicsCase> {
+export async function macroCase(levelId: number, macroPath: string, extra = 240, maxTicks = Infinity): Promise<PhysicsCase> {
   const { readFileSync, existsSync } = await import("node:fs");
   const { decodeLevelString } = await import("../../src/level/decode");
   const { LEVELS_DIR } = await import("../paths");
@@ -154,5 +154,6 @@ export async function macroCase(levelId: number, macroPath: string, extra = 240)
   const macro = JSON.parse(readFileSync(macroPath, "utf8")) as { inputs: { frame: number; button: number; player2: boolean; down: boolean }[] };
   const inputs: CaseInput[] = macro.inputs.map((e) => ({ tick: e.frame, down: e.down, button: e.button, p1: !e.player2 }));
   const last = inputs.length ? inputs[inputs.length - 1].tick : 0;
-  return { name: `level-${levelId}`, level: await decodeLevelString(raw), ticks: last + extra, inputs, levelId };
+  const ticks = Math.min(last + extra, maxTicks);
+  return { name: `level-${levelId}`, level: await decodeLevelString(raw), ticks, inputs: inputs.filter((i) => i.tick < ticks), levelId };
 }

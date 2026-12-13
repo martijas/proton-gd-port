@@ -41,8 +41,14 @@ function gameRunning(): boolean {
 async function main(): Promise<void> {
   // --level=<id> [--macro=<file>]: a real level with the autoplayer's inputs
   // (its saved macro, or else its furthest attempt) instead of a suite.
-  const levelId = arg("level") ? Number(arg("level")) : undefined;
-  const suiteName = levelId !== undefined ? `level${levelId}` : (arg("suite") ?? "smoke");
+  // --level=<id>[:<steps>],<id>[:<steps>],...: several real levels in one
+  // run, each optionally stopped after that many steps.
+  const levelSpecs = (arg("level") ?? "").split(",").filter(Boolean).map((spec) => {
+    const [id, steps] = spec.split(":").map(Number);
+    return { id, steps: steps || Infinity };
+  });
+  const levelId = levelSpecs.length ? levelSpecs[0].id : undefined;
+  const suiteName = levelId !== undefined ? `level${levelSpecs.map((l) => l.id).join("+")}` : (arg("suite") ?? "smoke");
   const suite = levelId !== undefined ? null : SUITES[suiteName];
   if (levelId === undefined && !suite) throw new Error(`No suite "${suiteName}"; have ${Object.keys(SUITES).join(", ")}`);
   if (gameRunning()) {
@@ -58,10 +64,14 @@ async function main(): Promise<void> {
   let cases;
   if (levelId !== undefined) {
     const { existsSync } = await import("node:fs");
-    const saved = `test/macros/${levelId}.json`;
-    const macro = arg("macro") ?? (existsSync(saved) ? saved : `test/macros/${levelId}.best.json`);
-    cases = [await macroCase(levelId, macro)];
-    console.log(`${macro}: ${cases[0].inputs.length} presses over ${cases[0].ticks} steps`);
+    cases = [];
+    for (const l of levelSpecs) {
+      const saved = `test/macros/${l.id}.json`;
+      const macro = (levelSpecs.length === 1 ? arg("macro") : undefined) ?? (existsSync(saved) ? saved : `test/macros/${l.id}.best.json`);
+      const c = await macroCase(l.id, macro, 240, l.steps);
+      cases.push(c);
+      console.log(`${macro}: ${c.inputs.length} presses over ${c.ticks} steps`);
+    }
   } else {
     cases = suite!();
   }

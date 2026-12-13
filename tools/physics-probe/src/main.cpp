@@ -58,6 +58,11 @@ struct Runner {
     int deathTick = -1;
     std::string rows;
     std::vector<std::string> summary;
+
+    // The player's own "Ignore damage" editor option (game variable 0009),
+    // switched off for the run and put back when it ends.
+    bool ignoreDamageSaved = false;
+    bool savedIgnoreDamage = false;
 };
 
 Runner R;
@@ -123,11 +128,31 @@ void loadCases() {
     if (R.cases.empty()) return;
     (void)utils::file::createDirectoryAll(runDir());
     R.active = true;
+    // The editor's "Ignore damage" option (game variable 0009) has to be off
+    // for any death to be seen. The editor copies it into the layer's
+    // m_ignoreDamage and into a flag on each player that has no name in the
+    // bindings (+0xbec in the 2.209 Android build). With it on, every kill
+    // path skips its kill: a hazard never reaches playerTookDamage, and a
+    // hazard slope is met as an ordinary slope. So nothing records the death,
+    // and the physics differs from a real run's. It is switched off before
+    // any editor opens, because the editor reads it when it makes its players.
+    // [2209 LevelEditorLayer::updateOptions @00883e74; GJBaseGameLayer::
+    //  createPlayer @00abae5c; GJBaseGameLayer::checkCollisions @00ae1c14
+    //  (ignoreDamage skips destroyPlayer); PlayerObject::
+    //  collidedWithSlopeInternal @00859f00 (LAB_0085ab0c)]
+    auto gm = GameManager::get();
+    R.savedIgnoreDamage = gm->getGameVariable("0009");
+    R.ignoreDamageSaved = true;
+    gm->setGameVariable("0009", false);
     log::info("Physics Probe: {} cases in run {}", R.cases.size(), R.runId);
 }
 
 void finishAll() {
     R.active = false;
+    if (R.ignoreDamageSaved) {
+        GameManager::get()->setGameVariable("0009", R.savedIgnoreDamage);
+        R.ignoreDamageSaved = false;
+    }
     std::string done = fmt::format("{{\"runId\":\"{}\",\"gd\":\"2.2091\",\"cases\":[{}]}}", R.runId, fmt::join(R.summary, ","));
     (void)utils::file::writeString(runDir() / "done.json", done);
     log::info("Physics Probe: run {} finished", R.runId);
@@ -188,6 +213,44 @@ bool playtesting(GJBaseGameLayer* layer) {
     return editor && editor->m_playbackMode == PlaybackMode::Playing;
 }
 
+// Every death in the editor's playtest ends up setting the player's
+// m_maybeIsColliding (+0x93c in the 2.209 Android build):
+// - a hazard, or leaving the level's bounds: checkCollisions calls the
+//   layer's destroyPlayer, which in the editor is GJBaseGameLayer's empty
+//   one, then returns 1, and update then calls playerTookDamage, which sets
+//   the flag;
+// - a solid, slope or hazard slope met the wrong way, and being squeezed
+//   between a floor and a ceiling: the player sets the flag itself instead
+//   of calling destroyPlayer. It does that whenever m_maybeCanRunIntoBlocks
+//   is set, and the game sets that for players that are not in a PlayLayer,
+//   so for the editor's.
+// update clears the flag at the start of each frame, and the editor's
+// postUpdate, at the end of the frame, stops the playtest when it finds it
+// set. So it is read twice: when the next step starts (processCommands),
+// and at the end of the frame (postUpdate), before the editor sees it. The
+// death is in the step before the one about to start: R.tick has already
+// moved past the step that died. Then the flag is cleared, so the playtest
+// runs on to the next processCommands, which ends the case as a real run
+// would end.
+// The hook on destroyPlayer cannot be used: GJBaseGameLayer's is inline on
+// Windows and LevelEditorLayer has no destroyPlayer of its own.
+// [2209 LevelEditorLayer::playerTookDamage @00881530; LevelEditorLayer::
+//  postUpdate @00895810; GJBaseGameLayer::update @00ae5b48 (clears +0x93c,
+//  calls playerTookDamage after checkCollisions returns 1); PlayerObject::
+//  init @00861814 (+0x7b5 = !playLayer); PlayerObject::
+//  collidedWithObjectInternal @00855430, collidedWithSlopeInternal
+//  @00859f00, postCollision @0085bba0 (the kills that set +0x93c)]
+void noteDeath(GJBaseGameLayer* layer) {
+    bool hit = false;
+    for (auto p : {layer->m_player1, layer->m_player2}) {
+        if (!p || !p->m_maybeIsColliding) continue;
+        if (p == layer->m_player2 && !layer->m_gameState.m_isDualMode) continue;
+        hit = true;
+        p->m_maybeIsColliding = false;
+    }
+    if (hit && R.deathTick < 0) R.deathTick = R.tick - 1;
+}
+
 } // namespace
 
 class $modify(ProbeMenu, MenuLayer) {
@@ -207,15 +270,10 @@ class $modify(ProbeMenu, MenuLayer) {
 };
 
 class $modify(ProbeEditor, LevelEditorLayer) {
-    // The editor's playtest never kills the player: GJBaseGameLayer's
-    // destroyPlayer does nothing, and LevelEditorLayer only marks the hit
-    // here. So the step this first happens on is where a real run would
-    // have died, and the case ends there as a real run would. [2209
-    // LevelEditorLayer::playerTookDamage @00881530; GJBaseGameLayer::
-    // destroyPlayer @008813b8 is empty]
-    void playerTookDamage(PlayerObject* player) {
-        LevelEditorLayer::playerTookDamage(player);
-        if (R.active && R.inCase && R.deathTick < 0) R.deathTick = R.tick;
+    // The last step of the frame: see noteDeath.
+    void postUpdate(float dt) {
+        if (R.active && R.inCase && playtesting(this)) noteDeath(this);
+        LevelEditorLayer::postUpdate(dt);
     }
 
     bool init(GJGameLevel* level, bool noUI) {
@@ -247,6 +305,8 @@ class $modify(ProbeGame, GJBaseGameLayer) {
             return;
         }
         auto& c = R.cases[R.index];
+        // A death in the step before this one, earlier in the same frame.
+        noteDeath(this);
         // Row t is the player as step t starts, before its presses: the
         // state after step t - 1. Recorded after the presses, a press's
         // velocity showed up a step before the player moved with it.
