@@ -11,7 +11,7 @@
 // Paths are this machine's Steam install of GD (Proton); override with
 // GD_STEAM_DIR (the game folder) and GD_PREFIX_SAVE (its AppData/Local/GeometryDash).
 
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -94,7 +94,29 @@ async function main(): Promise<void> {
   writeFileSync(join(MOD_SAVE, "cases.json"), JSON.stringify({ runId, quitWhenDone: true, cases }));
   console.log(`${cases.length} cases written as run ${runId}`);
 
-  spawn("steam", ["-applaunch", "322170"], { detached: true, stdio: "ignore" }).unref();
+  // GD under Proton now and then hangs while loading, before the main menu.
+  // The mod logs "Physics Probe:" once it reaches the menu and reads its
+  // cases; a launch that hasn't within --startTimeout seconds (240) is
+  // closed and started again, up to twice.
+  const startLimitMs = Number(arg("startTimeout") ?? 240) * 1000;
+  let launches = 0;
+  let launchedAt = 0;
+  let modStarted = false;
+  const launch = () => {
+    launches++;
+    launchedAt = Date.now();
+    modStarted = false;
+    spawn("steam", ["-applaunch", "322170"], { detached: true, stdio: "ignore" }).unref();
+  };
+  const modHasStarted = (): boolean => {
+    const logs = join(GAME_DIR, "geode/logs");
+    if (!existsSync(logs)) return false;
+    const recent = readdirSync(logs)
+      .map((f) => join(logs, f))
+      .filter((f) => statSync(f).mtimeMs >= launchedAt - 5000);
+    return recent.some((f) => readFileSync(f, "latin1").includes("[Physics Probe]"));
+  };
+  launch();
   const done = join(MOD_SAVE, "results", runId, "done.json");
   const timeoutMs = Number(arg("timeout") ?? 60 * 60) * 1000;
   const started = Date.now();
@@ -104,6 +126,21 @@ async function main(): Promise<void> {
     if (existsSync(done)) break;
     const running = gameRunning();
     if (running) seenGame = true;
+    if (!modStarted && running) modStarted = modHasStarted();
+    if (!modStarted && Date.now() - launchedAt > startLimitMs) {
+      if (launches > 2) throw new Error("The game hung while loading three times; see its Geode logs.");
+      console.log(`\nThe game hung while loading; closing it and starting it again.`);
+      try {
+        execFileSync("pkill", ["-9", "-f", "Geometry Dash.GeometryDash.exe"], { stdio: "ignore" });
+      } catch {
+        // already gone
+      }
+      while (gameRunning()) await new Promise((r) => setTimeout(r, 2000));
+      await new Promise((r) => setTimeout(r, 5000));
+      seenGame = false;
+      launch();
+      continue;
+    }
     if (seenGame && !running) throw new Error("The game closed before the run finished; see its Geode log.");
     if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for the run.");
     const files = existsSync(join(MOD_SAVE, "results", runId)) ? readdirSync(join(MOD_SAVE, "results", runId)).length : 0;
