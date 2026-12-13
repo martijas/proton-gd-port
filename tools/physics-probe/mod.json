@@ -1,0 +1,11 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091"
+	},
+	"id": "proton.physics-probe",
+	"name": "Physics Probe",
+	"version": "v1.0.0",
+	"developer": "Proton",
+	"description": "Plays scripted physics tests in the editor and records the player every physics step, for checking the browser port's physics."
+}

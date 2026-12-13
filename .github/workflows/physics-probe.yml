@@ -1,0 +1,28 @@
+# Builds the Physics Probe Geode mod (tools/physics-probe) for Windows, for
+# the GD 2.2091 + Geode 6.1.0 install the physics tests run in. The .geode
+# file is the run's artifact.
+name: Physics Probe mod
+
+on:
+  push:
+    paths:
+      - "tools/physics-probe/**"
+      - ".github/workflows/physics-probe.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: geode-sdk/build-geode-mod@main
+        id: build
+        with:
+          path: tools/physics-probe
+          sdk: given
+          bindings-ref: c6ebc08
+          target: Win64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: physics-probe
+          path: ${{ steps.build.outputs.build-output }}
