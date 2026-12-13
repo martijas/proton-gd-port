@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // Headless autoplayer: layered beam search over the deterministic Sim, with
 // snapshot-backed backtracking (see research_bot-design.md). Its job is to be a
 // test oracle: either it completes a level, or it reports exactly which object
@@ -22,6 +23,41 @@ import * as PHYSICS from "../src/physics/constants";
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
+
+/**
+ * Stops a running search early but cleanly, so the caller still gets the
+ * furthest attempt to save: set by a stop signal (run-bot.ts), or by the
+ * memory guard when the machine runs low, which a long solve on a big level
+ * can reach as its snapshots stop sharing memory.
+ */
+export const stopSignal = { stop: false, reason: "", minFreeMb: 0, lastCheck: 0 };
+
+/** Free memory as Linux counts it for new work (MemAvailable), in MB; null where there is no /proc. */
+function availableMb(): number | null {
+  try {
+    const m = /MemAvailable:\s+(\d+) kB/.exec(readFileSync("/proc/meminfo", "utf8"));
+    return m ? Number(m[1]) / 1024 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the search should stop now; checks the memory at most every 5 s. */
+export function stopRequested(): boolean {
+  if (stopSignal.stop) return true;
+  if (stopSignal.minFreeMb > 0) {
+    const now = performance.now();
+    if (now - stopSignal.lastCheck >= 5000) {
+      stopSignal.lastCheck = now;
+      const free = availableMb();
+      if (free !== null && free < stopSignal.minFreeMb) {
+        stopSignal.stop = true;
+        stopSignal.reason = `low memory (${Math.round(free)} MB free)`;
+      }
+    }
+  }
+  return stopSignal.stop;
+}
 
 export interface BotConfig {
   /** Beam width; doubled on every dead end up to `maxW`. */
@@ -150,7 +186,7 @@ export interface SolveResult extends DeathReport {
   /** Children stepped and scored: the search's throughput is this over wallMs. */
   nodes: number;
   wallMs: number;
-  stopReason: "completed" | "dead end" | "tick budget" | "wall clock";
+  stopReason: "completed" | "dead end" | "tick budget" | "wall clock" | (string & {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1315,10 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
     }
     if (performance.now() - t0 > cfg.maxWallMs) {
       stopReason = "wall clock";
+      break;
+    }
+    if (stopRequested()) {
+      stopReason = stopSignal.reason;
       break;
     }
     if (tick - lastCheckpointTick >= cfg.checkpointEvery) {

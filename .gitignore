@@ -12,3 +12,4 @@ data/asset-build.json
 data/ref-2209/
 # Physics Probe recordings from the real game (npm run physics:probe): large.
 data/physics-gd/
+data/bot-logs/

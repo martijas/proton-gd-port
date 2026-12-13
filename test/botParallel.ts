@@ -29,6 +29,8 @@ import {
   planFromCheckpoint,
   rootNode,
   selectDiverse,
+  stopRequested,
+  stopSignal,
   type BotConfig,
   type Checkpoint,
   type DeathReport,
@@ -314,6 +316,10 @@ export async function solveParallel(sim: Sim, overrides: Partial<BotConfig>, opt
       }
       if (performance.now() - t0 > cfg.maxWallMs) {
         stopReason = "wall clock";
+        break;
+      }
+      if (stopRequested()) {
+        stopReason = stopSignal.reason;
         break;
       }
       if (tick - lastCheckpointTick >= cfg.checkpointEvery) {

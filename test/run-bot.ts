@@ -3,7 +3,7 @@
 //   node --import tsx test/run-bot.ts [levelId|all] [--save] [--save-best] [--replay] [--verbose]
 //                                    [--W=256 --D=4 --ticks=40e6 --ms=90000]
 //                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --seed=<n> --ringSize=16]
-//                                    [--from=<tick>] [--threads=<n>]
+//                                    [--from=<tick>] [--threads=<n>] [--minFreeMb=2500]
 //
 // One line per level: "Stereo Madness 87.3% — killed at tick 18804 by hazard
 // #1412 (obj 8) at (16350,105) …". With --save a completed run writes
@@ -19,7 +19,7 @@
 // as many as the free memory holds, for a big level); it finds the same
 // inputs as one thread (--threads=1 runs the search in this thread alone).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { formatReplay, formatReport, playPrefix, recordMacro, replay, solve, type BotConfig, type MacroInput } from "./bot";
+import { formatReplay, formatReport, playPrefix, recordMacro, replay, solve, stopSignal, type BotConfig, type MacroInput } from "./bot";
 import {
   OFFICIAL_LEVEL_IDS,
   levelName,
@@ -41,6 +41,7 @@ interface CliArgs {
   seed?: number;
   from?: number;
   threads?: number;
+  minFreeMb?: number;
   config: Partial<BotConfig>;
 }
 
@@ -68,6 +69,7 @@ function parseArgs(argv: string[]): CliArgs {
       else if (key === "seed") out.seed = value;
       else if (key === "from") out.from = value;
       else if (key === "threads") out.threads = value;
+      else if (key === "minFreeMb") out.minFreeMb = value;
       else throw new Error(`Unknown option ${arg}`);
     } else if (arg === "all") out.levels.push(...OFFICIAL_LEVEL_IDS);
     else {
@@ -82,6 +84,18 @@ function parseArgs(argv: string[]): CliArgs {
 
 async function main(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
+  // Ctrl+C or a kill stops the search cleanly, so --save-best still writes
+  // the furthest attempt; and so does the machine running low on memory
+  // (--minFreeMb, default 2500; 0 turns the guard off).
+  stopSignal.minFreeMb = args.minFreeMb ?? 2500;
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.on(sig, () => {
+      if (stopSignal.stop) process.exit(130);
+      stopSignal.stop = true;
+      stopSignal.reason = `stopped (${sig})`;
+      console.log(`  ${sig}: stopping the search and saving what it has (again to quit at once)`);
+    });
+  }
   const table = loadObjectTable();
   let failures = 0;
   for (const id of args.levels) {
