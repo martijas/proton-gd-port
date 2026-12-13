@@ -141,16 +141,16 @@ class Pool {
 /**
  * Roughly what one worker needs for a level: its own sim, and the snapshots
  * of the beam and the checkpoint ring it holds, which grow with the level's
- * trigger state. GRIEF (189k objects) takes about 2.5 GB a worker a minute
+ * trigger state. GRIEF (189k objects) takes about 1.1 GB a worker a minute
  * in, and more once dead ends widen the beam.
  */
 export function workerBytes(level: Level): number {
-  return 128e6 + level.objects.length * 15e3;
+  return 128e6 + level.objects.length * 6e3;
 }
 
 /**
  * One worker per hardware thread, as many as three quarters of the free
- * memory holds: 32 workers on GRIEF would take 80 GB or more.
+ * memory holds: 32 workers on GRIEF would take 40 GB or more.
  */
 export function defaultThreads(level: Level): { threads: number; memoryBound: boolean } {
   const cores = Math.max(1, availableParallelism());

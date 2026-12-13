@@ -405,7 +405,51 @@ export class ObjectSet {
   constructor(
     readonly level: Level,
     readonly table: ObjectTable,
+    copyOf?: ObjectSet,
   ) {
+    if (copyOf) {
+      // A copy for cloneForMotion or cloneReflected: every field as the
+      // original has it, which the caller then replaces as it needs. Made
+      // through the constructor so the copy has the original's shape: one
+      // built with Object.create and Object.assign ended up in V8's
+      // dictionary mode, where every read of a field is a hash lookup.
+      // A field added to the class has to be added here too.
+      this.n = copyOf.n;
+      this.kind = copyOf.kind;
+      this.shape = copyOf.shape;
+      this.cx = copyOf.cx;
+      this.cy = copyOf.cy;
+      this.hw = copyOf.hw;
+      this.hh = copyOf.hh;
+      this.cosR = copyOf.cosR;
+      this.sinR = copyOf.sinR;
+      this.rotDeg = copyOf.rotDeg;
+      this.rawRot = copyOf.rawRot;
+      this.x0 = copyOf.x0;
+      this.y0 = copyOf.y0;
+      this.x1 = copyOf.x1;
+      this.y1 = copyOf.y1;
+      this.flags = copyOf.flags;
+      this.param = copyOf.param;
+      this.param2 = copyOf.param2;
+      this.boxHw = copyOf.boxHw;
+      this.boxHh = copyOf.boxHh;
+      this.turned = copyOf.turned;
+      this.dashSpeed = copyOf.dashSpeed;
+      this.dashEndBoost = copyOf.dashEndBoost;
+      this.dashMaxDuration = copyOf.dashMaxDuration;
+      this.forceStrength = copyOf.forceStrength;
+      this.forceMin = copyOf.forceMin;
+      this.forceMax = copyOf.forceMax;
+      this.forceMode = copyOf.forceMode;
+      this.slot = copyOf.slot;
+      this.slotCount = copyOf.slotCount;
+      this.hash = copyOf.hash;
+      this.byX = copyOf.byX;
+      this.groups = copyOf.groups;
+      this.channelOf = copyOf.channelOf;
+      return;
+    }
     const objs = level.objects;
     const n = objs.length;
     this.n = n;
@@ -725,8 +769,7 @@ export class ObjectSet {
    * eighteen — never take the copy at all.
    */
   cloneForMotion(): ObjectSet {
-    const out = Object.create(ObjectSet.prototype) as Record<string, unknown>;
-    Object.assign(out, this);
+    const out = new ObjectSet(this.level, this.table, this) as unknown as Record<string, unknown>;
     out.shape = this.shape.slice();
     out.cx = this.cx.slice();
     out.cy = this.cy.slice();
@@ -771,8 +814,7 @@ export class ObjectSet {
    */
   cloneReflected(): ObjectSet {
     const n = this.n;
-    const out = Object.create(ObjectSet.prototype) as Record<string, unknown>;
-    Object.assign(out, this);
+    const out = new ObjectSet(this.level, this.table, this) as unknown as Record<string, unknown>;
     out.shape = new Uint8Array(n);
     out.cx = new Float64Array(n);
     out.cy = new Float64Array(n);
@@ -1656,6 +1698,53 @@ export function reflectObject(src: ObjectSet, dst: ObjectSet, i: number): void {
  *  :170660-170664; processRotationActions :440005-440015, rotateObject
  *  :427428-427440; the swap, setRotation :164488-164489]
  */
+/**
+ * applyGroupTransform for an object whose last rebuild and this one both have
+ * no self-spin (+0) and a scale of 1 on both axes. Everything but the
+ * position is then a function of the object's own base values alone, so it
+ * already holds what applyGroupTransform would write again; this writes the
+ * centre and the bounds, by the same arithmetic. The caller keeps track of
+ * which objects qualify.
+ */
+export function applyGroupMove(base: ObjectSet, live: ObjectSet, i: number, m: Float64Array): void {
+  const bx = base.cx[i];
+  const by = base.cy[i];
+  const cx = m[0] * bx + m[2] * by + m[4];
+  const cy = m[1] * bx + m[3] * by + m[5];
+  live.cx[i] = cx;
+  live.cy[i] = cy;
+  const shape = base.shape[i];
+  if (shape === S_CIRCLE) {
+    const r = live.hw[i];
+    live.x0[i] = cx - r;
+    live.x1[i] = cx + r;
+    live.y0[i] = cy - r;
+    live.y1[i] = cy + r;
+    return;
+  }
+  const hw = live.hw[i];
+  const hh = live.hh[i];
+  // Oriented only when the object's own box is (spin is 0), at its own angle,
+  // whose cosine and sine the last rebuild kept.
+  const oriented = shape === S_OBB;
+  const signed = !base.level.header.fixNegativeScale && (shape === S_AABB || shape === S_TRI);
+  if (signed && !oriented) {
+    live.x0[i] = cx - hw;
+    live.x1[i] = cx + hw;
+    live.y0[i] = cy - hh;
+    live.y1[i] = cy + hh;
+    return;
+  }
+  const cos = oriented ? live.cosR[i] : 1;
+  const sin = oriented ? live.sinR[i] : 0;
+  const ex = Math.abs(hw * cos) + Math.abs(hh * sin);
+  const ey = Math.abs(hw * sin) + Math.abs(hh * cos);
+  live.x0[i] = cx - ex;
+  live.x1[i] = cx + ex;
+  live.y0[i] = cy - ey;
+  live.y1[i] = cy + ey;
+}
+
 export function applyGroupTransform(
   base: ObjectSet,
   live: ObjectSet,
@@ -1734,8 +1823,10 @@ export function applyGroupTransform(
     live.y1[i] = live.cy[i] + hh;
     return;
   }
-  const cos = Math.cos(angle * DEG);
-  const sin = Math.sin(angle * DEG);
+  // cos 0 is exactly 1 and sin ±0 exactly ±0, so an unturned box skips the
+  // two calls and gets the same bits.
+  const cos = angle === 0 ? 1 : Math.cos(angle * DEG);
+  const sin = angle === 0 ? angle : Math.sin(angle * DEG);
   const ex = Math.abs(hw * cos) + Math.abs(hh * sin);
   const ey = Math.abs(hw * sin) + Math.abs(hh * cos);
   live.x0[i] = live.cx[i] - ex;

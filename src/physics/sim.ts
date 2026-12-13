@@ -7,6 +7,7 @@
 import { parseStartPosition, pickStartPosition } from "../level/decode";
 import type { GameMode, Level, LevelObject, Speed, StartPosition } from "../level/types";
 import {
+  applyGroupMove,
   applyGroupTransform,
   reflectObject,
   collideSlope,
@@ -117,6 +118,7 @@ import {
 import { floatY, MODE_BY_INDEX, Player, type PlayerWorld } from "./player";
 import { startModeOf } from "./levelModes";
 import { TimeTable } from "./timeTable";
+import { MovedGrid } from "./movedGrid";
 import { buildTriggerIndex, type TriggerIndex } from "../triggers/spec";
 import { cameraTweenDone, stepCameraTween, type CameraTween } from "../triggers/easing";
 import { Camera, groundLayers } from "../render/camera";
@@ -244,12 +246,13 @@ const GROUND_IN_AGAIN = 0.4;
 const GROUND_OUT = 0.4;
 const GROUND_OUT_DUAL = 0.3;
 
-/** An object's position less its lastPosition, as floats, and the step it was taken in. */
-interface ObjectMotion {
-  readonly dx: number;
-  readonly dy: number;
-  readonly tick: number;
-}
+/**
+ * The moves of one step (see recordMotion): for each object moved, its
+ * index, then its position less its lastPosition, as floats, three numbers
+ * an object in the order they were first moved. Shared by snapshots, so
+ * copied before it is written.
+ */
+type MotionLog = Float64Array;
 
 interface SnapData {
   p1: Player;
@@ -265,7 +268,9 @@ interface SnapData {
   corridorFree: boolean;
   corridorNoSnap: boolean;
   objState: Uint8Array;
-  motion: Map<number, ObjectMotion>;
+  motion: MotionLog;
+  motionLen: number;
+  motionTick: number;
   eventsLen: number;
   triggers: TriggerSnapshot;
   lastPlayerX: number;
@@ -578,9 +583,23 @@ export class SimImpl implements Sim, PlayerWorld {
   private p2: Player | null = null;
   private objState: Uint8Array;
   private objStateShared = false;
-  /** Each moved object's last move (recordMotion), copied on write once a snapshot shares it. */
-  private motion = new Map<number, ObjectMotion>();
+  /**
+   * The moves made in step `motionTick` (recordMotion), copied on write once
+   * a snapshot shares them. Only a move of the step under way is ever read,
+   * so the first move of a new step starts the map again.
+   */
+  private motion: MotionLog = new Float64Array(48);
+  /** Objects in `motion`. */
+  private motionLen = 0;
+  private motionTick = -1;
   private motionShared = false;
+  /**
+   * Where each object is in `motion`, valid when its motionGen entry is the
+   * current one: a new step or a restore starts a new generation.
+   */
+  private readonly motionSlot: Int32Array;
+  private readonly motionSlotGen: Int32Array;
+  private motionGen = 1;
   private hashDirty = true;
   private hashCache = 0;
   readonly cheats: SimCheats;
@@ -622,6 +641,16 @@ export class SimImpl implements Sim, PlayerWorld {
    */
   private readonly toggleOrbSpendsPress: boolean;
   private readonly cand = new Int32Array(CANDIDATE_CAP);
+  /** The world's moved objects by where they stand (addMovedCandidates); made on first use. */
+  private movedGrid: MovedGrid | null = null;
+  /** The movedObjects list the grid was last brought up to date with. */
+  private movedGridSource: Int32Array | null = null;
+  /** Scratch for addMovedCandidates. */
+  private readonly gridHits: number[] = [];
+  /** 1 for an object whose geometry was last rebuilt with no self-spin or scale (rebuildObject). */
+  private readonly plainMove: Uint8Array;
+  /** solidMembers, by group, made as each is first needed. */
+  private readonly solidMemberLists = new Map<number, Int32Array>();
   private readonly keys = new Float64Array(CANDIDATE_CAP);
   private readonly list = new Int32Array(CANDIDATE_CAP);
   private readonly stamp: Int32Array;
@@ -709,6 +738,9 @@ export class SimImpl implements Sim, PlayerWorld {
     this.collSet = this.objs;
     this.objState = new Uint8Array(this.objs.slotCount);
     this.stamp = new Int32Array(this.objs.n);
+    this.plainMove = new Uint8Array(this.objs.n);
+    this.motionSlot = new Int32Array(this.objs.n);
+    this.motionSlotGen = new Int32Array(this.objs.n);
     this.cheats = { noclip: opts.noclip === true, jumpHack: false, hitboxScale: 1, noSolids: false };
     this.practice = opts.practice === true;
     const coins: number[] = [];
@@ -764,8 +796,9 @@ export class SimImpl implements Sim, PlayerWorld {
   private reset(start: Partial<StartState> | undefined): void {
     const h = this.level.header;
     const sp = this.startPos;
-    this.motion = new Map();
-    this.motionShared = false;
+    this.motionLen = 0;
+    this.motionTick = -1;
+    this.motionGen++;
     // resetPlayer: the start position, else the level's spawn group — its
     // main object or, failing that, a member — else (0, 105), which is
     // (0, 15) here. A platformer takes the spawn group's x and y, a classic
@@ -1787,15 +1820,40 @@ export class SimImpl implements Sim, PlayerWorld {
    */
   private syncGeometry(moves = true): void {
     if (this.objs === this.baseObjs) return;
-    const { all, groups, silent } = this.triggers.takeDirty();
-    if (all) {
-      for (const i of this.triggers.movedObjects) this.rebuildObject(i);
-      return;
+    const { all, groups, silent, objects } = this.triggers.takeDirty();
+    // Rebuilding changes nothing objectTransform reads, so the runtime can
+    // compose each list of groups once for the lot.
+    this.triggers.beginTransformBatch();
+    try {
+      if (all) {
+        for (const i of this.triggers.movedObjects) this.rebuildObject(i);
+        return;
+      }
+      // What a restore found standing somewhere else: rebuilt without motion,
+      // as a restore's rebuild of every moved object would.
+      for (const i of objects) this.rebuildObject(i);
+      for (const g of groups) {
+        const quiet = silent.has(g);
+        for (const i of this.solidMembers(g)) this.rebuildObject(i, moves, quiet);
+      }
+    } finally {
+      this.triggers.endTransformBatch();
     }
-    for (const g of groups) {
-      const quiet = silent.has(g);
-      for (const i of this.triggers.index.groups.get(g) ?? []) this.rebuildObject(i, moves, quiet);
+  }
+
+  /**
+   * A group's members that have geometry, in the group's order: rebuildObject
+   * leaves an object without (K_NONE, which never changes) alone, and most of
+   * a big moving group is decoration.
+   */
+  private solidMembers(g: number): Int32Array {
+    let list = this.solidMemberLists.get(g);
+    if (!list) {
+      const kind = this.objs.kind;
+      list = Int32Array.from((this.triggers.index.groups.get(g) ?? []).filter((i) => kind[i] !== K_NONE));
+      this.solidMemberLists.set(g, list);
     }
+    return list;
   }
 
   /**
@@ -1818,21 +1876,42 @@ export class SimImpl implements Sim, PlayerWorld {
     const nx = this.objs.cx[i];
     const ny = this.objs.cy[i];
     if (nx === ox && ny === oy && !silent) return;
-    const prev = this.motion.get(i);
-    const sameStep = prev !== undefined && prev.tick === this.tick;
-    const dx = silent ? 0 : Math.fround(nx) - Math.fround(sameStep ? ox - prev.dx : ox);
-    const dy = silent ? 0 : Math.fround(ny) - Math.fround(sameStep ? oy - prev.dy : oy);
+    if (this.motionTick !== this.tick) {
+      // Every move in the log is from an earlier step, which nothing reads.
+      if (this.motionShared) this.motion = new Float64Array(Math.max(48, this.motionLen * 3));
+      this.motionShared = false;
+      this.motionLen = 0;
+      this.motionGen++;
+      this.motionTick = this.tick;
+    }
+    // An object already in the log moved earlier in this same step.
+    const sameStep = this.motionSlotGen[i] === this.motionGen;
+    const at = sameStep ? this.motionSlot[i] * 3 : this.motionLen * 3;
+    let log = this.motion;
+    const dx = silent ? 0 : Math.fround(nx) - Math.fround(sameStep ? ox - log[at + 1] : ox);
+    const dy = silent ? 0 : Math.fround(ny) - Math.fround(sameStep ? oy - log[at + 2] : oy);
     if (this.motionShared) {
-      this.motion = new Map(this.motion);
+      log = this.motion = log.slice();
       this.motionShared = false;
     }
-    this.motion.set(i, { dx, dy, tick: this.tick });
+    if (!sameStep) {
+      if (at + 3 > log.length) {
+        const grown = new Float64Array(log.length * 2);
+        grown.set(log);
+        log = this.motion = grown;
+      }
+      log[at] = i;
+      this.motionSlot[i] = this.motionLen++;
+      this.motionSlotGen[i] = this.motionGen;
+    }
+    log[at + 1] = dx;
+    log[at + 2] = dy;
   }
 
   objectRise(i: number, swapped: boolean): number {
-    const m = this.motion.get(i);
-    if (!m || m.tick !== this.tick) return 0;
-    return swapped ? m.dx : m.dy;
+    if (this.motionTick !== this.tick || this.motionSlotGen[i] !== this.motionGen) return 0;
+    const at = this.motionSlot[i] * 3;
+    return swapped ? this.motion[at + 1] : this.motion[at + 2];
   }
 
   private rebuildObject(i: number, moved = false, silent = false): void {
@@ -1841,7 +1920,16 @@ export class SimImpl implements Sim, PlayerWorld {
     this.triggers.objectTransform(i, m);
     const ox = this.objs.cx[i];
     const oy = this.objs.cy[i];
-    applyGroupTransform(this.baseObjs, this.objs, i, m, m[6], m[7], m[8]);
+    const o = this.objs;
+    // No self-spin (+0) and no scale, now and last time: only the position
+    // changes, and applyGroupMove writes just that.
+    const plain = m[6] === 0 && 1 / m[6] > 0 && m[7] === 1 && m[8] === 1;
+    if (plain && this.plainMove[i] === 1) applyGroupMove(this.baseObjs, o, i, m);
+    else {
+      applyGroupTransform(this.baseObjs, o, i, m, m[6], m[7], m[8]);
+      this.plainMove[i] = plain ? 1 : 0;
+    }
+    if (this.movedGrid?.has(i)) this.movedGrid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
     if (moved) this.recordMotion(i, ox, oy, silent);
     // The mirror follows the world, once it exists.
     if (this.reflected) reflectObject(this.objs, this.reflected, i);
@@ -2133,11 +2221,39 @@ export class SimImpl implements Sim, PlayerWorld {
     }
   }
 
-  /** Moving objects overlapping the query box, appended to a list the last query filled. */
+  /**
+   * Moving objects overlapping the query box, appended to a list the last
+   * query filled, in index order. The world's moved objects are looked up in
+   * movedGrid; the mirror, or a box too big for the grid, scans them all.
+   * Either way the same objects pass the same test, in the same order.
+   */
   private addMovedCandidates(o: ObjectSet, cand: Int32Array, n: number, qx0: number, qy0: number, qx1: number, qy1: number): number {
     const stamp = this.stamp;
     const id = this.stampId;
     const cap = cand.length;
+    if (o === this.objs) {
+      const grid = this.syncMovedGrid();
+      const hits = this.gridHits;
+      hits.length = 0;
+      if (grid.query(qx0, qy0, qx1, qy1, hits)) {
+        let m = 0;
+        for (let k = 0; k < hits.length; k++) {
+          const i = hits[k];
+          if (stamp[i] === id) continue;
+          if (o.kind[i] === K_NONE) continue;
+          if (o.x1[i] < qx0 || o.x0[i] > qx1 || o.y1[i] < qy0 || o.y0[i] > qy1) continue;
+          hits[m++] = i;
+        }
+        hits.length = m;
+        if (m > 1) hits.sort(ascending);
+        for (let k = 0; k < m; k++) {
+          const i = hits[k];
+          stamp[i] = id;
+          if (n < cap) cand[n++] = i;
+        }
+        return n;
+      }
+    }
     for (const i of this.triggers.movedObjects) {
       if (stamp[i] === id) continue;
       if (o.kind[i] === K_NONE) continue;
@@ -2146,6 +2262,26 @@ export class SimImpl implements Sim, PlayerWorld {
       if (n < cap) cand[n++] = i;
     }
     return n;
+  }
+
+  /**
+   * The grid of moved objects, with whatever has joined movedObjects since
+   * the last call filed where it stands. Objects already filed are refiled
+   * by rebuildObject as they move.
+   */
+  private syncMovedGrid(): MovedGrid {
+    let grid = this.movedGrid;
+    if (!grid) grid = this.movedGrid = new MovedGrid(this.objs.n);
+    const moved = this.triggers.movedObjects;
+    if (moved !== this.movedGridSource) {
+      const o = this.objs;
+      for (const i of moved) {
+        if (o.kind[i] === K_NONE || grid.has(i)) continue;
+        grid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
+      }
+      this.movedGridSource = moved;
+    }
+    return grid;
   }
 
   /** A group that has been toggled off stops colliding as well as drawing. */
@@ -4382,6 +4518,8 @@ export class SimImpl implements Sim, PlayerWorld {
       corridorNoSnap: this.corridorNoSnap,
       objState: this.objState,
       motion: this.motion,
+      motionLen: this.motionLen,
+      motionTick: this.motionTick,
       eventsLen: this.events.length,
       triggers: this.triggers.capture(),
       lastPlayerX: this.lastPlayerX,
@@ -4417,7 +4555,15 @@ export class SimImpl implements Sim, PlayerWorld {
     this.objState = d.objState;
     this.objStateShared = true;
     this.motion = d.motion;
+    this.motionLen = d.motionLen;
+    this.motionTick = d.motionTick;
     this.motionShared = true;
+    this.motionGen++;
+    for (let k = 0; k < this.motionLen; k++) {
+      const i = this.motion[k * 3];
+      this.motionSlot[i] = k;
+      this.motionSlotGen[i] = this.motionGen;
+    }
     this.triggers.restore(d.triggers);
     this.lastPlayerX = d.lastPlayerX;
     this.lastPlayerY = d.lastPlayerY;
@@ -4686,6 +4832,10 @@ export class SimImpl implements Sim, PlayerWorld {
     this.hashDirty = false;
     return this.hashCache;
   }
+}
+
+function ascending(a: number, b: number): number {
+  return a - b;
 }
 
 /** Whether one object is in both halves of the collision log. [postCollision :158682-158715] */

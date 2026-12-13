@@ -20,7 +20,7 @@
 // Rule citations point into data/ref/trigger-semantics.md, which in turn cites
 // line numbers in the 2.206 decompile.
 
-import type { HsvShift, Level, LevelHeader } from "../level/types";
+import type { HsvShift, Level, LevelHeader, LevelObject } from "../level/types";
 import { K_SLOPE, K_SOLID, type ObjectSet } from "../physics/collision";
 import { COLLISION_SECTION_SCALE, GAME_GROUND_Y, maxGameplayYFor, usesYSections } from "../physics/constants";
 import { OBJECT_KEY, objectFlag, parseHsv } from "../level/decode";
@@ -77,6 +77,7 @@ import {
 } from "./persistent";
 import { uiKeysOf, uiOffsetFromCentre, type UiAnchor } from "./uiLayout";
 import { flag, hsvOf, idList, int, isSpawnableTrigger, num, type TriggerIndex, type TriggerSpec } from "./spec";
+import { CowRows, type CowRowsSnapshot } from "./cowRows";
 import {
   buildKeyframePath,
   KEYFRAME_OBJECT_ID,
@@ -229,6 +230,23 @@ export function colorTriggerBlends(id: number, key17: number): boolean {
 
 /** Six floats of affine per group: a, b, c, d, tx, ty. */
 const M = 6;
+/** groupM keeps 64 groups a chunk, followDy and advMotion 1024 objects (see CowRows). */
+const GROUP_CHUNK_SHIFT = 6;
+const OBJECT_CHUNK_SHIFT = 10;
+/** The typed arrays `own` copies on write, one bit each. */
+const OWN_SPIN = 1;
+const OWN_SCALE = 2;
+const OWN_POSE = 4;
+const OWN_ALPHA = 8;
+const OWN_ENABLED = 16;
+const OWN_FIRED = 32;
+const OWN_TOUCHING = 64;
+const OWN_CONTROL = 128;
+const OWN_ALL = 255;
+/** composeBatched's memo: the nine numbers of a composition, then whether any group had moved. */
+const COMPOSE_SLOT = 10;
+/** composeBatched's id for an object in no group. */
+const NO_GROUPS_SIG = -2;
 /** A trigger has no art and no hitbox; the game treats it as one grid square. */
 const TOUCH_HALF = 15;
 /** The collision block object, and its half-size before the object's own scale. */
@@ -473,6 +491,7 @@ function defaultOptions(header: LevelHeader): LevelOptions {
 }
 
 const NO_GROUPS: ReadonlySet<number> = new Set();
+const NO_DIRTY: readonly number[] = [];
 
 /** Level key to the option it sets. Everything here is tri-state but 574. */
 const OPTION_KEYS: readonly [number, keyof LevelOptions][] = [
@@ -1052,7 +1071,7 @@ export interface TriggerSnapshot {
   areaOffsets: ReadonlyMap<number, AreaOffset>;
   areaVisuals: ReadonlyMap<number, AreaVisual>;
   areaGroups: readonly number[];
-  groupM: Float64Array;
+  groupM: CowRowsSnapshot;
   groupSpin: Float64Array;
   groupScale: Float64Array;
   poseScale: Float64Array;
@@ -1088,9 +1107,9 @@ export interface TriggerSnapshot {
   yHistory: Float32Array | null;
   yHistoryAt: number;
   yHistoryClock: number;
-  followDy: Float64Array | null;
+  followDy: CowRowsSnapshot | null;
   advFollow: AdvFollowSnapshot | null;
-  advMotion: Float64Array | null;
+  advMotion: CowRowsSnapshot | null;
   onDeath: readonly number[];
   toggleGen: number;
   seed: number;
@@ -1108,10 +1127,13 @@ export interface TriggerSnapshot {
  * shared, and the first write afterwards forks them. That is the same
  * discipline `objState` already uses in the sim, and it is what keeps a beam
  * search branch cheap — a branch that never fires a trigger never copies
- * anything.
+ * anything. Only what is written is copied: `fork` copies the small state,
+ * `own` one typed array at a time, and the big per-group and per-object
+ * tables (CowRows) the chunks that are written.
  */
 export class TriggerRuntime {
-  private groupM: Float64Array;
+  /** Each group's affine, M numbers a row (see CowRows). */
+  private readonly groupM: CowRows;
   private groupSpin: Float64Array;
   private groupScale: Float64Array;
   /** groupScale as the sprites take it in place: see scaleGroup's Only Move. */
@@ -1120,6 +1142,8 @@ export class TriggerRuntime {
   private groupEnabled: Int8Array;
   private fired: Uint8Array;
   private shared = false;
+  /** OWN_ flags of the typed arrays a snapshot still shares (see own). */
+  private arraysShared = 0;
   /**
    * The gameplay channel whose pass-by triggers fire (+728); 0 at the start
    * and after every reset. A Rotate Gameplay with key 171 switches it.
@@ -1258,11 +1282,11 @@ export class TriggerRuntime {
    * every group one has moved, a high-water mark as movedGroups is.
    * [gdp processPlayerFollowActions :427914-428015]
    */
-  private followDy: Float64Array | null = null;
+  private followDy: CowRows | null = null;
   private readonly followGroups = new Set<number>();
   private advFollow: AdvancedFollowSystem | null = null;
   /** Per-object advanced-follow push: dx, dy, extra rotation. */
-  private advMotion: Float64Array | null = null;
+  private advMotion: CowRows | null = null;
   /**
    * The running area triggers, highest key 341 first, and what they did to
    * each object this step. The offsets are built fresh each step, as the game
@@ -1330,6 +1354,27 @@ export class TriggerRuntime {
   /** The dirty groups a silent Move moved, which leaves no motion behind. */
   private silentDirty = new Set<number>();
   private allDirty = true;
+  /**
+   * Objects a restore found standing somewhere else in the snapshot, to be
+   * rebuilt without motion: see changedObjects. Taken with the dirty groups.
+   */
+  private restoreDirty: readonly number[] = NO_DIRTY;
+  /**
+   * composeBatched's memo: each object's group list by an id shared with
+   * every object listing the same groups (-1 until first asked), and per id
+   * and `turns` the batch the composition was made in and the composition.
+   * `batchId` is 0 outside a batch.
+   */
+  private readonly groupSig: Int32Array;
+  private readonly groupSigIds = new Map<string, number>();
+  private readonly groupSigLists: (readonly number[])[] = [];
+  private composeStamp = new Int32Array(0);
+  private composeMemo = new Float64Array(0);
+  private batchId = 0;
+  private batchCounter = 0;
+  /** Scratch for changedObjects: the call that last listed each object. */
+  private readonly changedSeen: Int32Array;
+  private changedGen = 0;
   /**
    * Which objects a group toggle has switched off, derived from groupEnabled
    * rather than stored: it is read once per collision candidate, so it has to
@@ -1410,7 +1455,7 @@ export class TriggerRuntime {
     opts: TriggerOptions = {},
   ) {
     const g = index.groupCount;
-    this.groupM = new Float64Array(g * M);
+    this.groupM = new CowRows(g, M, GROUP_CHUNK_SHIFT);
     this.groupSpin = new Float64Array(g);
     this.groupScale = new Float64Array(g * 2);
     this.poseScale = new Float64Array(g * 2);
@@ -1434,7 +1479,7 @@ export class TriggerRuntime {
     if (index.hasPlayerFollow) this.yHistory = new Float32Array(Y_HISTORY_SLOTS);
     for (const spec of index.byObject.values()) {
       if (spec.id !== 1814) continue;
-      this.followDy = new Float64Array(level.objects.length);
+      this.followDy = new CowRows(level.objects.length, 1, OBJECT_CHUNK_SHIFT);
       break;
     }
     for (const spec of index.byObject.values()) {
@@ -1449,7 +1494,7 @@ export class TriggerRuntime {
       if (spec.id !== 3016 && spec.id !== 3660 && spec.id !== 3661) continue;
       if (!this.areaRand) this.areaRand = areaRandom(level.objects.length);
       if (!this.advFollow) this.advFollow = new AdvancedFollowSystem();
-      if (!this.advMotion) this.advMotion = new Float64Array(level.objects.length * 3);
+      if (!this.advMotion) this.advMotion = new CowRows(level.objects.length, 3, OBJECT_CHUNK_SHIFT);
       break;
     }
     this.colors = ColorTable.resolve(level.header, { player1: opts.player1, player2: opts.player2 });
@@ -1482,6 +1527,10 @@ export class TriggerRuntime {
     this.channelReversed = new Uint8Array(index.channels.length);
     this.activeSlot = index.channelSlot.get(0) ?? -1;
     this.disabledMask = new Uint8Array(level.objects.length);
+    this.movedMark = new Uint8Array(level.objects.length);
+    this.changedSeen = new Int32Array(level.objects.length);
+    this.groupSig = new Int32Array(level.objects.length).fill(-1);
+    this.movedGroupFlag = new Uint8Array(index.groupCount);
     this.buildCollisionIndex();
     this.touching = new Uint8Array(this.collisionPairs.length);
     this.resetGroups();
@@ -1536,12 +1585,14 @@ export class TriggerRuntime {
   private resetGroups(): void {
     const g = this.index.groupCount;
     for (let i = 0; i < g; i++) {
-      this.groupM[i * M] = 1;
-      this.groupM[i * M + 1] = 0;
-      this.groupM[i * M + 2] = 0;
-      this.groupM[i * M + 3] = 1;
-      this.groupM[i * M + 4] = 0;
-      this.groupM[i * M + 5] = 0;
+      const gm = this.groupM.write(i);
+      const at = this.groupM.at(i);
+      gm[at] = 1;
+      gm[at + 1] = 0;
+      gm[at + 2] = 0;
+      gm[at + 3] = 1;
+      gm[at + 4] = 0;
+      gm[at + 5] = 0;
       this.groupScale[i * 2] = 1;
       this.groupScale[i * 2 + 1] = 1;
       this.poseScale[i * 2] = 1;
@@ -1553,17 +1604,14 @@ export class TriggerRuntime {
 
   // --- copy on write ---------------------------------------------------------
 
+  /**
+   * Copies the state a snapshot shares before it is written. The group and
+   * object tables are not copied here: groupM, followDy and advMotion copy
+   * the chunks they write (CowRows), and the other typed arrays are copied
+   * one at a time by `own`, at the places that write them.
+   */
   private fork(): void {
     if (!this.shared) return;
-    this.groupM = this.groupM.slice();
-    this.groupSpin = this.groupSpin.slice();
-    this.groupScale = this.groupScale.slice();
-    this.poseScale = this.poseScale.slice();
-    this.groupAlpha = this.groupAlpha.slice();
-    this.groupEnabled = this.groupEnabled.slice();
-    this.fired = this.fired.slice();
-    this.touching = this.touching.slice();
-    this.collisionControl = this.collisionControl.slice();
     this.commands = this.commands.map((c) => ({ ...c }));
     this.spawns = this.spawns.map((s) => ({ ...s }));
     this.items = new Map(this.items);
@@ -1575,8 +1623,6 @@ export class TriggerRuntime {
     this.countListeners = this.countListeners.map((l) => ({ ...l }));
     this.eventStamps = new Map(this.eventStamps);
     if (this.yHistory) this.yHistory = this.yHistory.slice();
-    if (this.followDy) this.followDy = this.followDy.slice();
-    if (this.advMotion) this.advMotion = this.advMotion.slice();
     if (this.advFollow) {
       const snap = this.advFollow.capture();
       this.advFollow = new AdvancedFollowSystem();
@@ -1587,15 +1633,48 @@ export class TriggerRuntime {
     this.shared = false;
   }
 
+  /** Copies typed array `bit` (an OWN_ flag) if a snapshot still shares it, before it is written. */
+  private own(bit: number): void {
+    if ((this.arraysShared & bit) === 0) return;
+    this.arraysShared &= ~bit;
+    switch (bit) {
+      case OWN_SPIN:
+        this.groupSpin = this.groupSpin.slice();
+        break;
+      case OWN_SCALE:
+        this.groupScale = this.groupScale.slice();
+        break;
+      case OWN_POSE:
+        this.poseScale = this.poseScale.slice();
+        break;
+      case OWN_ALPHA:
+        this.groupAlpha = this.groupAlpha.slice();
+        break;
+      case OWN_ENABLED:
+        this.groupEnabled = this.groupEnabled.slice();
+        break;
+      case OWN_FIRED:
+        this.fired = this.fired.slice();
+        break;
+      case OWN_TOUCHING:
+        this.touching = this.touching.slice();
+        break;
+      case OWN_CONTROL:
+        this.collisionControl = this.collisionControl.slice();
+        break;
+    }
+  }
+
   capture(): TriggerSnapshot {
     this.shared = true;
+    this.arraysShared = OWN_ALL;
     this.channelsShared = true;
     return {
       areas: this.areas,
       areaOffsets: this.areaOffsets,
       areaVisuals: this.areaVisuals,
       areaGroups: this.areaGroups,
-      groupM: this.groupM,
+      groupM: this.groupM.capture(),
       groupSpin: this.groupSpin,
       groupScale: this.groupScale,
       poseScale: this.poseScale,
@@ -1631,9 +1710,9 @@ export class TriggerRuntime {
       yHistory: this.yHistory,
       yHistoryAt: this.yHistoryAt,
       yHistoryClock: this.yHistoryClock,
-      followDy: this.followDy,
+      followDy: this.followDy ? this.followDy.capture() : null,
       advFollow: this.advFollow ? this.advFollow.capture() : null,
-      advMotion: this.advMotion,
+      advMotion: this.advMotion ? this.advMotion.capture() : null,
       onDeath: this.onDeath,
       toggleGen: this.toggleGen,
       seed: this.rng.seed,
@@ -1655,19 +1734,26 @@ export class TriggerRuntime {
   }
 
   restore(s: TriggerSnapshot): void {
-    // The transform arrays are forked as a set, so one reference comparison
-    // says whether anything moved between here and the snapshot. A beam-search
-    // branch that only pressed a button rebuilds no geometry at all.
+    // Each transform table is shared with a snapshot until it is written, so
+    // reference comparisons say whether anything moved between here and the
+    // snapshot. A beam-search branch that only pressed a button rebuilds no
+    // geometry at all.
     const moved =
-      this.groupM !== s.groupM ||
-      this.followDy !== s.followDy ||
-      this.advMotion !== s.advMotion ||
+      this.groupM.current !== s.groupM ||
+      this.groupSpin !== s.groupSpin ||
+      this.groupScale !== s.groupScale ||
+      (this.followDy ? this.followDy.current : null) !== s.followDy ||
+      (this.advMotion ? this.advMotion.current : null) !== s.advMotion ||
       this.areaOffsets !== s.areaOffsets;
+    // Only the moved objects whose transform differs between here and the
+    // snapshot need their geometry again (see changedObjects); worked out
+    // before the snapshot's state replaces this one.
+    const changed = moved && !this.allDirty ? this.changedObjects(s) : null;
     this.areas = s.areas as AreaInstance[];
     this.areaOffsets = s.areaOffsets;
     this.areaVisuals = s.areaVisuals;
     this.areaGroups = s.areaGroups;
-    this.groupM = s.groupM;
+    this.groupM.restore(s.groupM);
     this.groupSpin = s.groupSpin;
     this.groupScale = s.groupScale;
     this.poseScale = s.poseScale;
@@ -1677,6 +1763,7 @@ export class TriggerRuntime {
     this.touching = s.touching;
     this.collisionControl = s.collisionControl;
     this.shared = true;
+    this.arraysShared = OWN_ALL;
     this.activeChannel = s.activeChannel;
     this.channelAt = s.channelAt;
     this.channelReversed = s.channelReversed;
@@ -1705,7 +1792,7 @@ export class TriggerRuntime {
     this.yHistory = s.yHistory;
     this.yHistoryAt = s.yHistoryAt;
     this.yHistoryClock = s.yHistoryClock;
-    this.followDy = s.followDy;
+    if (this.followDy && s.followDy) this.followDy.restore(s.followDy);
     if (s.advFollow) {
       if (!this.advFollow) this.advFollow = new AdvancedFollowSystem();
       this.advFollow.restore(s.advFollow);
@@ -1720,8 +1807,11 @@ export class TriggerRuntime {
         }),
       );
     }
-    this.advMotion = s.advMotion;
-    if (s.advMotion && !this.advMotion) this.advMotion = s.advMotion.slice();
+    if (!s.advMotion) this.advMotion = null;
+    else {
+      if (!this.advMotion) this.advMotion = new CowRows(this.level.objects.length, 3, OBJECT_CHUNK_SHIFT);
+      this.advMotion.restore(s.advMotion);
+    }
     this.onDeath = s.onDeath;
     // The other requests are taken within the step or the level spawn that
     // made them, so no snapshot holds one; a step that ended in a death
@@ -1759,10 +1849,104 @@ export class TriggerRuntime {
     if (s.colors) this.colors.restore(s.colors);
     if (this.events.length > s.eventsLen) this.events.length = s.eventsLen;
     if (moved) {
-      this.allDirty = true;
+      if (changed) this.restoreDirty = changed;
+      else this.allDirty = true;
       this.dirty.clear();
       this.silentDirty.clear();
     }
+  }
+
+  /**
+   * The moved objects whose transform (objectTransform) differs between the
+   * state now and snapshot `s`, plus the members of the groups still waiting
+   * to be rebuilt: the objects a restore has to rebuild. Every other moved
+   * object already stands where `s` puts it, since every change to what
+   * objectTransform reads marks a group the object is in dirty, so rebuilding
+   * it again would write the same numbers. Values are compared with Object.is,
+   * so a zero changing sign counts as a change.
+   */
+  private changedObjects(s: TriggerSnapshot): number[] {
+    const moved = this.movedObjects;
+    const mark = this.movedMark;
+    const out: number[] = [];
+    const seen = this.changedSeen;
+    const gen = ++this.changedGen;
+    const add = (i: number): void => {
+      if (mark[i] === 0 || seen[i] === gen) return;
+      seen[i] = gen;
+      out.push(i);
+    };
+    const addGroup = (g: number): void => {
+      for (const i of this.index.groups.get(g) ?? []) add(i);
+    };
+    for (const g of this.dirty) addGroup(g);
+    if (this.groupM.current !== s.groupM || this.groupSpin !== s.groupSpin || this.groupScale !== s.groupScale) {
+      const gm = this.groupM;
+      const sameM = gm.current === s.groupM;
+      const per = gm.rowsPerChunk;
+      for (const g of this.movedList) {
+        const am = gm.read(g);
+        const bm = sameM ? am : s.groupM[Math.floor(g / per)];
+        const at = gm.at(g);
+        if (
+          !Object.is(am[at], bm[at]) ||
+          !Object.is(am[at + 1], bm[at + 1]) ||
+          !Object.is(am[at + 2], bm[at + 2]) ||
+          !Object.is(am[at + 3], bm[at + 3]) ||
+          !Object.is(am[at + 4], bm[at + 4]) ||
+          !Object.is(am[at + 5], bm[at + 5]) ||
+          !Object.is(this.groupSpin[g], s.groupSpin[g]) ||
+          !Object.is(this.groupScale[g * 2], s.groupScale[g * 2]) ||
+          !Object.is(this.groupScale[g * 2 + 1], s.groupScale[g * 2 + 1])
+        ) {
+          addGroup(g);
+        }
+      }
+    }
+    const fd = this.followDy;
+    if ((fd ? fd.current : null) !== s.followDy) {
+      // Only the chunks the two do not share can differ.
+      const b = s.followDy;
+      const per = fd ? fd.rowsPerChunk : 1;
+      for (const i of moved) {
+        const c = Math.floor(i / per);
+        const ca = fd ? fd.current[c] : null;
+        const cb = b ? b[c] : null;
+        if (ca === cb) continue;
+        const at = fd ? fd.at(i) : 0;
+        if (!Object.is(ca ? ca[at] : 0, cb ? cb[at] : 0)) add(i);
+      }
+    }
+    const am = this.advMotion;
+    if ((am ? am.current : null) !== s.advMotion) {
+      const b = s.advMotion;
+      const per = am ? am.rowsPerChunk : 1;
+      for (const i of moved) {
+        const c = Math.floor(i / per);
+        const ca = am ? am.current[c] : null;
+        const cb = b ? b[c] : null;
+        if (ca === cb) continue;
+        const at = am ? am.at(i) : 0;
+        if (
+          !Object.is(ca ? ca[at] : 0, cb ? cb[at] : 0) ||
+          !Object.is(ca ? ca[at + 1] : 0, cb ? cb[at + 1] : 0) ||
+          !Object.is(ca ? ca[at + 2] : 0, cb ? cb[at + 2] : 0)
+        ) {
+          add(i);
+        }
+      }
+    }
+    if (this.areaOffsets !== s.areaOffsets) {
+      const a = this.areaOffsets;
+      const b = s.areaOffsets;
+      for (const [i, x] of a) {
+        const y = b.get(i);
+        if (y === x) continue;
+        if (!y || !Object.is(x[0], y[0]) || !Object.is(x[1], y[1]) || !Object.is(x[2], y[2]) || !Object.is(x[3], y[3]) || !Object.is(x[4], y[4])) add(i);
+      }
+      for (const i of b.keys()) if (!a.has(i)) add(i);
+    }
+    return out;
   }
 
   // --- group state -----------------------------------------------------------
@@ -1770,13 +1954,14 @@ export class TriggerRuntime {
   /** The affine a group's objects are carried by, as six numbers. */
   groupTransform(group: number, out: Float64Array): boolean {
     if (group < 0 || group >= this.index.groupCount) return false;
-    const at = group * M;
-    out[0] = this.groupM[at];
-    out[1] = this.groupM[at + 1];
-    out[2] = this.groupM[at + 2];
-    out[3] = this.groupM[at + 3];
-    out[4] = this.groupM[at + 4];
-    out[5] = this.groupM[at + 5];
+    const gm = this.groupM.read(group);
+    const at = this.groupM.at(group);
+    out[0] = gm[at];
+    out[1] = gm[at + 1];
+    out[2] = gm[at + 2];
+    out[3] = gm[at + 3];
+    out[4] = gm[at + 4];
+    out[5] = gm[at + 5];
     return true;
   }
 
@@ -1841,11 +2026,17 @@ export class TriggerRuntime {
   }
 
   /** Groups whose transform has moved since the last time geometry was rebuilt. */
-  takeDirty(): { all: boolean; groups: Iterable<number>; silent: ReadonlySet<number> } {
-    const out = { all: this.allDirty, groups: [...this.dirty], silent: this.silentDirty.size > 0 ? new Set(this.silentDirty) : NO_GROUPS };
+  takeDirty(): { all: boolean; groups: Iterable<number>; silent: ReadonlySet<number>; objects: readonly number[] } {
+    const out = {
+      all: this.allDirty,
+      groups: this.dirty.size > 0 ? [...this.dirty] : NO_DIRTY,
+      silent: this.silentDirty.size > 0 ? new Set(this.silentDirty) : NO_GROUPS,
+      objects: this.restoreDirty,
+    };
     this.allDirty = false;
     this.dirty.clear();
     this.silentDirty.clear();
+    this.restoreDirty = NO_DIRTY;
     return out;
   }
 
@@ -1879,8 +2070,12 @@ export class TriggerRuntime {
    * handful have moved so far.
    */
   private readonly movedGroups = new Set<number>();
+  /** movedGroups as one byte a group id, for objectTransform's inner loop. */
+  private readonly movedGroupFlag: Uint8Array;
   private movedList: Int32Array = new Int32Array(0);
   private activeMoving: Int32Array = new Int32Array(0);
+  /** movedObjects as one byte an object. */
+  private readonly movedMark: Uint8Array;
   private activeMovingStale = false;
 
   /** Objects the collision broadphase has to offer on top of the spatial hash. */
@@ -1892,6 +2087,7 @@ export class TriggerRuntime {
       }
       this.activeMoving = Int32Array.from([...seen].sort((a, b) => a - b));
       this.movedList = Int32Array.from([...this.movedGroups].sort((a, b) => a - b));
+      for (const i of this.activeMoving) this.movedMark[i] = 1;
       this.activeMovingStale = false;
     }
     return this.activeMoving;
@@ -1901,8 +2097,14 @@ export class TriggerRuntime {
     this.motion = true;
     if (!this.movedGroups.has(group)) {
       this.movedGroups.add(group);
+      if (group >= 0 && group < this.movedGroupFlag.length) this.movedGroupFlag[group] = 1;
       this.activeMovingStale = true;
     }
+  }
+
+  /** movedGroups.has(group). */
+  private groupMoved(group: number): boolean {
+    return group >= 0 && group < this.movedGroupFlag.length ? this.movedGroupFlag[group] === 1 : this.movedGroups.has(group);
   }
 
   // --- the tick --------------------------------------------------------------
@@ -2776,6 +2978,7 @@ export class TriggerRuntime {
       }
       case "alpha": {
         const a = c.fromAlpha + (c.toAlpha - c.fromAlpha) * f;
+        this.own(OWN_ALPHA);
         this.groupAlpha[c.group] = a;
         break;
       }
@@ -3022,7 +3225,8 @@ export class TriggerRuntime {
           this.fork();
           moved = true;
         }
-        (this.followDy as Float64Array)[i] += step;
+        const fd = this.followDy as CowRows;
+        fd.write(i)[fd.at(i)] += step;
       }
       if (!moved) continue;
       this.followGroups.add(group);
@@ -3067,9 +3271,10 @@ export class TriggerRuntime {
   private translateGroup(group: number, dx: number, dy: number, silent = false): void {
     if (group <= 0 || group >= this.index.groupCount) return;
     this.fork();
-    const at = group * M;
-    this.groupM[at + 4] += dx;
-    this.groupM[at + 5] += dy;
+    const gm = this.groupM.write(group);
+    const at = this.groupM.at(group);
+    gm[at + 4] += dx;
+    gm[at + 5] += dy;
     this.noteMoved(group);
     this.markDirty(group);
     if (silent) this.silentDirty.add(group);
@@ -3086,26 +3291,30 @@ export class TriggerRuntime {
     if (group <= 0 || group >= this.index.groupCount) return;
     this.fork();
     this.noteMoved(group);
-    if (!lockRotation) this.groupSpin[group] += degrees;
+    if (!lockRotation) {
+      this.own(OWN_SPIN);
+      this.groupSpin[group] += degrees;
+    }
     const pivot = this.mainObject(centre);
     if (pivot >= 0) {
       const o = this.pivotAt(pivot);
       const rad = (-degrees * Math.PI) / 180; // clockwise positive, like key 6
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
-      const at = group * M;
-      const a = this.groupM[at];
-      const b = this.groupM[at + 1];
-      const c = this.groupM[at + 2];
-      const d = this.groupM[at + 3];
-      const tx = this.groupM[at + 4] - o.x;
-      const ty = this.groupM[at + 5] - o.y;
-      this.groupM[at] = a * cos - b * sin;
-      this.groupM[at + 1] = a * sin + b * cos;
-      this.groupM[at + 2] = c * cos - d * sin;
-      this.groupM[at + 3] = c * sin + d * cos;
-      this.groupM[at + 4] = o.x + tx * cos - ty * sin;
-      this.groupM[at + 5] = o.y + tx * sin + ty * cos;
+      const gm = this.groupM.write(group);
+      const at = this.groupM.at(group);
+      const a = gm[at];
+      const b = gm[at + 1];
+      const c = gm[at + 2];
+      const d = gm[at + 3];
+      const tx = gm[at + 4] - o.x;
+      const ty = gm[at + 5] - o.y;
+      gm[at] = a * cos - b * sin;
+      gm[at + 1] = a * sin + b * cos;
+      gm[at + 2] = c * cos - d * sin;
+      gm[at + 3] = c * sin + d * cos;
+      gm[at + 4] = o.x + tx * cos - ty * sin;
+      gm[at + 5] = o.y + tx * sin + ty * cos;
     }
     this.markDirty(group);
   }
@@ -3130,6 +3339,7 @@ export class TriggerRuntime {
     }
     this.fork();
     this.noteMoved(group);
+    this.own(OWN_SCALE);
     this.groupScale[group * 2] *= sx;
     this.groupScale[group * 2 + 1] *= sy;
     const pivot = this.mainObject(centre);
@@ -3138,20 +3348,122 @@ export class TriggerRuntime {
     // hitboxes read, is left as it was. [gdp processTransformActions
     //  :440482 (`else if ( !v94 && !v30 )`)]
     if (!(onlyMove && pivot < 0)) {
+      this.own(OWN_POSE);
       this.poseScale[group * 2] *= sx;
       this.poseScale[group * 2 + 1] *= sy;
     }
     if (pivot >= 0) {
       const o = this.pivotAt(pivot);
-      const at = group * M;
-      this.groupM[at] *= sx;
-      this.groupM[at + 1] *= sy;
-      this.groupM[at + 2] *= sx;
-      this.groupM[at + 3] *= sy;
-      this.groupM[at + 4] = o.x + (this.groupM[at + 4] - o.x) * sx;
-      this.groupM[at + 5] = o.y + (this.groupM[at + 5] - o.y) * sy;
+      const gm = this.groupM.write(group);
+      const at = this.groupM.at(group);
+      gm[at] *= sx;
+      gm[at + 1] *= sy;
+      gm[at + 2] *= sx;
+      gm[at + 3] *= sy;
+      gm[at + 4] = o.x + (gm[at + 4] - o.x) * sx;
+      gm[at + 5] = o.y + (gm[at + 5] - o.y) * sy;
     }
     this.markDirty(group);
+  }
+
+  /**
+   * The affine, self-spin and scales of an object's moving groups, composed
+   * in the order the object lists them, into `out` (which starts as the
+   * identity); false when none of them has moved. `turns` is whether the
+   * object takes the groups' spin (see fixedAngle).
+   */
+  private composeGroups(groups: readonly number[], turns: boolean, out: Float64Array): boolean {
+    let any = false;
+    for (const g of groups) {
+      if (!this.groupMoved(g)) continue;
+      any = true;
+      const gm = this.groupM.read(g);
+      const at = this.groupM.at(g);
+      const ga = gm[at];
+      const gb = gm[at + 1];
+      const gc = gm[at + 2];
+      const gd = gm[at + 3];
+      const gtx = gm[at + 4];
+      const gty = gm[at + 5];
+      const a = ga * out[0] + gc * out[1];
+      const b = gb * out[0] + gd * out[1];
+      const c = ga * out[2] + gc * out[3];
+      const d = gb * out[2] + gd * out[3];
+      const tx = ga * out[4] + gc * out[5] + gtx;
+      const ty = gb * out[4] + gd * out[5] + gty;
+      out[0] = a;
+      out[1] = b;
+      out[2] = c;
+      out[3] = d;
+      out[4] = tx;
+      out[5] = ty;
+      if (turns) out[6] += this.groupSpin[g];
+      out[7] *= this.groupScale[g * 2];
+      out[8] *= this.groupScale[g * 2 + 1];
+    }
+    return any;
+  }
+
+  /**
+   * composeGroups while the sim rebuilds its geometry (beginTransformBatch):
+   * every object with the same groups in the same order, and the same
+   * `turns`, composes to the same numbers, and nothing that goes into them
+   * can change until the batch ends, so each such list is composed once a
+   * batch and copied after that.
+   */
+  private composeBatched(sig: number, turns: boolean, out: Float64Array): boolean {
+    const slot = sig * 2 + (turns ? 1 : 0);
+    if (slot >= this.composeStamp.length) {
+      const stamp = new Int32Array(Math.max(64, (slot + 1) * 2));
+      stamp.set(this.composeStamp);
+      this.composeStamp = stamp;
+      const memo = new Float64Array(stamp.length * COMPOSE_SLOT);
+      memo.set(this.composeMemo);
+      this.composeMemo = memo;
+    }
+    const memo = this.composeMemo;
+    const at = slot * COMPOSE_SLOT;
+    if (this.composeStamp[slot] !== this.batchId) {
+      // The same arithmetic composeGroups does for any of them, on the list
+      // the first object with these groups had.
+      const any = this.composeGroups(this.groupSigLists[sig], turns, out);
+      for (let k = 0; k < 9; k++) memo[at + k] = out[k];
+      memo[at + 9] = any ? 1 : 0;
+      this.composeStamp[slot] = this.batchId;
+      return any;
+    }
+    for (let k = 0; k < 9; k++) out[k] = memo[at + k];
+    return memo[at + 9] === 1;
+  }
+
+  /** The id of object `i`'s list of groups for composeBatched, or NO_GROUPS_SIG for an object in none. */
+  private sigOf(i: number): number {
+    const groups = this.level.objects[i].groups;
+    let id = NO_GROUPS_SIG;
+    if (groups.length > 0) {
+      const key = groups.join(",");
+      const known = this.groupSigIds.get(key);
+      if (known === undefined) {
+        id = this.groupSigLists.length;
+        this.groupSigIds.set(key, id);
+        this.groupSigLists.push(groups);
+      } else id = known;
+    }
+    this.groupSig[i] = id;
+    return id;
+  }
+
+  /**
+   * The sim is about to rebuild geometry and will change nothing that
+   * objectTransform reads until endTransformBatch: see composeBatched.
+   */
+  beginTransformBatch(): void {
+    this.batchCounter++;
+    this.batchId = this.batchCounter;
+  }
+
+  endTransformBatch(): void {
+    this.batchId = 0;
   }
 
   /**
@@ -3178,46 +3490,30 @@ export class TriggerRuntime {
     out[6] = 0;
     out[7] = 1;
     out[8] = 1;
-    const o = this.level.objects[objectIndex];
-    if (!o || o.groups.length === 0 || !this.motion) return false;
-    const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
-    let any = false;
-    for (const g of o.groups) {
-      if (!this.movedGroups.has(g)) continue;
-      any = true;
-      const at = g * M;
-      const ga = this.groupM[at];
-      const gb = this.groupM[at + 1];
-      const gc = this.groupM[at + 2];
-      const gd = this.groupM[at + 3];
-      const gtx = this.groupM[at + 4];
-      const gty = this.groupM[at + 5];
-      const a = ga * out[0] + gc * out[1];
-      const b = gb * out[0] + gd * out[1];
-      const c = ga * out[2] + gc * out[3];
-      const d = gb * out[2] + gd * out[3];
-      const tx = ga * out[4] + gc * out[5] + gtx;
-      const ty = gb * out[4] + gd * out[5] + gty;
-      out[0] = a;
-      out[1] = b;
-      out[2] = c;
-      out[3] = d;
-      out[4] = tx;
-      out[5] = ty;
-      if (turns) out[6] += this.groupSpin[g];
-      out[7] *= this.groupScale[g * 2];
-      out[8] *= this.groupScale[g * 2 + 1];
+    if (!this.motion) return false;
+    let sig = -1;
+    let o: LevelObject | undefined;
+    if (this.batchId !== 0 && objectIndex >= 0 && objectIndex < this.groupSig.length) {
+      sig = this.groupSig[objectIndex];
+      if (sig === -1) sig = this.sigOf(objectIndex);
+      if (sig === NO_GROUPS_SIG) return false;
+    } else {
+      o = this.level.objects[objectIndex];
+      if (!o || o.groups.length === 0) return false;
     }
-    const lift = this.followDy === null ? 0 : this.followDy[objectIndex];
+    const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
+    let any = o ? this.composeGroups(o.groups, turns, out) : this.composeBatched(sig, turns, out);
+    const lift = this.followDy === null ? 0 : this.followDy.get(objectIndex);
     if (lift !== 0) {
       out[5] += lift;
       any = true;
     }
     if (this.advMotion) {
-      const mot = objectIndex * 3;
-      const ax = this.advMotion[mot];
-      const ay = this.advMotion[mot + 1];
-      const ar = this.advMotion[mot + 2];
+      const motion = this.advMotion.read(objectIndex);
+      const mot = this.advMotion.at(objectIndex);
+      const ax = motion[mot];
+      const ay = motion[mot + 1];
+      const ar = motion[mot + 2];
       if (ax !== 0 || ay !== 0 || ar !== 0) {
         out[4] += ax;
         out[5] += ay;
@@ -3241,14 +3537,15 @@ export class TriggerRuntime {
       // whole affine, and the object about that point only scaled.
       // [gdp processRotationActions :440000-440004 (the move, either way),
       //  :440008-440016 (addRotation, only with +728)]
-      const px = out[0] * o.x + out[2] * o.y + out[4];
-      const py = out[1] * o.x + out[3] * o.y + out[5];
+      const at = o ?? this.level.objects[objectIndex];
+      const px = out[0] * at.x + out[2] * at.y + out[4];
+      const py = out[1] * at.x + out[3] * at.y + out[5];
       out[0] = out[7];
       out[1] = 0;
       out[2] = 0;
       out[3] = out[8];
-      out[4] = px - out[7] * o.x;
-      out[5] = py - out[8] * o.y;
+      out[4] = px - out[7] * at.x;
+      out[5] = py - out[8] * at.y;
     }
     return any;
   }
@@ -3392,6 +3689,7 @@ export class TriggerRuntime {
     const slot = this.firedSlot[spec.index];
     if (slot < 0) return;
     this.fork();
+    this.own(OWN_FIRED);
     this.fired[slot] |= spec.sharedPlayer ? 1 : player === 1 ? 1 : 2;
   }
 
@@ -3491,6 +3789,7 @@ export class TriggerRuntime {
       const now = this.pairOverlaps(this.collisionPairs[i]) ? 1 : 0;
       if (now === this.touching[i]) continue;
       this.fork();
+      this.own(OWN_TOUCHING);
       this.touching[i] = now;
       for (let ti = 0; ti < this.collisionTriggers.length; ti++) {
         if (this.collisionControl[ti] !== 0) continue;
@@ -3614,7 +3913,10 @@ export class TriggerRuntime {
         this.fork();
         for (const index of this.index.groups.get(this.grp(spec.target)) ?? []) {
           const slot = this.firedSlot[index];
-          if (slot >= 0) this.fired[slot] = 0;
+          if (slot >= 0) {
+            this.own(OWN_FIRED);
+            this.fired[slot] = 0;
+          }
         }
         return;
       }
@@ -4338,6 +4640,7 @@ export class TriggerRuntime {
     this.fork();
     const to = flag(spec, 36) ? num(spec, 35, 1) : num(spec, 35, 1);
     if (spec.duration <= 0) {
+      this.own(OWN_ALPHA);
       this.groupAlpha[group] = to;
       return;
     }
@@ -4462,6 +4765,7 @@ export class TriggerRuntime {
       const t = this.collisionTriggers[i].spec;
       const hit = byControl ? t.controlId === spec.target : members.has(t.index);
       if (!hit) continue;
+      this.own(OWN_CONTROL);
       if (mode === 0) this.collisionControl[i] = 2;
       else if (mode === 1) {
         if (this.collisionControl[i] !== 2) this.collisionControl[i] = 1;
@@ -4777,12 +5081,13 @@ export class TriggerRuntime {
   }
 
   private applyAdvMotion(objectIndex: number, dx: number, dy: number, drot: number): void {
-    if (!this.advMotion) this.advMotion = new Float64Array(this.level.objects.length * 3);
+    if (!this.advMotion) this.advMotion = new CowRows(this.level.objects.length, 3, OBJECT_CHUNK_SHIFT);
     this.fork();
-    const at = objectIndex * 3;
-    this.advMotion[at] += dx;
-    this.advMotion[at + 1] += dy;
-    this.advMotion[at + 2] += drot;
+    const mot = this.advMotion.write(objectIndex);
+    const at = this.advMotion.at(objectIndex);
+    mot[at] += dx;
+    mot[at + 1] += dy;
+    mot[at + 2] += drot;
     this.motion = true;
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.noteMoved(g);
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.markDirty(g);
@@ -5415,6 +5720,7 @@ export class TriggerRuntime {
     const want = enable ? 1 : 0;
     if (this.groupEnabled[group] === want) return;
     this.fork();
+    this.own(OWN_ENABLED);
     this.groupEnabled[group] = want;
     this.toggleGen++;
     this.markDirty(group);
@@ -5872,10 +6178,11 @@ export class TriggerRuntime {
       // that moved down a branch this one abandoned must not still count.
       if (this.activeMovingStale) void this.movedObjects;
       for (const g of this.movedList) {
-        const at = g * M;
-        const tx = this.groupM[at + 4];
-        const ty = this.groupM[at + 5];
-        if (tx === 0 && ty === 0 && this.groupM[at] === 1 && this.groupM[at + 3] === 1) continue;
+        const gm = this.groupM.read(g);
+        const at = this.groupM.at(g);
+        const tx = gm[at + 4];
+        const ty = gm[at + 5];
+        if (tx === 0 && ty === 0 && gm[at] === 1 && gm[at + 3] === 1) continue;
         h = Math.imul(h ^ g, 0x01000193);
         h = Math.imul(h ^ (tx * 4), 0x01000193);
         h = Math.imul(h ^ (ty * 4), 0x01000193);
@@ -5897,16 +6204,20 @@ export class TriggerRuntime {
       const dy = this.followDy;
       for (const g of [...this.followGroups].sort((a, b) => a - b)) {
         for (const i of this.index.groups.get(g) ?? []) {
-          if (dy[i] !== 0) h = Math.imul(h ^ i ^ (dy[i] * 4), 0x01000193);
+          const v = dy.get(i);
+          if (v !== 0) h = Math.imul(h ^ i ^ (v * 4), 0x01000193);
         }
       }
     }
     if (this.advFollow) h = Math.imul(h ^ this.advFollow.hash(), 0x01000193);
     if (this.advMotion) {
-      for (let i = 0; i < this.advMotion.length; i += 3) {
-        const dx = this.advMotion[i];
-        const dy = this.advMotion[i + 1];
-        if (dx !== 0 || dy !== 0) h = Math.imul(h ^ (i / 3) ^ (dx * 4) ^ (dy * 4), 0x01000193);
+      const am = this.advMotion;
+      for (let r = 0; r < am.rows; r++) {
+        const motion = am.read(r);
+        const at = am.at(r);
+        const dx = motion[at];
+        const dy = motion[at + 1];
+        if (dx !== 0 || dy !== 0) h = Math.imul(h ^ r ^ (dx * 4) ^ (dy * 4), 0x01000193);
       }
     }
     // The running areas, and where they have pushed things this step.
