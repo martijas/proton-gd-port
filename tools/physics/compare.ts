@@ -13,7 +13,8 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { join } from "node:path";
 import { parseLevel } from "../../src/level/decode";
 import type { PlayerInput, PlayerState } from "../../src/physics/types";
-import { makeSim, projectPath } from "../../test/helpers";
+import type { Level } from "../../src/level/types";
+import { loadBotLevel, makeSim, projectPath } from "../../test/helpers";
 import type { CaseInput, PhysicsCase } from "./cases";
 import { MODES } from "./cases";
 
@@ -69,8 +70,8 @@ function angleDiff(a: number, b: number): number {
   return Math.abs(d);
 }
 
-export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 0.001): Drift {
-  const sim = makeSim(parseLevel(c.level));
+export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 0.001, level?: Level): Drift {
+  const sim = makeSim(level ?? parseLevel(c.level));
   const inputs = inputsByTick(c.inputs, game.rows.length, offset);
   const drift: Drift = {
     name: c.name,
@@ -118,7 +119,7 @@ function newestRun(): string {
   return runs[0];
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const runId = arg("run") ?? newestRun();
   const offset = Number(arg("offset") ?? 0);
   const tol = Number(arg("tol") ?? 0.001);
@@ -133,7 +134,10 @@ function main(): void {
     const c = byName.get(entry.name);
     if (!c) continue;
     const game = JSON.parse(readFileSync(join(dir, entry.file), "utf8")) as GameResult;
-    results.push(compareCase(c, game, offset, tol));
+    // A real level loads as the autoplayer loads it (its object capacity
+    // and the rest), so the comparison plays the level the bot played.
+    const level = c.levelId !== undefined ? await loadBotLevel(c.levelId) : undefined;
+    results.push(compareCase(c, game, offset, tol, level));
   }
   writeFileSync(join(dir, "compare.json"), JSON.stringify({ runId, offset, tol, results }, null, 1));
 
@@ -152,4 +156,4 @@ function main(): void {
   }
 }
 
-if (process.argv[1]?.endsWith("compare.ts")) main();
+if (process.argv[1]?.endsWith("compare.ts")) void main();

@@ -15,7 +15,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync,
 import { execFileSync, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { SUITES } from "./cases";
+import { SUITES, macroCase } from "./cases";
 import { projectPath } from "../../test/helpers";
 
 const MOD_ID = "proton.physics-probe";
@@ -39,9 +39,12 @@ function gameRunning(): boolean {
 }
 
 async function main(): Promise<void> {
-  const suiteName = arg("suite") ?? "smoke";
-  const suite = SUITES[suiteName];
-  if (!suite) throw new Error(`No suite "${suiteName}"; have ${Object.keys(SUITES).join(", ")}`);
+  // --level=<id> [--macro=<file>]: a real level with the autoplayer's inputs
+  // (its saved macro, or else its furthest attempt) instead of a suite.
+  const levelId = arg("level") ? Number(arg("level")) : undefined;
+  const suiteName = levelId !== undefined ? `level${levelId}` : (arg("suite") ?? "smoke");
+  const suite = levelId !== undefined ? null : SUITES[suiteName];
+  if (levelId === undefined && !suite) throw new Error(`No suite "${suiteName}"; have ${Object.keys(SUITES).join(", ")}`);
   if (gameRunning()) {
     // The mod reads its cases once, at the first main menu, so the game has
     // to start fresh. Its save isn't touched while it's open.
@@ -52,7 +55,16 @@ async function main(): Promise<void> {
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runId = `${suiteName}-${stamp}`;
-  const cases = suite();
+  let cases;
+  if (levelId !== undefined) {
+    const { existsSync } = await import("node:fs");
+    const saved = `test/macros/${levelId}.json`;
+    const macro = arg("macro") ?? (existsSync(saved) ? saved : `test/macros/${levelId}.best.json`);
+    cases = [await macroCase(levelId, macro)];
+    console.log(`${macro}: ${cases[0].inputs.length} presses over ${cases[0].ticks} steps`);
+  } else {
+    cases = suite!();
+  }
 
   // The save, before the game opens with the mod in it.
   const backup = join(homedir(), "gd-backup", `physics-${stamp}`);

@@ -22,6 +22,8 @@ export interface PhysicsCase {
   level: string;
   ticks: number;
   inputs: CaseInput[];
+  /** A real level (official or online, as the autoplayer loads it), for compare.ts to load the same way. */
+  levelId?: number;
 }
 
 /** kA2: the start game mode, as the level header stores it. */
@@ -137,3 +139,20 @@ export const SUITES: Record<string, () => PhysicsCase[]> = {
   smoke,
   modes: modeMatrix,
 };
+
+/**
+ * A real level played with a macro's inputs: the autoplayer's saved run or
+ * furthest attempt, to see whether the game does what the port does with
+ * the same presses. Runs to the macro's last input and `extra` steps on.
+ */
+export async function macroCase(levelId: number, macroPath: string, extra = 240): Promise<PhysicsCase> {
+  const { readFileSync, existsSync } = await import("node:fs");
+  const { decodeLevelString } = await import("../../src/level/decode");
+  const { LEVELS_DIR } = await import("../paths");
+  const online = `test/levels/${levelId}.txt`;
+  const raw = readFileSync(existsSync(online) ? online : `${LEVELS_DIR}/${levelId}.txt`, "latin1");
+  const macro = JSON.parse(readFileSync(macroPath, "utf8")) as { inputs: { frame: number; button: number; player2: boolean; down: boolean }[] };
+  const inputs: CaseInput[] = macro.inputs.map((e) => ({ tick: e.frame, down: e.down, button: e.button, p1: !e.player2 }));
+  const last = inputs.length ? inputs[inputs.length - 1].tick : 0;
+  return { name: `level-${levelId}`, level: await decodeLevelString(raw), ticks: last + extra, inputs, levelId };
+}
