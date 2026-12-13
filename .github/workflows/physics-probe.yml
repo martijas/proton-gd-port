@@ -20,7 +20,7 @@ jobs:
         with:
           path: tools/physics-probe
           sdk: given
-          bindings-ref: c6ebc08
+          bindings-ref: c6ebc0888048bebfb55dabb91b9676604317208e
           target: Win64
       - uses: actions/upload-artifact@v4
         with:
