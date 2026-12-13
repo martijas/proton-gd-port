@@ -83,8 +83,11 @@ export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 
     deathPort: -1,
     stepsPerUpdate: game.stepsPerUpdate,
   };
-  for (let i = 0; i < game.rows.length; i++) {
-    const [, , g] = game.rows[i];
+  // The mod records each step after the game has taken that step's presses
+  // but before it moves the player, so row i + 1 holds the player as the
+  // port has it after i + 1 steps... i.e. after step i.
+  for (let i = 0; i + 1 < game.rows.length; i++) {
+    const [, , g] = game.rows[i + 1];
     sim.step(inputs[i]);
     const p: PlayerState = sim.state;
     if (drift.deathPort < 0 && p.dead) drift.deathPort = i;

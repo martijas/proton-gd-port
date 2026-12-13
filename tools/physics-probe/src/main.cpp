@@ -236,22 +236,26 @@ class $modify(ProbeGame, GJBaseGameLayer) {
             return;
         }
         auto& c = R.cases[R.index];
+        // Row t is the player as step t starts, before its presses: the
+        // state after step t - 1. Recorded after the presses, a press's
+        // velocity showed up a step before the player moved with it.
+        auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
+        if (!R.rows.empty()) R.rows += ",";
+        R.rows += fmt::format("[{},{:.9f},{},{}]", R.tick, dt, playerRow(m_player1), p2);
+        if (R.deathTick < 0 && m_player1->m_isDead) R.deathTick = R.tick;
+        if (R.tick >= c.ticks || R.deathTick >= 0) {
+            R.inCase = false;
+            queueInMainThread([] { endCase(); });
+            GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+            return;
+        }
+
         while (R.nextInput < c.inputs.size() && c.inputs[R.nextInput].tick <= R.tick) {
             auto const& in = c.inputs[R.nextInput++];
             this->handleButton(in.down, in.button, in.p1);
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         R.stepsThisUpdate++;
-
-        auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
-        if (!R.rows.empty()) R.rows += ",";
-        R.rows += fmt::format("[{},{:.9f},{},{}]", R.tick, dt, playerRow(m_player1), p2);
-        if (R.deathTick < 0 && m_player1->m_isDead) R.deathTick = R.tick;
         R.tick++;
-
-        if (R.tick >= c.ticks || R.deathTick >= 0) {
-            R.inCase = false;
-            queueInMainThread([] { endCase(); });
-        }
     }
 };

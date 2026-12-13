@@ -79,8 +79,15 @@ export function object(id: number, x: number, y: number, extra: Record<number, s
   return keys.map(([k, v]) => `${k},${v}`).join(",");
 }
 
+/**
+ * A block far out of reach. The editor's playtest never ends, but the port
+ * ends a level after its last object, so without this the port stops the
+ * player early in an empty case.
+ */
+export const FAR_BLOCK = object(1, 9000, 2000);
+
 export function level(s: StartSettings, objects: string[] = []): string {
-  return [header(s), ...objects].join(";") + ";";
+  return [header(s), ...objects, FAR_BLOCK].join(";") + ";";
 }
 
 /** Press-and-release patterns, by name. */
@@ -120,10 +127,10 @@ export function modeMatrix(): PhysicsCase[] {
           }
   return out;
 }
-
+/** A small set that checks the pipeline end to end: every mode at 1x, tapped once, held, and tapped every 40 steps. */
 /** A small set that checks the pipeline end to end: every mode at 1x, tapped and held. */
 export function smoke(): PhysicsCase[] {
-  return modeMatrix().filter((c) => c.name.includes("-1x-big-up-") && (c.name.endsWith("-tap") || c.name.endsWith("-hold")));
+  return modeMatrix().filter((c) => c.name.includes("-1x-big-up-") && /-(tap|hold|taps)$/.test(c.name));
 }
 
 export const SUITES: Record<string, () => PhysicsCase[]> = {

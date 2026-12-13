@@ -25,7 +25,7 @@ test("the suites cover every mode, speed, size, gravity and pattern, with unique
   const all = modeMatrix();
   assert.equal(all.length, 8 * 5 * 2 * 2 * 4);
   assert.equal(new Set(all.map((c) => c.name)).size, all.length);
-  assert.equal(smoke().length, 16);
+  assert.equal(smoke().length, 24);
 });
 
 test("presses become held buttons per step, and a one-step press is a tap", () => {
@@ -40,15 +40,16 @@ test("a recording made by the port itself compares with no drift, and a shifted 
   const c = smoke().find((x) => x.name === "cube-1x-big-up-tap")!;
   const sim = makeSim(parseLevel(c.level));
   const inputs = inputsByTick(c.inputs, 120);
+  // As the mod records: row t is the player before step t moves it.
   const rows = inputs.map((inp, t) => {
+    const p = { ...sim.state };
     sim.step(inp);
-    const p = sim.state;
     return [t, 1 / 240, [p.x, p.y + 90, p.yVel, p.rotation, p.onGround ? 1 : 0, p.flipped ? 1 : 0, 0, 1, 0, p.dead ? 1 : 0, 0], null] as [number, number, [number, number, number, number, number, number, number, number, number, number, number], null];
   });
   const game = { name: c.name, ticks: 120, deathTick: -1, stepsPerUpdate: { 1: 120 }, rows };
   assert.equal(compareCase(c, game).firstDrift, null);
   rows[50][2][1] += 0.5;
   const d = compareCase(c, game);
-  assert.equal(d.firstDrift, 50);
+  assert.equal(d.firstDrift, 49);
   assert.equal(d.firstDriftField, "y");
 });
