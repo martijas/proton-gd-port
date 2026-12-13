@@ -42,7 +42,13 @@ async function main(): Promise<void> {
   const suiteName = arg("suite") ?? "smoke";
   const suite = SUITES[suiteName];
   if (!suite) throw new Error(`No suite "${suiteName}"; have ${Object.keys(SUITES).join(", ")}`);
-  if (gameRunning()) throw new Error("Geometry Dash is running; close it first.");
+  if (gameRunning()) {
+    // The mod reads its cases once, at the first main menu, so the game has
+    // to start fresh. Its save isn't touched while it's open.
+    console.log("Geometry Dash is open: close it and the run starts.");
+    while (gameRunning()) await new Promise((r) => setTimeout(r, 2000));
+    await new Promise((r) => setTimeout(r, 3000));
+  }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const runId = `${suiteName}-${stamp}`;

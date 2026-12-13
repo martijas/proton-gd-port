@@ -50,6 +50,7 @@ struct Runner {
     // The case being played.
     bool awaitingEditor = false;
     bool inCase = false;
+    bool betweenCases = false;
     int tick = 0;
     size_t nextInput = 0;
     int stepsThisUpdate = 0;
@@ -91,6 +92,7 @@ std::string playerRow(PlayerObject* p) {
 }
 
 void startCase();
+void leaveEditor();
 
 void loadCases() {
     R.loaded = true;
@@ -146,7 +148,7 @@ void endCase() {
     R.summary.push_back(fmt::format("{{\"name\":\"{}\",\"file\":\"{}\",\"ticks\":{},\"deathTick\":{}}}", c.name, file, R.tick, R.deathTick));
     R.inCase = false;
     R.index++;
-    queueInMainThread([] { startCase(); });
+    leaveEditor();
 }
 
 void startCase() {
@@ -168,6 +170,19 @@ void startCase() {
     CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
 }
 
+// Between cases the editor is closed by going back to the main menu, and the
+// next case opens from there a frame later. Opening the next editor straight
+// over a playtesting one crashed the game: the old editor, released after the
+// new one was made, cleared the game's pointer to the current editor, and the
+// new one's playtest then read colours through it.
+void leaveEditor() {
+    if (auto editor = LevelEditorLayer::get()) {
+        if (editor->m_playbackMode != PlaybackMode::Not) editor->onStopPlaytest();
+    }
+    R.betweenCases = true;
+    CCDirector::get()->replaceScene(MenuLayer::scene(false));
+}
+
 bool playtesting(GJBaseGameLayer* layer) {
     auto editor = typeinfo_cast<LevelEditorLayer*>(layer);
     return editor && editor->m_playbackMode == PlaybackMode::Playing;
@@ -181,6 +196,11 @@ class $modify(ProbeMenu, MenuLayer) {
         if (!R.loaded) {
             loadCases();
             if (R.active) queueInMainThread([] { startCase(); });
+        } else if (R.active && R.betweenCases) {
+            // This menu is made while the old editor is still the running
+            // scene; wait until the menu has replaced it.
+            R.betweenCases = false;
+            queueInMainThread([] { queueInMainThread([] { startCase(); }); });
         }
         return true;
     }
@@ -223,7 +243,7 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         R.stepsThisUpdate++;
 
-        auto p2 = m_player2 && m_player2->isVisible() ? playerRow(m_player2) : std::string("null");
+        auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
         if (!R.rows.empty()) R.rows += ",";
         R.rows += fmt::format("[{},{:.9f},{},{}]", R.tick, dt, playerRow(m_player1), p2);
         if (R.deathTick < 0 && m_player1->m_isDead) R.deathTick = R.tick;

@@ -47,17 +47,30 @@ export interface StartSettings {
   dual?: boolean;
 }
 
-/** A level header with only the start settings set. */
+/**
+ * The header GD 2.209's editor gives a new level (its default colours in
+ * kS38, the 2.2 fix flags it turns on for new levels), read from a level
+ * freshly made in the game. A header with only the start settings crashes
+ * the editor's playtest, which expects the colour channels to exist.
+ */
+export const NEW_LEVEL_HEADER = "kS38,1_40_2_125_3_255_11_255_12_255_13_255_4_-1_6_1000_7_1_15_1_18_0_8_1|1_0_2_102_3_255_11_255_12_255_13_255_4_-1_6_1001_7_1_15_1_18_0_8_1|1_0_2_102_3_255_11_255_12_255_13_255_4_-1_6_1009_7_1_15_1_18_0_8_1|1_255_2_255_3_255_11_255_12_255_13_255_4_-1_6_1002_5_1_7_1_15_1_18_0_8_1|1_40_2_125_3_255_11_255_12_255_13_255_4_-1_6_1013_7_1_15_1_18_0_8_1|1_40_2_125_3_255_11_255_12_255_13_255_4_-1_6_1014_7_1_15_1_18_0_8_1|1_125_2_255_3_0_11_255_12_255_13_255_4_-1_6_1005_5_1_7_1_15_1_18_0_8_1|1_0_2_255_3_255_11_255_12_255_13_255_4_-1_6_1006_5_1_7_1_15_1_18_0_8_1|1_255_2_255_3_255_11_255_12_255_13_255_4_-1_6_1004_7_1_15_1_18_0_8_1|,kA13,0,kA15,0,kA16,0,kA14,,kA6,0,kA7,0,kA25,0,kA17,0,kA18,0,kS39,0,kA2,0,kA3,0,kA8,0,kA4,0,kA9,0,kA10,0,kA22,0,kA23,0,kA24,0,kA27,1,kA40,1,kA48,1,kA41,1,kA42,1,kA28,0,kA29,0,kA31,1,kA32,1,kA36,0,kA43,0,kA44,0,kA45,1,kA46,0,kA47,0,kA33,1,kA34,1,kA35,0,kA37,1,kA38,1,kA39,1,kA19,0,kA26,0,kA20,0,kA21,0,kA11,0";
+
+/** NEW_LEVEL_HEADER with the start settings set. */
 export function header(s: StartSettings): string {
-  const pairs: [string, string | number][] = [
-    ["kA2", MODES.indexOf(s.mode)],
-    ["kA3", s.mini ? 1 : 0],
-    ["kA4", s.speed],
-    ["kA8", s.dual ? 1 : 0],
-    ["kA11", s.flipped ? 1 : 0],
-    ["kA22", s.platformer ? 1 : 0],
-  ];
-  return pairs.map(([k, v]) => `${k},${v}`).join(",");
+  const set: Record<string, string | number> = {
+    kA2: MODES.indexOf(s.mode),
+    kA3: s.mini ? 1 : 0,
+    kA4: s.speed,
+    kA8: s.dual ? 1 : 0,
+    kA11: s.flipped ? 1 : 0,
+    kA22: s.platformer ? 1 : 0,
+  };
+  const parts = NEW_LEVEL_HEADER.split(",");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const key = parts[i];
+    if (key in set) parts[i + 1] = String(set[key]);
+  }
+  return parts.join(",");
 }
 
 /** An object as the level string writes it: id 1, x 2, y 3, then any extra keys. */

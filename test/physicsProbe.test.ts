@@ -14,7 +14,11 @@ test("the header carries the start settings the decoder reads", () => {
   assert.equal(l.header.startSpeed, 3);
   assert.equal(l.header.startMini, true);
   assert.equal(l.header.startFlipped, true);
-  assert.equal(header({ mode: "cube", speed: 1 }), "kA2,0,kA3,0,kA4,1,kA8,0,kA11,0,kA22,0");
+  const h = header({ mode: "ship", speed: 2, flipped: true });
+  assert.match(h, /^kS38,/);
+  assert.match(h, /,kA2,1,/);
+  assert.match(h, /,kA4,2,/);
+  assert.match(h, /,kA11,1$/);
 });
 
 test("the suites cover every mode, speed, size, gravity and pattern, with unique names", () => {
