@@ -87,7 +87,15 @@ class Pool {
     const pool = new Pool();
     const ready: Promise<{ x: number; y: number; hash: number; tick: number }>[] = [];
     for (let i = 0; i < threads; i++) {
-      const w = new Worker(new URL("./botWorker.mjs", import.meta.url), { workerData: init, execArgv: [] });
+      // V8's default heap cap for a worker (about 4 GB) is too small for one
+      // that holds a big share of a wide beam on a level with many moving
+      // objects (Dash at W=1024). The machine's memory is the real limit,
+      // and run-bot's memory guard stops the search cleanly before it.
+      const w = new Worker(new URL("./botWorker.mjs", import.meta.url), {
+        workerData: init,
+        execArgv: [],
+        resourceLimits: { maxOldGenerationSizeMb: 16384 },
+      });
       const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
       pool.workers.push(w);
       pool.pending.push(pending);

@@ -812,7 +812,7 @@ export const FALL_UNGROUND2_VELOCITY = -4;
 export const ROTATION_ROBOT_AIR_DT_MULT = 0.5;
 /** Ship/wave/UFO tilt is skipped when the last tick's movement² < dt × this. [gdp updateShipRotation] */
 export const SHIP_ROTATION_MIN_MOVE = 1.2;
-/** Tilt interpolation is quartered while a flying player touches a slope. [gdp updateShipRotation] */
+/** Tilt interpolation is quartered while a flying player is held on a block or slope moving away from it (+1368). [gdp updateShipRotation :144719-144720] */
 export const SHIP_ROTATION_SLOPE_FACTOR = 0.25;
 /** Ball roll factor on a slope: 1/cos(slopeRot); above 2 it becomes 0.7x + 0.3. [gdp collidedWithSlopeInternal lines 277-279] */
 export const BALL_SLOPE_ROLL_CAP = 2;

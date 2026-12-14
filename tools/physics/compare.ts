@@ -39,16 +39,26 @@ function arg(name: string): string | undefined {
 }
 
 /** The button state each step: held at the end of it, and whether it went down and up inside it. */
-export function inputsByTick(inputs: readonly CaseInput[], ticks: number, offset = 0): PlayerInput[] {
+export function inputsByTick(inputs: readonly CaseInput[], ticks: number, offset = 0, player2 = false): PlayerInput[] {
+  // One player's presses (player 2's for a 2-player level's own button),
+  // grouped by step.
+  const mine = inputs.filter((i) => i.p1 !== player2);
+  const byTick = new Map<number, CaseInput[]>();
+  for (const i of mine) {
+    const t = i.tick + offset;
+    let list = byTick.get(t);
+    if (!list) byTick.set(t, (list = []));
+    list.push(i);
+  }
   const out: PlayerInput[] = [];
   const held = { 1: false, 2: false, 3: false } as Record<number, boolean>;
   for (let t = 0; t < ticks; t++) {
     let tap = false;
-    for (const i of inputs) {
-      if (!i.p1 || i.tick + offset !== t) continue;
+    const here = byTick.get(t) ?? [];
+    for (const i of here) {
       if (i.button === 1 && !i.down && !held[1]) tap = true;
       held[i.button] = i.down;
-      if (i.button === 1 && i.down && inputs.some((j) => j.p1 && j.button === 1 && !j.down && j.tick === i.tick)) tap = true;
+      if (i.button === 1 && i.down && here.some((j) => j.button === 1 && !j.down)) tap = true;
     }
     out.push({ jump: held[1], tap, left: held[2], right: held[3] });
   }
@@ -73,17 +83,20 @@ function angleDiff(a: number, b: number): number {
 }
 
 export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 0.001, level?: Level): Drift {
-  // The mod records the game playtesting in the editor, where nothing kills
-  // the player: the editor keeps GJBaseGameLayer's destroyPlayer, which does
-  // nothing (only PlayLayer has one that kills), so a player that hits
-  // something carries on. The port plays it the same way — noclip, which
-  // makes its die() do nothing — and deathPort is the step where it would
-  // have died in a real run. The game's deathTick can only ever be -1.
-  // [2.209 GJBaseGameLayer::destroyPlayer @008813b8 (empty); LevelEditorLayer
-  //  has no destroyPlayer, only playerTookDamage @00881530, which marks the
-  //  player; PlayLayer::destroyPlayer @007fa840]
+  // The mod records the game playtesting in the editor. There every death
+  // marks the player (m_maybeIsColliding) instead of killing it, and the mod
+  // records the step of the first one as deathTick and ends the case after
+  // it. Runs recorded before the mod switched the editor's "Ignore damage"
+  // off for the run, and read the mark, saw only some deaths or none. The
+  // port plays noclip, which makes its die() do nothing, and deathPort is
+  // the step where it would have died in a real run. Older recordings never
+  // have a death: their deathTick is -1 and they have no "deaths" flag.
+  // [2209 LevelEditorLayer::playerTookDamage @00881530, postUpdate @00895810;
+  //  tools/physics-probe/src/main.cpp noteDeath]
   const sim = makeSim(level ?? parseLevel(c.level), undefined, { noclip: true });
   const inputs = inputsByTick(c.inputs, game.rows.length, offset);
+  // Player 2's own presses, which a 2-player level gives player 2 alone.
+  const inputs2 = inputsByTick(c.inputs, game.rows.length, offset, true);
   const drift: Drift = {
     name: c.name,
     steps: game.rows.length,
@@ -100,7 +113,7 @@ export function compareCase(c: PhysicsCase, game: GameResult, offset = 0, tol = 
   // port has it after i + 1 steps... i.e. after step i.
   for (let i = 0; i + 1 < game.rows.length; i++) {
     const [, , g] = game.rows[i + 1];
-    sim.step(inputs[i]);
+    sim.step(inputs[i], inputs2[i]);
     const p: PlayerState = sim.state;
     if (drift.deathPort < 0 && (p.dead || sim.noclipHits > 0)) drift.deathPort = i;
     const errs = {

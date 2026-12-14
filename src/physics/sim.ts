@@ -17,9 +17,11 @@ import {
   F_DASH_ALLOW_COLLIDE,
   F_DASH_STOP_SLIDE,
   F_EXTENDED,
+  F_EXTRA_STICKY,
   F_FLIP_Y,
   F_FREE_MODE,
   F_MULTI,
+  F_NON_STICK,
   F_NO_SNAP,
   F_REVERSE,
   F_SHARED,
@@ -652,6 +654,11 @@ export class SimImpl implements Sim, PlayerWorld {
   /** solidMembers, by group, made as each is first needed. */
   private readonly solidMemberLists = new Map<number, Int32Array>();
   private readonly keys = new Float64Array(CANDIDATE_CAP);
+  /** The region the last gather looked in. */
+  private qx0 = 0;
+  private qy0 = 0;
+  private qx1 = 0;
+  private qy1 = 0;
   private readonly list = new Int32Array(CANDIDATE_CAP);
   private readonly stamp: Int32Array;
   private stampId = 0;
@@ -2299,12 +2306,19 @@ export class SimImpl implements Sim, PlayerWorld {
   private collide(p: Player): void {
     p.wasOnSlope = p.onSlope;
     p.onSlope = false;
-    p.collidingWithSlope = false;
     // preCollision: no floor, ceiling or wall met yet. [gd-ida-decomp.cpp:154030-154033]
     p.collideTop = 0;
     p.collideBottom = 0;
     p.collideLeft = 0;
     p.collideRight = 0;
+    // preCollision: the slopes beside the player start as the one it came
+    // near last time (forgotten if no slope came near it since) and the one
+    // it stood on. [gd-ida-decomp.cpp:154044-154067]
+    if (p.nearSlopeStale) p.nearSlope = -1;
+    else p.nearSlopeStale = true;
+    p.nearSlopes.length = 0;
+    if (p.nearSlope >= 0) p.nearSlopes.push(p.nearSlope);
+    if (p.slopeIdx >= 0 && p.slopeIdx !== p.nearSlope) p.nearSlopes.push(p.slopeIdx);
     // A. The ground, the band and the level's bounds, before any object, in
     // world coordinates even when gameplay is rotated.
     if (!this.groundAndBounds(p)) return;
@@ -2314,10 +2328,107 @@ export class SimImpl implements Sim, PlayerWorld {
     // world: a player caught between a floor and a ceiling, and in a
     // platformer between two walls. [:158529-158845]
     if (!p.dead) this.squeeze(p);
+    // Then the snap back onto a block or slope that moved away, in the
+    // player's own frame like the pass itself.
+    if (!p.dead) {
+      if (p.rotated) {
+        const o = this.reflectedSet();
+        this.enterLocalFrame(p, o);
+        this.stickToGround(p, o);
+        this.leaveLocalFrame(p);
+      } else this.stickToGround(p, this.objs);
+    }
     if (!p.dead) p.platformLaunch();
     if (!p.dead && this.platformer) p.forgetWalls();
     // [:159203-159209]
     if (!p.onSlope && !p.wasOnSlope) p.slopeUid = -1;
+  }
+
+  /**
+   * postCollision's ground snap. A pass that met no floor forgets the block
+   * the player last landed on (+1300), and so does one where that block moved
+   * away from the feet this step. When it moved away, a player still within
+   * 5 a step of 1 of it (10 in a platformer, 20 for an "extra sticky" block,
+   * key 495) is put back on it: on it, or on the block testForMoving found
+   * under it in the pass (+1296), with collidedWithObject's last argument
+   * set. Then the same for the slope it last landed on (+1280), which always
+   * snaps back when it moved away. Either snap sets +1368, which the next
+   * pass and the next fall read. A "non-stick" block or slope (key 289) never
+   * counts as moved; nor does the block while a slope is held. The scale
+   * trigger's share of the block's move (getScalePosDelta) is not taken out.
+   *
+   * So a cube riding a block that a Move trigger eases down faster than it
+   * falls stays on it, flat, instead of dropping off it.
+   * [gdp PlayerObject::postCollision, gd-ida-decomp.cpp:158409-158414 (a
+   *  disabled group), 158923-159029 (the block), 159030-159066 (the slope),
+   *  159177 (+1296 cleared); 2.209 PlayerObject::postCollision @0085bba0,
+   *  the same at LAB_0085c1dc]
+   */
+  private stickToGround(p: Player, o: ObjectSet): void {
+    const g = p.flipped ? -1 : 1;
+    if (p.groundObj >= 0 && this.triggers.objectDisabled(p.groundObj)) p.groundObj = -1;
+    if (p.groundSlope >= 0 && this.triggers.objectDisabled(p.groundSlope)) p.groundSlope = -1;
+    const gi = p.groundObj;
+    const movedAway = (i: number) => (o.flags[i] & F_NON_STICK) === 0 && g * this.objectRise(i, p.axesSwapped) < 0;
+    const moved = gi >= 0 && p.groundSlope < 0 && movedAway(gi);
+    if (p.logBottom.length === 0 || moved) {
+      p.movingGroundSnap = false;
+      p.groundObj = -1;
+      if (moved) {
+        const reach = Math.fround(p.stepDt * ((o.flags[gi] & F_EXTRA_STICKY) !== 0 ? 20 : this.platformer ? 10 : 5));
+        const half = p.hitboxSize() * 0.5;
+        const px0 = p.x - half;
+        const py0 = p.y - half;
+        const px1 = p.x + half;
+        const py1 = p.y + half;
+        // The block's rect grown toward the feet, and the gap from it to them.
+        const near = Math.fround(p.flipped ? o.y0[gi] - py1 : py0 - o.y1[gi]) < reach;
+        const ey0 = p.flipped ? o.y0[gi] - reach : o.y0[gi];
+        const ey1 = p.flipped ? o.y1[gi] : o.y1[gi] + reach;
+        const target = rectsTouch(px0, py0, px1, py1, o.x0[gi], ey0, o.x1[gi], ey1) ? gi : p.movingObj;
+        if (target >= 0 && near) {
+          p.movingGroundSnap = true;
+          const r = collideSolid(p, o, target, this.platformer, o.x0[target], o.y0[target], o.x1[target], o.y1[target], false, true);
+          if (r === R_DIE) this.die(p, target);
+          else if (r === R_BREAK) this.breakBlock(p, target);
+        }
+      }
+    }
+    p.movingObj = -1;
+    if (p.dead) return;
+    const si = p.groundSlope;
+    const slopeMoved = si >= 0 && movedAway(si);
+    if (p.logBottom.length === 0 || slopeMoved) {
+      p.movingGroundSnap = false;
+      p.groundSlope = -1;
+      if (slopeMoved) {
+        p.movingGroundSnap = true;
+        const r = collideSlope(p, o, si, this.platformer, true);
+        if (r === R_DIE) this.die(p, si);
+        else if (r === R_BREAK) this.breakBlock(p, si);
+      }
+    }
+  }
+
+  /**
+   * testForMoving: whether solid `i` moved away from the player's feet this
+   * step and its rect, grown 5 a step of 1 toward them, still touches the
+   * player; if so it becomes +1296 for postCollision's snap. GD measures this
+   * in the world's y whatever the gameplay's turn, which the port's mirror
+   * does not model, so a rotated pass skips it.
+   * [gdp PlayerObject::testForMoving, gd-ida-decomp.cpp:142504-142546; 2.209
+   *  @008497b0]
+   */
+  private testForMoving(p: Player, o: ObjectSet, i: number): boolean {
+    const dy = this.objectRise(i, false);
+    if (p.flipped ? dy <= 0 : dy >= 0) return false;
+    const reach = Math.fround(p.stepDt * 5);
+    const half = p.hitboxSize() * 0.5;
+    const y0 = p.flipped ? o.y0[i] - reach : o.y0[i];
+    const y1 = p.flipped ? o.y1[i] : o.y1[i] + reach;
+    if (!rectsTouch(p.x - half, p.y - half, p.x + half, p.y + half, o.x0[i], y0, o.x1[i], y1)) return false;
+    p.movingObj = i;
+    return true;
   }
 
   /**
@@ -2375,6 +2486,10 @@ export class SimImpl implements Sim, PlayerWorld {
     const qy0 = p.y - half - QUERY_MARGIN;
     const qx1 = p.x + half + QUERY_MARGIN;
     const qy1 = p.y + half + QUERY_MARGIN;
+    this.qx0 = qx0;
+    this.qy0 = qy0;
+    this.qx1 = qx1;
+    this.qy1 = qy1;
     let n = o.hash.query(qx0, qy0, qx1, qy1, this.cand, this.stamp, ++this.stampId);
     // The spatial hash was built from the level as it was written, so anything
     // a trigger has moved has to be offered separately. Until the first Move
@@ -2382,6 +2497,38 @@ export class SimImpl implements Sim, PlayerWorld {
     if (this.triggers.hasMotion) n = this.addMovedCandidates(o, this.cand, n, qx0, qy0, qx1, qy1);
     if (this.triggers.hasToggles) n = this.dropDisabled(n);
     return this.collectInOrder(n);
+  }
+
+  /**
+   * Whether the player's box still lies inside the region the last gather
+   * looked in: then every object that can touch it is among the candidates.
+   */
+  private gathered(p: Player): boolean {
+    const half = p.hitboxSize() * 0.5;
+    return p.x - half >= this.qx0 && p.x + half <= this.qx1 && p.y - half >= this.qy0 && p.y + half <= this.qy1;
+  }
+
+  /**
+   * The game tests every object its pass collected — all of its section
+   * window, however far — each against the box as the ones before left it.
+   * The port only gathers around the player, so when a push carries the box
+   * out of what was gathered (a stack of blocks met one after another can lift
+   * it further than the margin), it gathers again around the box, still in the
+   * pass's window and in the same order, and carries on after `key`, the
+   * object just met: the ones before it were tested while the box was still
+   * inside the old region, where any it touched were found. Returns the new
+   * count; `at` is where the walk is to resume, the first entry whose key is
+   * above `key` (ascending) or at or above it (descending, the solids' walk).
+   * [gdp GJBaseGameLayer::checkCollisions :464880-464966 (the window, collected
+   *  once); collisionCheckObjects :463309-463960 and the solids :464974-465003,
+   *  each test reading the box anew]
+   */
+  private regather(p: Player, o: ObjectSet, key: number, ascending: boolean): { n: number; at: number } {
+    const n = this.gather(p, o);
+    const keys = this.keys;
+    let at = 0;
+    while (at < n && (ascending ? keys[at] <= key : keys[at] < key)) at++;
+    return { n, at };
   }
 
   /**
@@ -2570,6 +2717,11 @@ export class SimImpl implements Sim, PlayerWorld {
         }
       }
       if (p.dead) return;
+      if (reread && !this.gathered(p)) {
+        const g = this.regather(p, o, this.keys[k], true);
+        n = g.n;
+        k = g.at - 1;
+      }
     }
 
     // A spider pad or orb, or a teleport, can have taken the player past what
@@ -2582,11 +2734,17 @@ export class SimImpl implements Sim, PlayerWorld {
     // C. Solids, the last one met first, each against the box as the one
     // before left it; touching counts. [:464974-465003]
     // Mod menu No Solids skips this pass; hazards below still kill.
+    // While the last pass held the player on a block moving away from it,
+    // the first solid that testForMoving finds under it, tried before each
+    // solid's own test, is the one postCollision snaps it onto. Only an
+    // object in a group can move. [:464971-464988]
+    let lookForMoving = !this.inLocalFrame && p.groundObj >= 0 && p.movingGroundSnap;
     if (!this.cheats.noSolids) for (let k = n - 1; k >= 0; k--) {
       const i = cand[k];
       if (o.kind[i] !== K_SOLID) continue;
       const slot = o.slot[i];
       if (slot >= 0 && (this.objState[slot] & ST_DESTROYED) !== 0) continue;
+      if (lookForMoving && this.testForMoving(p, o, i)) lookForMoving = false;
       const half = p.hitboxSize() * 0.5;
       if (!rectsTouch(p.x - half, p.y - half, p.x + half, p.y + half, o.x0[i], o.y0[i], o.x1[i], o.y1[i])) continue;
       const r = collideSolid(p, o, i, plat);
@@ -2595,7 +2753,14 @@ export class SimImpl implements Sim, PlayerWorld {
       } else if (r === R_BREAK) {
         this.breakBlock(p, i);
       }
+      if (!this.gathered(p)) {
+        const g = this.regather(p, o, this.keys[k], false);
+        n = g.n;
+        k = g.at;
+      }
     }
+    // The hazards are tested against the box the solids left.
+    if (!this.gathered(p)) n = this.gather(p, o);
 
     // D. Hazards, first met first, against the box the solids left. The first
     // one touched kills. [:465008-465057]
@@ -4637,6 +4802,11 @@ export class SimImpl implements Sim, PlayerWorld {
       p.platformYVel = 0;
       p.lastPlatformYVel = 0;
       p.noBoostYPasses = 0;
+      // The block and slope it stood on go too. [resetObject :153571-153574]
+      p.groundObj = -1;
+      p.groundSlope = -1;
+      p.movingGroundSnap = false;
+      p.movingObj = -1;
       // Where it last met the ground: the reset zeroes it, and the checkpoint
       // does not keep it. [resetObject :153635]
       p.lastGroundY = Number.NaN;

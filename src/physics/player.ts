@@ -503,7 +503,6 @@ export class Player implements PlayerState {
   // --- slopes ----------------------------------------------------------------
   /** +1953: on a slope when this pass began (preCollision copies +1952 into it). */
   wasOnSlope = false;
-  collidingWithSlope = false;
   /** m_currentSlope (+1384) object index, -1 when none. */
   slopeIdx = -1;
   /**
@@ -514,6 +513,28 @@ export class Player implements PlayerState {
    * [gd-ida-decomp.cpp:157768-157770 (set), 159203-159209 (cleared)]
    */
   slopeUid = -1;
+  /**
+   * The slopes beside the player this pass (+1444, a map by unique id; here
+   * object indices, each once): the slope it stood on last pass (+1384), the
+   * slope it last came near (+1380), and each slope whose edge strips the
+   * pass found no use for, met off a slope. A block or edge strip met while
+   * one of them is close is not landed on, or hit with the head, where the
+   * slope's face is level with or past that side of it: the player is going
+   * onto the slope. [gdp PlayerObject::preCollision :154044-154067 (made);
+   *  preSlopeCollision :154232-154252 (added to); collidedWithObjectInternal
+   *  :151680-151746 (read); resetObject :153649-153651 (cleared)]
+   */
+  nearSlopes: number[] = [];
+  /**
+   * +1380: the slope the player last came near off a slope, -1 for none —
+   * of several, the leftmost, or the rightmost while the remembered one is an
+   * uphill floor slope.
+   * It stays one pass past the last pass that came near it (+1377).
+   * [gdp preSlopeCollision :154232-154252; preCollision :154044-154047]
+   */
+  nearSlope = -1;
+  /** +1377: no slope came near this pass yet, so the next pass forgets nearSlope. */
+  nearSlopeStale = false;
   /**
    * +1328: the y speed of a moving block or slope met this pass, moving
    * toward the player's feet, per step of 1. postCollision moves it to +1336
@@ -529,6 +550,36 @@ export class Player implements PlayerState {
    * [updateLastGroundObject :142737-142751; updateStateVariables :153702]
    */
   noBoostYPasses = 0;
+  /**
+   * +1300: the block last landed on (updateLastGroundObject), -1 for none.
+   * postCollision forgets it on a pass that met no floor, or when it moved
+   * away from the feet, and then puts the player back on it if it is still
+   * close enough (Sim.stickToGround).
+   * [gdp updateLastGroundObject, gd-ida-decomp.cpp:142737-142751;
+   *  postCollision :158923-159029; resetObject :153573]
+   */
+  groundObj = -1;
+  /**
+   * +1280: the slope last landed on, -1 for none; postCollision forgets it
+   * and snaps back to it the same way. While one is held the block above
+   * does not count as moved. [gdp collidedWithSlopeInternal :157836-157837;
+   *  postCollision :158925-158927, 159033-159066]
+   */
+  groundSlope = -1;
+  /**
+   * +1368: the last pass put the player back on a block that moved away from
+   * its feet. While it is set the next pass looks among the moving blocks for
+   * one it is still on (testForMoving), and a falling cube does not start to
+   * spin. [gdp postCollision :158967, 159025; checkCollisions :464971-464988;
+   *  updateJump :156017; resetObject :153571]
+   */
+  movingGroundSnap = false;
+  /**
+   * +1296: the moving block testForMoving found under the player this pass,
+   * -1 for none; postCollision clears it. [gdp testForMoving
+   * :142504-142546; postCollision :159022, 159177]
+   */
+  movingObj = -1;
   /** +1956: the velocity leaving the slope hands over, gravity-signed. */
   slopeVelocity = 0;
   /** +1832: the slope's own y speed, which running off its low end leaves the player with. */
@@ -1836,10 +1887,11 @@ export class Player implements PlayerState {
           !this.isRobot &&
           !this.spinning &&
           !this.onSlope &&
-          !this.collidingWithSlope &&
+          !this.movingGroundSnap &&
           (!this.world.platformer || !this.onGround2)
         ) {
-          // [gdp updateJump :156011-156020]
+          // Not while the last pass held it on a block moving away from it.
+          // [gdp updateJump :156011-156020; +1368 at :156017]
           this.runRotateAction();
         }
         if (this.fallingBugged() && this.rel(this.yVel) < FALL_UNGROUND2_VELOCITY) this.onGround2 = false;
@@ -1955,6 +2007,10 @@ export class Player implements PlayerState {
       if (slowed) {
         const v = Math.max(-PLATFORM_LAUNCH_CAP, Math.min(PLATFORM_LAUNCH_CAP, last));
         if (this.flipped ? this.yVel >= v : this.yVel <= v) this.boostPlayer(v);
+        // Launched or not, the slope and block it stood on are forgotten.
+        // [:159098-159102, LABEL_208]
+        this.groundSlope = -1;
+        this.groundObj = -1;
       }
     }
     this.lastPlatformYVel = this.platformYVel;
@@ -2665,7 +2721,10 @@ export class Player implements PlayerState {
     const from = this.rotation * DEG;
     let to = Math.atan2(dy, dx);
     let interp = UFO_ROTATION_INTERP;
-    if (this.collidingWithSlope) to = 0;
+    // Held on a block or slope moving away from it (+1368), a flying player
+    // turns level, a quarter as fast. [gdp updateShipRotation,
+    // gd-ida-decomp.cpp:144658-144659, 144719-144720]
+    if (this.movingGroundSnap) to = 0;
     if (this.reversed) to = -to;
     if (this.isUfo) {
       const match = this.reversed === this.flipped;
@@ -2676,7 +2735,7 @@ export class Player implements PlayerState {
     } else {
       interp = SHIP_ROTATION_INTERP;
     }
-    if (this.collidingWithSlope) interp *= SHIP_ROTATION_SLOPE_FACTOR;
+    if (this.movingGroundSnap) interp *= SHIP_ROTATION_SLOPE_FACTOR;
     this.rotation = slerp2D(from, to, Math.min(dt * interp, dt)) / DEG;
   }
 
@@ -2767,12 +2826,18 @@ export class Player implements PlayerState {
     this.wallLeftObj = o.wallLeftObj;
     this.wallRightObj = o.wallRightObj;
     this.wasOnSlope = o.wasOnSlope;
-    this.collidingWithSlope = o.collidingWithSlope;
     this.slopeIdx = o.slopeIdx;
     this.slopeUid = o.slopeUid;
+    this.nearSlopes = o.nearSlopes.slice();
+    this.nearSlope = o.nearSlope;
+    this.nearSlopeStale = o.nearSlopeStale;
     this.platformYVel = o.platformYVel;
     this.lastPlatformYVel = o.lastPlatformYVel;
     this.noBoostYPasses = o.noBoostYPasses;
+    this.groundObj = o.groundObj;
+    this.groundSlope = o.groundSlope;
+    this.movingGroundSnap = o.movingGroundSnap;
+    this.movingObj = o.movingObj;
     this.slopeVelocity = o.slopeVelocity;
     this.currentSlopeYVel = o.currentSlopeYVel;
     this.slopeAngle = o.slopeAngle;
@@ -2845,7 +2910,9 @@ export class Player implements PlayerState {
    * reverse-sync offset still to pay off. The force IDs and the squeeze's floor,
    * ceiling, walls and collision log are left out: the next update, pass or
    * step empties them before anything reads them. prevFloorObj / prevCeilingObj
-   * are kept: the next step's deep head-hit path reads them.
+   * are kept: the next step's deep head-hit path reads them; so are the block
+   * it last landed on and whether the last pass held it on a moving one,
+   * which the next pass's ground snap reads.
    */
   carryHash(h: number): number {
     for (const i of this.touchingRings) h = Math.imul(h ^ (i + 1), 0x01000193);
@@ -2867,9 +2934,12 @@ export class Player implements PlayerState {
       (this.leftPressedLast ? 32768 : 0) |
       (this.axesSwapped ? 65536 : 0) |
       (this.forceSlide ? 131072 : 0) |
-      (this.noBoostYPasses << 18);
+      (this.noBoostYPasses << 18) |
+      (this.movingGroundSnap ? 1 << 21 : 0);
     if (this.lastPlatformYVel !== 0) h = Math.imul(h ^ Math.round(this.lastPlatformYVel * 4096) ^ 0x01000000, 0x01000193);
     if (this.prevFloorObj >= 0) h = Math.imul(h ^ (this.prevFloorObj + 1) ^ 0x00100000, 0x01000193);
+    if (this.groundObj >= 0) h = Math.imul(h ^ (this.groundObj + 1) ^ 0x00400000, 0x01000193);
+    if (this.groundSlope >= 0) h = Math.imul(h ^ (this.groundSlope + 1) ^ 0x00800000, 0x01000193);
     if (this.prevCeilingObj >= 0) h = Math.imul(h ^ (this.prevCeilingObj + 1) ^ 0x00200000, 0x01000193);
     if (this.dashing) {
       // The pair to 1/4096 of a unit is plenty to tell a traded one apart.

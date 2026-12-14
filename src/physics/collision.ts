@@ -40,7 +40,7 @@ import {
 } from "./constants";
 import { DEG, normDeg, rectsTouch, rotateCW, slopeOrientation, snap90 } from "./geometry";
 import { ROUND_HAZARD_BOXES } from "./objectData";
-import { loadRotation } from "./objects";
+import { loadAngles } from "./objects";
 import type { Player } from "./player";
 
 // ---------------------------------------------------------------------------
@@ -142,6 +142,28 @@ export const F_NO_SNAP = 32768;
  *  objectFromVector :184162]
  */
 export const F_NO_BOOST_Y = 65536;
+/**
+ * A hazard slope (+944): the black spike and wavy slopes. Its face kills
+ * where an ordinary slope's carries the player, and that face sits 4 further
+ * out (slopeYPos). Its two straight sides are still met as solid strips.
+ * customSetup sets the byte for exactly these ids, with type 25 and their
+ * 30x30 or 60x30 box. [gdp GameObject::customSetup, gd-ida-decomp.cpp
+ *  :179710-179716 (363, 366, 1717, 1723: 30x30) and :179759-179765 (364,
+ *  367, 1718, 1724: 60x30), the ids routed there at :179626, :177680,
+ *  :177738-177739, :177834; read by slopeYPos :170577-170583 and
+ *  collidedWithSlopeInternal :157699]
+ */
+export const F_HAZARD_SLOPE = 131072;
+/**
+ * Key 289 (+1108): a block the player does not stay on when it moves away
+ * from its feet (postCollision's ground snap skips it), and key 495 (+1112):
+ * one it stays on from further away, 20 a step of 1 instead of 5 (10 in a
+ * platformer). [gdp objectFromVector, gd-ida-decomp.cpp:184151-184158;
+ *  read by PlayerObject::postCollision :158932-158936, 158973-158974]
+ */
+export const F_NON_STICK = 262144;
+export const F_EXTRA_STICKY = 524288;
+const HAZARD_SLOPE_IDS = new Set([363, 364, 366, 367, 1717, 1718, 1723, 1724]);
 
 /**
  * A force object's two switches, in ObjectSet.forceMode: key 528, the push
@@ -524,6 +546,8 @@ export class ObjectSet {
       if (o.props[111] === "1") flags |= F_FREE_MODE;
       if (o.props[370] === "1") flags |= F_NO_SNAP;
       if ((parseInt(o.props[496] ?? "0", 10) || 0) !== 0) flags |= F_NO_BOOST_Y;
+      if ((parseInt(o.props[289] ?? "0", 10) || 0) !== 0) flags |= F_NON_STICK;
+      if ((parseInt(o.props[495] ?? "0", 10) || 0) !== 0) flags |= F_EXTRA_STICKY;
       if (o.props[117] === "1") flags |= F_REVERSE;
       if (o.flipY) flags |= F_FLIP_Y;
       if (def.portal?.type === "speed") {
@@ -568,7 +592,14 @@ export class ObjectSet {
       // when its angle is off the quarter turns, as it is drawn: the cut is to
       // the object's own rotation, which its rect reads. [gdp
       // GameObject::objectFromVector :184221-184225; see objects.ts loadRotation]
-      const angle = rigid ? loadRotation(o) : o.rotation;
+      // Keys 131 and 132, when they differ and the object may rotate freely,
+      // set rotation X and Y in its place, and the rect turns with rotation
+      // X: setRotationX swaps it at a quarter turn, and getRotation, which
+      // updateIsOriented cuts to whole degrees, is rotation X. A portal
+      // saved with 270 and -90 there is a quarter-turned box.
+      // [gdp objectFromVector :184226-184237; GameObject::setRotationX
+      //  :164933-164955 (+760); updateIsOriented :170702-170722 (vfunc 176)]
+      const angle = loadAngles(o).x;
       const rot = rigid ? snap90(angle) : normDeg(angle);
       this.rotDeg[i] = rot;
       this.rawRot[i] = angle;
@@ -591,6 +622,7 @@ export class ObjectSet {
         this.sinR[i] = 0;
         if (orient.uphill) flags |= F_UPHILL;
         if (orient.solidAbove) flags |= F_SOLID_ABOVE;
+        if (HAZARD_SLOPE_IDS.has(o.id)) flags |= F_HAZARD_SLOPE;
         // getSlopeAngle(): atan(height / width) of the object rect.
         this.param2[i] = Math.atan2(h, w);
         // Without kA33 a slope's rect, like any other, takes its scale's
@@ -896,7 +928,8 @@ export class ObjectSet {
       const d = left - x;
       r = uphill ? bottom - d * ratio : top + d * ratio;
     }
-    if (this.kind[i] === K_HAZARD) r += (this.flags[i] & F_SOLID_ABOVE) !== 0 ? -SLOPE_HAZARD_SURFACE_OFFSET : SLOPE_HAZARD_SURFACE_OFFSET;
+    // [gdp GameObject::slopeYPos(float), gd-ida-decomp.cpp:170577-170583]
+    if ((this.flags[i] & F_HAZARD_SLOPE) !== 0) r += (this.flags[i] & F_SOLID_ABOVE) !== 0 ? -SLOPE_HAZARD_SURFACE_OFFSET : SLOPE_HAZARD_SURFACE_OFFSET;
     return r;
   }
 }
@@ -988,12 +1021,14 @@ function setRelY(p: Player, yr: number): void {
 
 /**
  * A floor contact: the platform's speed (+1328, 0 for a block not coming
- * toward the feet) and updateLastGroundObject's "don't boost Y" hold.
+ * toward the feet) and updateLastGroundObject: the block becomes the one the
+ * player stands on (+1300), and its "don't boost Y" hold.
  * [gdp collidedWithObjectInternal, gd-ida-decomp.cpp:151970-151971;
  *  updateLastGroundObject :142737-142751]
  */
 function landedOn(p: Player, o: ObjectSet, i: number, platformVel: number): void {
   p.platformYVel = platformVel;
+  p.groundObj = i;
   if (o.flags[i] & F_NO_BOOST_Y) p.noBoostYPasses = 2;
 }
 
@@ -1038,6 +1073,7 @@ function recordWallContact(p: Player, putRight: boolean, face: number, pivotX: n
 /**
  * collidedWithObjectInternal against object `i`, over its own box or, from
  * preSlopeCollision, over one of a slope's edge strips (`x0`..`y1`).
+ * `forced` is its last argument, set only by postCollision's ground snap.
  */
 export function collideSolid(
   p: Player,
@@ -1048,6 +1084,8 @@ export function collideSolid(
   y0 = o.y0[i],
   x1 = o.x1[i],
   y1 = o.y1[i],
+  strip = false,
+  forced = false,
 ): number {
   const g = p.flipped ? -1 : 1;
   const half = p.hitboxSize() * 0.5;
@@ -1106,9 +1144,16 @@ export function collideSolid(
   // not a ladder. [gdp collidedWithObjectInternal, gd-ida-decomp.cpp:151632-151634
   //  (inset), 151741 (narrow box), 151767-151773 (→ LABEL_210, the wall push)]
   const inset = PLATFORMER_CONTACT_INSET * 0.5;
-  const facesMet = !plat || rectsTouch(p.x - half + inset, p.y - half, p.x + half - inset, p.y + half, x0, y0, x1, y1);
+  // `forced`, postCollision's ground snap, skips that test. [:151827 (a5)]
+  const facesMet = !plat || forced || rectsTouch(p.x - half + inset, p.y - half, p.x + half - inset, p.y + half, x0, y0, x1, y1);
 
   if (!(p.isWave && p.stateDartSlide < 1) && facesMet) {
+    // A slope beside the block whose face is level with or past its top
+    // (bottom) side: the player is going onto the slope, and that side is
+    // neither landed on nor hit with the head.
+    const beside = besideSlope(p, o, i, plat, x0, y0, x1, y1, strip, objAboveFeet);
+    const landBeside = (beside & (g > 0 ? BESIDE_TOP : BESIDE_BOTTOM)) !== 0;
+    const headBeside = (beside & (g > 0 ? BESIDE_BOTTOM : BESIDE_TOP)) !== 0;
     // 1. Landing: the floor-side surface is within the snap threshold of the
     //    feet now or before the move.
     if (!(objTop > feet + thr && objTop > prevFeet + thr)) {
@@ -1117,8 +1162,10 @@ export function collideSolid(
       // as fast as the block. The world's bottom side (a flipped player's
       // floor) also lets a platformer meet it while +1336 is up.
       // [gdp line 174; gd-ida-decomp.cpp:151853, 151891-151912 (normal
-      //  gravity), 152060-152086 (flipped)]
-      if (g * p.yVel > 0 && !p.wasOnSlope && !fastPlatform && (!p.flipped || !plat || p.lastPlatformYVel <= 0)) {
+      //  gravity), 152060-152086 (flipped)] A slope beside it at the
+      // floor-side level goes the same way. [:151853 (v50 && v172), :152061
+      // (v50 && v170)]
+      if ((g * p.yVel > 0 && !p.wasOnSlope && !fastPlatform && (!p.flipped || !plat || p.lastPlatformYVel <= 0)) || landBeside) {
         if (!objAboveFeet && toFeet) {
           const v = p.yVel;
           setRelY(p, objTop + half);
@@ -1158,7 +1205,12 @@ export function collideSolid(
 
     // 2. The object extends above feet + threshold: ceiling or side contact.
     const ceilingCapable = ((p.isFlying || p.isBall) && !passable) || boolB;
-    if (ceilingCapable && i !== p.lastFloorObj) {
+    // The block last landed on can be hit with the head too: a ship or UFO
+    // held against a ceiling meets it again every pass. hitGround keeps no
+    // object, and the head side asks only whether the block is deep.
+    // [gdp collidedWithObjectInternal, gd-ida-decomp.cpp:152020-152057
+    //  (LABEL_150 to LABEL_221); hitGround :149979-150200]
+    if (ceilingCapable) {
       // Deep: both the head and where it was sit more than thr past the
       // object's near face. Not deep always reaches LABEL_221. Deep still
       // does when this was last pass's ceiling (upright) or floor (flipped);
@@ -1174,7 +1226,9 @@ export function collideSolid(
         // the player is put under it and falls at least 1 faster than the block.
         // [gd-ida-decomp.cpp:152060-152061 and 152089-152120 (normal gravity),
         //  151853-151889 (flipped)]
-        const away = g * p.yVel < 0 && !p.wasOnSlope && !fastPlatform && (p.flipped || !plat || p.lastPlatformYVel <= 0);
+        // A slope beside it at the head-side level counts as moving away.
+        // [:152060-152061 (v50 && v170), :151853 (v50 && v172)]
+        const away = (g * p.yVel < 0 && !p.wasOnSlope && !fastPlatform && (p.flipped || !plat || p.lastPlatformYVel <= 0)) || headBeside;
         if (away && objAboveFeet && awayFromFeet) {
           const v = p.yVel;
           setRelY(p, objBot - half);
@@ -1309,6 +1363,84 @@ export function collideSolid(
   return R_DIE;
 }
 
+const BESIDE_TOP = 1;
+const BESIDE_BOTTOM = 2;
+
+/**
+ * collidedWithObjectInternal's look at the slopes beside the player
+ * (Player.nearSlopes) before it meets block `i`'s box, or an edge strip of a
+ * slope (`strip`), `x0`..`y1`.
+ *
+ * On or just off a slope, or for a strip, every nearby slope is looked at;
+ * otherwise only the one stood on and those the block's position lies
+ * strictly inside across x. One counts if its box at 1.2 times its width and
+ * 1.1 times its height (before a quarter turn swaps them) touches both the
+ * block and the player. Its face is then read over the block, at the block's
+ * left or right edge, the end the face is lowest (highest for a ceiling
+ * slope): a floor slope, or the one stood on, whose face is within 2 of the
+ * block's top or above it sets BESIDE_TOP; a ceiling slope, or the one stood
+ * on, whose face is within 2 of the block's bottom or below it sets
+ * BESIDE_BOTTOM. Neither counts without a slope met at all, and in a
+ * platformer, on or just off a slope, the slopes are dropped when the block is
+ * above the feet and the slope stood on was not upside down, or the other way
+ * round. The block's position is its box's centre here.
+ * [gdp PlayerObject::collidedWithObjectInternal, gd-ida-decomp.cpp
+ *  :151680-151767 (the look; v50 a slope met, v172 BESIDE_TOP, v170
+ *  BESIDE_BOTTOM), :151811-151823 (the platformer's drop, +1960 the slope's
+ *  upside-down flag, set at :157796); 2.209
+ *  PlayerObject::collidedWithObjectInternal, the same loop;
+ *  GameObject::getObjectRect(float, float) :170812-170847 (the scale, then the
+ *  swap); slopeYPos(CCRect) :170601-170620]
+ */
+function besideSlope(
+  p: Player,
+  o: ObjectSet,
+  i: number,
+  plat: boolean,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  strip: boolean,
+  objAboveFeet: boolean,
+): number {
+  const slopes = p.nearSlopes;
+  if (slopes.length === 0) return 0;
+  const all = p.onSlope || p.wasOnSlope || strip;
+  const posX = o.cx[i];
+  const half = p.hitboxSize() * 0.5;
+  const px0 = p.x - half;
+  const py0 = p.y - half;
+  const px1 = p.x + half;
+  const py1 = p.y + half;
+  let met = false;
+  let out = 0;
+  for (let k = 0; k < slopes.length; k++) {
+    const s = slopes[k];
+    const sx0 = Math.min(o.x0[s], o.x1[s]);
+    const sx1 = Math.max(o.x0[s], o.x1[s]);
+    if (!all && s !== p.slopeIdx && !(sx0 < posX && posX < sx1)) continue;
+    const sy0 = Math.min(o.y0[s], o.y1[s]);
+    const sy1 = Math.max(o.y0[s], o.y1[s]);
+    const turned = o.rotDeg[s] === 90 || o.rotDeg[s] === 270;
+    const ex = (sx1 - sx0) * (turned ? 0.55 : 0.6);
+    const ey = (sy1 - sy0) * (turned ? 0.6 : 0.55);
+    const cx = (sx0 + sx1) * 0.5;
+    const cy = (sy0 + sy1) * 0.5;
+    if (!rectsTouch(x0, y0, x1, y1, cx - ex, cy - ey, cx + ex, cy + ey)) continue;
+    if (!rectsTouch(px0, py0, px1, py1, cx - ex, cy - ey, cx + ex, cy + ey)) continue;
+    met = true;
+    const uphill = (o.flags[s] & F_UPHILL) !== 0;
+    const top = (o.flags[s] & F_SOLID_ABOVE) !== 0;
+    const face = o.slopeYPos(s, uphill !== top ? x0 : x1);
+    if (face + 2 >= y1 && (!top || s === p.slopeIdx)) out |= BESIDE_TOP;
+    if (face - 2 <= y0 && (top || s === p.slopeIdx)) out |= BESIDE_BOTTOM;
+    if (out === (BESIDE_TOP | BESIDE_BOTTOM)) break;
+  }
+  if (plat && (p.onSlope || p.wasOnSlope) && objAboveFeet !== p.slopeUpsideDown) met = false;
+  return met ? out : 0;
+}
+
 /** checkSnapJumpToObject: re-align x by up to the stair tolerance when landing on a stair pattern. [gdp] */
 export function checkSnapJumpToObject(p: Player, o: ObjectSet, i: number): void {
   const posX = p.x;
@@ -1375,7 +1507,7 @@ function preSlopeCollision(p: Player, o: ObjectSet, i: number, plat: boolean, wa
   let result = R_NONE;
   const strip = (x0: number, y0: number, x1: number, y1: number): void => {
     if (result === R_DIE || !rectsTouch(px0, py0, px1, py1, x0, y0, x1, y1)) return;
-    const r = collideSolid(p, o, i, plat, x0, y0, x1, y1);
+    const r = collideSolid(p, o, i, plat, x0, y0, x1, y1, true);
     if (r === R_DIE || r === R_BREAK) result = r;
   };
 
@@ -1393,6 +1525,23 @@ function preSlopeCollision(p: Player, o: ObjectSet, i: number, plat: boolean, wa
     else strip(ox0 + inset, oy0, ox1 - inset, oy0 + 1);
     met = true;
   }
+  if (!met) {
+    // Neither side applied: the slope is beside the player. Off a slope it
+    // joins the pass's nearby slopes, and becomes the remembered one if
+    // there is none, if neither it nor the remembered one is an uphill
+    // floor slope and it lies further left, or if the remembered one is an
+    // uphill floor slope and it lies further right.
+    // The object's position is its box's centre here: a slope's box has no
+    // offset. [gdp preSlopeCollision, gd-ida-decomp.cpp:154230-154252;
+    //  2.209 PlayerObject::preSlopeCollision, the same test]
+    p.nearSlopeStale = false;
+    if (!p.onSlope) {
+      if (!p.nearSlopes.includes(i)) p.nearSlopes.push(i);
+      const cur = p.nearSlope;
+      const upFloor = (k: number): boolean => (o.flags[k] & F_UPHILL) !== 0 && (o.flags[k] & F_SOLID_ABOVE) === 0;
+      if (cur < 0 || (!upFloor(cur) && !upFloor(i) && o.cx[cur] > o.cx[i]) || (upFloor(cur) && o.cx[cur] < o.cx[i])) p.nearSlope = i;
+    }
+  }
   // [:154255-154258]
   if (!met && rectsTouch(px0, py0, px1, py1, ox0, oy0, ox1, oy1)) return SLOPE_CONTINUE;
   return result;
@@ -1405,7 +1554,7 @@ function preSlopeCollision(p: Player, o: ObjectSet, i: number, plat: boolean, wa
 // it is named `descending` here. slopeFloorTop is `solidAbove`.
 // ---------------------------------------------------------------------------
 
-export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean): number {
+export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, forced = false): number {
   const g = p.flipped ? -1 : 1;
   const h = p.hitboxSize();
   const radius = h * 0.5;
@@ -1416,10 +1565,13 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
   const flags = o.flags[i];
   const uphill = (flags & F_UPHILL) !== 0;
   const solidAbove = (flags & F_SOLID_ABOVE) !== 0;
-  const hazardSlope = o.kind[i] === K_HAZARD;
+  // [gdp collidedWithSlopeInternal :157699: +944 sends a met face to LABEL_282]
+  const hazardSlope = (flags & F_HAZARD_SLOPE) !== 0;
   const angle = o.param2[i];
 
-  const pre = preSlopeCollision(p, o, i, plat, uphill === solidAbove, solidAbove);
+  // `forced`, postCollision's snap back onto a slope that moved away, goes
+  // straight to the slope. [gd-ida-decomp.cpp:157236-157237 (a4)]
+  const pre = forced ? SLOPE_CONTINUE : preSlopeCollision(p, o, i, plat, uphill === solidAbove, solidAbove);
   if (pre !== SLOPE_CONTINUE) return pre;
 
   const goingLeft = plat ? p.xVel < 0 : p.reversed;
@@ -1524,7 +1676,14 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
       collided = false;
       if (boolH && g * p.y < g * (newY + floatG)) collided = p.isUfo ? g * p.yVel <= 0 : true;
     }
-    boolI = boolBB && isNewSlope && !plat;
+    // A flying player holding the button up a floor slope (any way in a
+    // platformer) is put on it but keeps its velocity: no hitGround, no
+    // floor contact, only the clamp to at least 2 below. A platformer's
+    // first pass on a new slope lands as usual.
+    // [gd-ida-decomp.cpp:157538-157556 (v116 = 1, or v45 ^ 1 in a
+    //  platformer; v45 is isNewSlope :157402-157413), read at :157797;
+    //  2.209 collidedWithSlopeInternal @00859f00, local_7c]
+    boolI = boolBB && (!plat || !isNewSlope);
   }
 
   if (collided && (hazardSlope || (!plat && p.stateHitHead <= 0 && (isNewSlope || (p.isWave && p.stateDartSlide <= 0))))) return R_DIE;
@@ -1540,6 +1699,11 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
 
   // Commit.
   p.slopeIdx = i;
+  // The slope stood on is also the one last come near, and one of the
+  // pass's nearby slopes. [gdp collidedWithSlopeInternal :157750-157756;
+  //  2.209 PlayerObject::collidedWithSlopeInternal, +0x678, +0x670, +0x6c8]
+  p.nearSlope = i;
+  if (!p.nearSlopes.includes(i)) p.nearSlopes.push(i);
   p.slopeUid = i;
   p.slopeAngle = angle;
   p.slopeAtLow = atLow;
@@ -1559,7 +1723,6 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
   // m_slopeStartTime: only the first tick of a slope run, so the launch it
   // hands over scales with how long the player actually rode it. [gdp line 215]
   if (!p.wasOnSlope) p.slopeStartTick = p.clock;
-  p.collidingWithSlope = true;
   p.slopeUpsideDown = slopeUpsideDown;
 
   if (!boolI) {
@@ -1578,6 +1741,8 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean):
       if (g * old > SLOPE_KEEP_RISING_VELOCITY) p.setYVelocity(old);
       if (plat && Math.abs(angle / DEG) > SLOPE_PLATFORMER_ICE_ANGLE && old < -5 && p.xVel > 0) p.xVel /= 2;
       p.updateCollideBottom(p.y - g * radius, pivotX, pivotY, i);
+      // The slope it stands on. [:157837]
+      p.groundSlope = i;
       // A slope moving up under it gives its speed as the platform's. Upside
       // down the game reads the move's x, not its y, and neither way looks at
       // rotated gameplay. [:157846-157866]
