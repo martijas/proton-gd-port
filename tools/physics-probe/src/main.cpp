@@ -350,22 +350,33 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
         if (!R.trackFound) {
             R.trackFound = true;
+            // The nearest object with that id within 100 units: the editor
+            // may already have moved it a little, and a level's y can be off
+            // by the ground's offset.
             for (auto const& t : c.track) {
                 GameObject* found = nullptr;
+                double best = 100 * 100;
                 for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
-                    if (obj->m_objectID == static_cast<int>(t[0]) && std::abs(obj->getPositionX() - t[1]) < 1 &&
-                        std::abs(obj->getPositionY() - t[2]) < 1) {
+                    if (obj->m_objectID != static_cast<int>(t[0])) continue;
+                    auto pos = obj->getRealPosition();
+                    double dx = pos.x - t[1], dy = pos.y - t[2];
+                    if (dx * dx + dy * dy < best) {
+                        best = dx * dx + dy * dy;
                         found = obj;
-                        break;
                     }
                 }
-                if (!found) log::warn("Physics Probe: no object {} at ({}, {})", t[0], t[1], t[2]);
+                if (found) {
+                    auto pos = found->getRealPosition();
+                    log::info("Physics Probe: tracking object {} found at ({}, {})", t[0], pos.x, pos.y);
+                } else {
+                    log::warn("Physics Probe: no object {} near ({}, {})", t[0], t[1], t[2]);
+                }
                 R.tracked.push_back(found);
             }
         }
         std::vector<std::string> objs;
         for (auto obj : R.tracked) {
-            objs.push_back(obj ? fmt::format("[{:.6f},{:.6f}]", obj->getPositionX(), obj->getPositionY()) : std::string("null"));
+            objs.push_back(obj ? fmt::format("[{:.6f},{:.6f}]", obj->getRealPosition().x, obj->getRealPosition().y) : std::string("null"));
         }
         if (!R.rows.empty()) R.rows += ",";
         R.rows += fmt::format("[{},{:.9f},{},{},[{}]]", R.tick, dt, playerRow(m_player1), p2, fmt::join(objs, ","));
