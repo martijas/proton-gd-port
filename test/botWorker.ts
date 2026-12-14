@@ -19,6 +19,7 @@ import {
   makeRanker,
   playPrefix,
   reportFromState,
+  splitModesSince,
   stepWindow,
   type BotConfig,
   type MacroInput,
@@ -84,6 +85,8 @@ const guide = platformer ? new PlatformerGuide(sim) : null;
 const rank = makeRanker(sim, cfg, clearanceIndex, guide);
 
 const snaps = new Map<number, SimSnapshot>();
+/** Each snapshot's splitModesSince, for cfg.matchModes; none while the players match. */
+const modesSince = new WeakMap<SimSnapshot, number>();
 let nextId = 0;
 const store = (s: SimSnapshot): number => {
   snaps.set(nextId, s);
@@ -95,6 +98,10 @@ function snapOf(id: number): SimSnapshot {
   const s = snaps.get(id);
   if (!s) throw new Error(`no snapshot ${id}`);
   return s;
+}
+
+function tooLongSplit(since: number | undefined): boolean {
+  return since !== undefined && sim.tick - since > cfg.matchModes!;
 }
 
 function expand(req: Int32Array): Omit<ExpandResult, "imported"> {
@@ -114,6 +121,7 @@ function expand(req: Int32Array): Omit<ExpandResult, "imported"> {
   let k = 0;
   for (let i = 0; i < count; i++) {
     const snap = snapOf(req[3 + i * nodes]);
+    const parentSince = modesSince.get(snap);
     for (const move of lists[i]) {
       sim.restore(snap);
       const stepped = stepWindow(sim, twoPlayer, move, D);
@@ -127,7 +135,9 @@ function expand(req: Int32Array): Omit<ExpandResult, "imported"> {
       if (st.finished) num[o + F_OUTCOME] = 2;
       else if (st.dead) num[o + F_OUTCOME] = 1;
       else if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) num[o + F_OUTCOME] = 3;
+      else if (cfg.matchModes !== undefined && tooLongSplit(splitModesSince(sim, parentSince, stepped))) num[o + F_OUTCOME] = 3;
       else {
+        const since = splitModesSince(sim, parentSince, stepped);
         keys.push(bucketKey(sim, move.input, platformer, move.input2));
         const shape = childShape(sim, twoPlayer);
         num[o + F_FORM] = shape.form;
@@ -139,7 +149,9 @@ function expand(req: Int32Array): Omit<ExpandResult, "imported"> {
         const r = rank(move.input, move.input2);
         used += r.used;
         num[o + F_SCORE] = r.score;
-        num[o + F_CHILD] = store(r.snap ?? sim.snapshot());
+        const child = r.snap ?? sim.snapshot();
+        if (since !== undefined) modesSince.set(child, since);
+        num[o + F_CHILD] = store(child);
       }
       k++;
     }
@@ -169,9 +181,23 @@ async function handle(msg: WorkerRequest): Promise<unknown> {
     case "expand": {
       const { req } = msg;
       // Hand-overs first: another worker may be waiting on them.
-      for (const { to, ids } of msg.send) peers[to]!.postMessage(ids.map((id) => exportSnapshot(sim, snapOf(id))));
+      for (const { to, ids } of msg.send)
+        peers[to]!.postMessage(
+          ids.map((id) => {
+            const s = snapOf(id);
+            const e = exportSnapshot(sim, s);
+            const since = modesSince.get(s);
+            if (since !== undefined) e.modesSince = since;
+            return e;
+          }),
+        );
       const imported: number[] = [];
-      for (const from of msg.recv) for (const e of await receive(from)) imported.push(store(importSnapshot(sim, e)));
+      for (const from of msg.recv)
+        for (const e of await receive(from)) {
+          const s = importSnapshot(sim, e);
+          if (e.modesSince !== undefined) modesSince.set(s, e.modesSince);
+          imported.push(store(s));
+        }
       for (let i = 3 + req[1] * 3; i < req.length; i++) snaps.delete(req[i]);
       for (let i = 0; i < req[1]; i++) {
         const at = 3 + i * 3;

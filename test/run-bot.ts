@@ -2,7 +2,7 @@
 //
 //   node --import tsx test/run-bot.ts [levelId|all] [--save] [--save-best] [--replay] [--verbose]
 //                                    [--W=256 --D=4 --ticks=40e6 --ms=90000]
-//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --seed=<n> --ringSize=16]
+//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --matchModes=<ticks> --seed=<n> --ringSize=16]
 //                                    [--from=<tick>] [--threads=<n>] [--minFreeMb=2500]
 //
 // One line per level: "Stereo Madness 87.3% — killed at tick 18804 by hazard
@@ -66,6 +66,7 @@ function parseArgs(argv: string[]): CliArgs {
       else if (key === "backoff") out.config.maxBackoff = value;
       else if (key === "ringSize") out.config.ringSize = value;
       else if (key === "normalSizeAfter") out.config.normalSizeAfter = value;
+      else if (key === "matchModes") out.config.matchModes = value;
       else if (key === "seed") out.seed = value;
       else if (key === "from") out.from = value;
       else if (key === "threads") out.threads = value;

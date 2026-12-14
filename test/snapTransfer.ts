@@ -11,6 +11,8 @@ import type { Sim, SimSnapshot } from "../src/physics/types";
 export interface ExportedSnapshot {
   tick: number;
   data: unknown;
+  /** The bot's matchModes record, which travels with the snapshot. */
+  modesSince?: number;
 }
 
 function plainPlayer(p: object | null, sim: Sim): object | null {

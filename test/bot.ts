@@ -96,6 +96,17 @@ export interface BotConfig {
    * the size portal and walk into a dead end it cannot back out of.
    */
   normalSizeAfter?: number;
+  /**
+   * In a two-player level, a node whose players have been in different
+   * modes (cube and wave, say) for more than this many ticks is dropped. For
+   * a level known never to pair two modes, where a player missing a portal by
+   * a hair leaves the pair split for the rest of the section, and the search
+   * only meets the wall that ends it thousands of ticks later, far past what
+   * it can back out of (GRIEF: player 2 missing the cube portal at 64 % by 2
+   * units, a dead end at 88 %). A split while the two pass a portal one after
+   * the other lasts a few ticks and is kept.
+   */
+  matchModes?: number;
   log?: (message: string) => void;
   /** Called at each dead end with the inputs of the furthest death so far. */
   onDeadEnd?: (inputs: MacroInput[]) => void;
@@ -1015,6 +1026,8 @@ export interface Lineage {
 
 export interface Node {
   snap: SimSnapshot;
+  /** The tick its players' modes first differed, while they still do (see matchModes). */
+  modesSince?: number;
   input: PlayerInput;
   /** Player 2's own input, as the replay tracks it from player 2 events (null: none yet). */
   input2: PlayerInput | null;
@@ -1195,6 +1208,18 @@ export function makeRanker(
 }
 
 /** The search's first node: the sim as it is, nothing pressed. */
+/**
+ * When a node's two players started being in different modes, if they still
+ * are: the parent's tick if it was already split, else the start of the
+ * window just stepped (the earliest the split can have begun). Undefined
+ * once they match again, or with one player.
+ */
+export function splitModesSince(sim: Sim, parentSince: number | undefined, stepped: number): number | undefined {
+  const b = sim.state2;
+  if (!b || b.mode === sim.state.mode) return undefined;
+  return parentSince ?? sim.tick - stepped;
+}
+
 export function rootNode(sim: Sim, snap: SimSnapshot, lineage: Lineage): Node {
   return { snap, input: RELEASE, input2: null, lineage, score: 0, ...childShape(sim, sim.level.header.twoPlayer) };
 }
@@ -1368,12 +1393,14 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
           continue;
         }
         if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) continue;
+        const modesSince = splitModesSince(sim, node.modesSince, stepped);
+        if (modesSince !== undefined && cfg.matchModes !== undefined && sim.tick - modesSince > cfg.matchModes) continue;
         const key = bucketKey(sim, input, platformer, input2);
         const prevIdx = seen.get(key);
         const shape = childShape(sim, twoPlayer);
         const { score, snap } = rank(input, input2);
         if (prevIdx !== undefined && next[prevIdx].score >= score) continue;
-        const child: Node = { snap: snap ?? sim.snapshot(), input, input2, lineage, score, ...shape };
+        const child: Node = { snap: snap ?? sim.snapshot(), input, input2, lineage, score, ...shape, modesSince };
         if (prevIdx !== undefined) next[prevIdx] = child;
         else {
           seen.set(key, next.length);

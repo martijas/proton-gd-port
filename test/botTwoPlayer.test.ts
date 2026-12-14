@@ -97,3 +97,16 @@ test("the first split window says where player 2 is, so the replay gives it its 
   const [, holdP2] = classic.of(true, RELEASE);
   assert.deepEqual(moveEvents(releaseBoth, holdP2, 98), [{ frame: 98, button: 1, player2: true, down: true }]);
 });
+
+test("matchModes: a split between the players' modes is timed from when it began", async () => {
+  const { splitModesSince } = await import("./bot");
+  const fake = (tick: number, a: string, b: string | null) =>
+    ({ tick, state: { mode: a }, state2: b === null ? null : { mode: b } }) as unknown as Parameters<typeof splitModesSince>[0];
+  // One player, or two in the same mode: nothing to time.
+  assert.equal(splitModesSince(fake(100, "cube", null), undefined, 2), undefined);
+  assert.equal(splitModesSince(fake(100, "wave", "wave"), 90, 2), undefined);
+  // A split that just began dates from the start of the window stepped.
+  assert.equal(splitModesSince(fake(100, "cube", "wave"), undefined, 2), 98);
+  // One that carries on keeps its first tick, however long it lasts.
+  assert.equal(splitModesSince(fake(5000, "cube", "wave"), 98, 2), 98);
+});
