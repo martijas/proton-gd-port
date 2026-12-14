@@ -116,6 +116,15 @@ export interface BotConfig {
    * over the x itself is still caught.
    */
   requireModes?: readonly { x: number; mode: string }[];
+  /**
+   * Item limits: a node whose item counter is above the limit is dropped. For
+   * a level that counts presses and arms a hazard far ahead when there are too
+   * many, which the search only meets long after the presses it cannot take
+   * back (GRIEF: a Touch trigger at 87.5 % adds 1 to item 2 on every press, and
+   * a Count trigger arms a hidden spike in front of the teleport at 88.1 % once
+   * it reaches 6).
+   */
+  itemLimits?: readonly { item: number; max: number }[];
   log?: (message: string) => void;
   /** Called at each dead end with the inputs of the furthest death so far. */
   onDeadEnd?: (inputs: MacroInput[]) => void;
@@ -1239,6 +1248,13 @@ export function missesRequiredMode(cfg: Pick<BotConfig, "requireModes">, st: { x
   return false;
 }
 
+/** Whether one of cfg.itemLimits' counters is over its limit. */
+export function overItemLimit(cfg: Pick<BotConfig, "itemLimits">, sim: Sim): boolean {
+  if (!cfg.itemLimits) return false;
+  for (const l of cfg.itemLimits) if (sim.triggers.itemCount(l.item) > l.max) return true;
+  return false;
+}
+
 export function rootNode(sim: Sim, snap: SimSnapshot, lineage: Lineage): Node {
   return { snap, input: RELEASE, input2: null, lineage, score: 0, ...childShape(sim, sim.level.header.twoPlayer) };
 }
@@ -1413,6 +1429,7 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
         }
         if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) continue;
         if (missesRequiredMode(cfg, st)) continue;
+        if (overItemLimit(cfg, sim)) continue;
         const modesSince = splitModesSince(sim, node.modesSince, stepped);
         if (modesSince !== undefined && cfg.matchModes !== undefined && sim.tick - modesSince > cfg.matchModes) continue;
         const key = bucketKey(sim, input, platformer, input2);

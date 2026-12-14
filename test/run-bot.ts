@@ -2,7 +2,7 @@
 //
 //   node --import tsx test/run-bot.ts [levelId|all] [--save] [--save-best] [--replay] [--verbose]
 //                                    [--W=256 --D=4 --ticks=40e6 --ms=90000]
-//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --matchModes=<ticks> --requireModes=<x>:<mode>,... --seed=<n> --ringSize=16]
+//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --matchModes=<ticks> --requireModes=<x>:<mode>,... --itemLimits=<item>:<max>,... --seed=<n> --ringSize=16]
 //                                    [--from=<tick>] [--threads=<n>] [--minFreeMb=2500]
 //
 // One line per level: "Stereo Madness 87.3% — killed at tick 18804 by hazard
@@ -52,7 +52,17 @@ function parseArgs(argv: string[]): CliArgs {
     else if (arg === "--save-best") out.saveBest = true;
     else if (arg === "--replay") out.replayOnly = true;
     else if (arg === "--verbose" || arg === "-v") out.verbose = true;
-    else if (arg.startsWith("--requireModes=")) {
+    else if (arg.startsWith("--itemLimits=")) {
+      // item:max,item:max — see BotConfig.itemLimits.
+      out.config.itemLimits = arg
+        .slice("--itemLimits=".length)
+        .split(",")
+        .map((spec) => {
+          const [item, max] = spec.split(":").map(Number);
+          if (!Number.isFinite(item) || !Number.isFinite(max)) throw new Error(`Expected item:max in ${arg}`);
+          return { item, max };
+        });
+    } else if (arg.startsWith("--requireModes=")) {
       // x:mode,x:mode — see BotConfig.requireModes.
       out.config.requireModes = arg
         .slice("--requireModes=".length)
