@@ -2,6 +2,10 @@
 # file is on the card's "bootfs" drive), then put the card in the Pi and turn
 # it on. Write each value straight after the "=", with no quotes.
 #
+# While the Pi's green light beats like a heart, it is setting itself up and
+# writing to this card: wait until it stops before you unplug it, or a file
+# here can be wiped. The first start takes about 10 minutes.
+#
 # The Pi reads this file at every start. Once it has stored the Wi-Fi
 # password and the ngrok token somewhere safe, it replaces them here with
 # (saved). To change one later, write the new value over "(saved)".

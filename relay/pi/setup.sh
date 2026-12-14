@@ -19,8 +19,17 @@ flock 9
 exec >>"$LOG" 2>&1
 echo "=== $(date -Is) setup"
 
+# The green light beats like a heart while this runs, and goes back to
+# normal when it's done, so you can see when the Pi is safe to unplug. The
+# card is written to while it runs; pulling the power then can wipe a file.
+LED=$(ls -d /sys/class/leds/ACT /sys/class/leds/led0 2>/dev/null | head -1)
+[ -n "$LED" ] && echo heartbeat >"$LED/trigger" 2>/dev/null
+done_led() { sync; [ -n "$LED" ] && echo mmc0 >"$LED/trigger" 2>/dev/null; }
+trap done_led EXIT
+
 status() {
-  { echo "Geometry Dash relay, $(date '+%Y-%m-%d %H:%M')"; echo; printf '%s\n' "$@"; } >"$STATUS"
+  { echo "Geometry Dash relay, $(date '+%Y-%m-%d %H:%M')"; echo; printf '%s\n' "$@"; } >"$STATUS.new"
+  sync "$STATUS.new"; mv -f "$STATUS.new" "$STATUS"; sync "$BOOT"
   echo "status: $*"
 }
 
@@ -33,7 +42,12 @@ get() {
   printf '%s' "$v"
 }
 # Replaces a value on the card once it is stored on the Pi.
-mark_saved() { sed -i "s/^\([[:space:]]*$1[[:space:]]*=\).*/\1(saved)/" "$CONF"; }
+# Written to a new file and swapped in, each step flushed to the card, so a
+# power cut leaves the old file or the new one, not neither.
+mark_saved() {
+  sed "s/^\([[:space:]]*$1[[:space:]]*=\).*/\1(saved)/" "$CONF" >"$CONF.new" && sync "$CONF.new" \
+    && mv -f "$CONF.new" "$CONF" && sync "$BOOT"
+}
 
 TOKEN=$(get NGROK_AUTHTOKEN)
 DOMAIN=$(get NGROK_DOMAIN); DOMAIN=${DOMAIN#https://}; DOMAIN=${DOMAIN%%/*}

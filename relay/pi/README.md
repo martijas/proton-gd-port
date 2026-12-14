@@ -24,7 +24,9 @@ Any Pi that runs 64-bit Raspberry Pi OS works: a Pi 3 with 1 GB is plenty.
    - Optionally `SSH_PUBLIC_KEY`, to log in as `relay` over your network.
 3. **Start the Pi** with the card in. The first start takes about 10 minutes:
    it installs Node.js and ngrok and starts the relay. After that it starts by
-   itself whenever the Pi has power.
+   itself whenever the Pi has power. **While the green light beats like a
+   heart, it is still setting up: don't unplug it until that stops.** Pulling
+   the power while it writes to the card can wipe a file there.
 4. **Check it.** Open `https://<your domain>/getGJLevels21.php` in a browser.
    *That request is a POST* means the relay is up. You can also read
    `gd-relay-status.txt` on the bootfs drive (turn the Pi off first), which
