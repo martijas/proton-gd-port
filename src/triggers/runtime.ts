@@ -1320,6 +1320,8 @@ export class TriggerRuntime {
    *  with +728, processRotationActions :440008-440016, :440043-440051]
    */
   private readonly fixedAngle: Uint8Array | null;
+  /** Objects whose x no move can change, in a classic level (see shouldLockX); null in a platformer. */
+  private readonly lockX: Uint8Array | null;
   private rng: Lcg;
   private readonly firedSlot: Int32Array;
   /**
@@ -1476,6 +1478,7 @@ export class TriggerRuntime {
       header.platformer,
     );
     this.fixedAngle = level.header.allowStaticRotate ? null : fixedAngles(objs);
+    this.lockX = level.header.platformer ? null : lockedX(level.objects);
     if (index.hasPlayerFollow) this.yHistory = new Float32Array(Y_HISTORY_SLOTS);
     for (const spec of index.byObject.values()) {
       if (spec.id !== 1814) continue;
@@ -3546,6 +3549,17 @@ export class TriggerRuntime {
       out[3] = out[8];
       out[4] = px - out[7] * at.x;
       out[5] = py - out[8] * at.y;
+    }
+    // A speed portal, a trigger and a few others keep their x in a classic
+    // level: a move, a follow and an area offset change only their y. A
+    // rotation still carries them round, so a turned one keeps its x move.
+    // [gdp GJBaseGameLayer::addObject :201370 and GameObject::customSetup
+    //  :181244 (+608 = shouldLockX unless kA22, platformer); moveObjects
+    //  :427742, moveObjectsSilent :427884, processFollowActions :428425 and
+    //  addToTempOffset :167197 skip x for it; processRotationActions
+    //  :439994-440003 does not]
+    if (any && this.lockX !== null && this.lockX[objectIndex] === 1 && out[0] === 1 && out[1] === 0 && out[2] === 0 && out[3] === 1) {
+      out[4] = 0;
     }
     return any;
   }
@@ -6376,6 +6390,44 @@ function commandPass(c: Command): number {
  * slopes, which the object set keeps as K_SOLID and K_SLOPE. The set leaves out
  * an object with key 121, as the game makes one decoration.
  */
+/**
+ * GameObject::shouldLockX: the object ids whose x a move leaves alone in a
+ * classic level. Speed portals (200-203, 1334), most triggers, and a few
+ * others. [gdp GameObject::shouldLockX, gd-ida-decomp.cpp:166512-166640]
+ */
+export function shouldLockX(id: number): boolean {
+  if (id > 1917) {
+    if (id > 3021) {
+      if (id > 3609) return id === 3640 || id === 3612 || id === 3613 || (id >= 3660 && id <= 3662);
+      if (id >= 3602) return true;
+      if (id < 3023) return false;
+      if (id <= 3024) return true;
+      return id >= 3029 && id <= 3031;
+    }
+    if (id >= 3006) return true;
+    if (id > 2068) return id === 2925 || id === 2900 || id === 2901 || id === 2999;
+    if (id >= 2067 || id === 2015) return true;
+    return id === 1934 || id === 1935 || id === 2062;
+  }
+  if (id >= 1912 || id === 915) return true;
+  if (id >= 916) {
+    if (id > 1347) return id === 1812 || id === 1814 || id === 1815 || id === 1616;
+    if (id >= 1346 || id === 1049) return true;
+    return id === 1006 || id === 1007 || id === 1268 || id === 1334;
+  }
+  if (id === 105) return true;
+  if (id > 105) return id === 744 || (id >= 200 && id <= 203) || (id >= 899 && id <= 901);
+  if (id < 22) return false;
+  if (id > 34) return id >= 55 && id <= 59;
+  return true;
+}
+
+function lockedX(objects: readonly LevelObject[]): Uint8Array {
+  const out = new Uint8Array(objects.length);
+  for (let i = 0; i < objects.length; i++) out[i] = shouldLockX(objects[i].id) ? 1 : 0;
+  return out;
+}
+
 function fixedAngles(objs: ObjectSet): Uint8Array {
   const out = new Uint8Array(objs.n);
   for (let i = 0; i < objs.n; i++) out[i] = objs.kind[i] === K_SOLID || objs.kind[i] === K_SLOPE ? 1 : 0;
