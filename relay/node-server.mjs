@@ -34,7 +34,39 @@ function readBody(req) {
   });
 }
 
+/**
+ * One line per request on stdout, for the journal and pi/dashboard.mjs. No
+ * client addresses and no request bodies: the endpoint, the result, how long
+ * it took, how big the answer was, and which site asked.
+ */
+function logRequest(req, res, started) {
+  let origin = "";
+  try {
+    origin = req.headers.origin ? new URL(req.headers.origin).host : "";
+  } catch {}
+  const line = {
+    t: Date.now(),
+    m: req.method,
+    p: (req.url ?? "/").split("?")[0].slice(0, 80),
+    s: res.statusCode,
+    u: String(res.getHeader("x-upstream-status") ?? ""),
+    ms: Math.round(performance.now() - started),
+    b: Number(res.getHeader("content-length")) || res.bytesOut || 0,
+    o: origin,
+    a: res.writableFinished ? 0 : 1,
+  };
+  console.log("REQ " + JSON.stringify(line));
+}
+
 const server = http.createServer(async (req, res) => {
+  const started = performance.now();
+  res.bytesOut = 0;
+  const write = res.write.bind(res);
+  res.write = (chunk, ...rest) => {
+    if (chunk) res.bytesOut += chunk.length;
+    return write(chunk, ...rest);
+  };
+  res.once("close", () => logRequest(req, res, started));
   try {
     const headers = new Headers();
     for (const [name, value] of Object.entries(req.headers)) {

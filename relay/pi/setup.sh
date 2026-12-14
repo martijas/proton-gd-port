@@ -121,9 +121,11 @@ fi
 
 # --- The relay ---------------------------------------------------------------
 install -d -m 755 /opt/gd-relay
-for f in worker.js node-server.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
+for f in worker.js node-server.mjs dashboard.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
 install -m 755 "$SRC/update.sh" /opt/gd-relay/update.sh
-for u in gd-relay.service gd-relay-ngrok.service gd-relay-setup.service gd-relay-update.service gd-relay-update.timer; do
+install -d -m 755 /etc/polkit-1/rules.d
+install -m 644 "$SRC/50-gd-relay-dashboard.rules" /etc/polkit-1/rules.d/50-gd-relay-dashboard.rules
+for u in gd-relay.service gd-relay-ngrok.service gd-relay-setup.service gd-relay-update.service gd-relay-update.timer gd-relay-dashboard.service; do
   install -m 644 "$SRC/$u" /etc/systemd/system/$u
 done
 
@@ -138,7 +140,7 @@ fi
 [ -n "$DOMAIN" ] && printf 'NGROK_DOMAIN=%s\n' "$DOMAIN" >/etc/gd-relay/domain.env
 
 systemctl daemon-reload
-systemctl enable gd-relay-setup.service gd-relay-update.timer >/dev/null 2>&1
+systemctl enable gd-relay-setup.service gd-relay-update.timer gd-relay-dashboard.service >/dev/null 2>&1
 systemctl start gd-relay-update.timer
 systemctl enable gd-relay.service >/dev/null 2>&1
 systemctl restart gd-relay.service

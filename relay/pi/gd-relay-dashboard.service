@@ -1,0 +1,34 @@
+[Unit]
+Description=Geometry Dash relay status screen on the Pi's monitor
+After=gd-relay.service systemd-user-sessions.service
+# It takes over the first console from the login prompt.
+Conflicts=getty@tty1.service
+Before=getty@tty1.service
+
+[Service]
+# A console font with the box and block characters the screen draws with,
+# 10x20 so a 1080p monitor shows 192 x 54. "+" runs it with full rights.
+ExecStartPre=-+/usr/bin/setfont -C /dev/tty1 /usr/share/consolefonts/Uni2-TerminusBold20x10.psf.gz
+ExecStart=/usr/bin/node /opt/gd-relay/dashboard.mjs
+Restart=always
+RestartSec=5
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Environment=TERM=linux LANG=C.UTF-8
+# Reads the journal and the Pi's sensors. Its commands can only manage the
+# relay's own services and reboot or power off (50-gd-relay-dashboard.rules).
+DynamicUser=yes
+SupplementaryGroups=systemd-journal video
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=100M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

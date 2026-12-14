@@ -32,5 +32,13 @@ if [ $changed = 1 ]; then
     rm -f /opt/gd-relay/*.new
   fi
 fi
+# The status screen updates on its own: it only reads, so a broken one can't
+# take the relay down, and systemd restarts it.
+if curl -fsSL --max-time 60 "$REPO/pi/dashboard.mjs" -o "$tmp/dashboard.mjs" && node --check "$tmp/dashboard.mjs" &&
+  ! cmp -s "$tmp/dashboard.mjs" /opt/gd-relay/dashboard.mjs; then
+  install -m 644 "$tmp/dashboard.mjs" /opt/gd-relay/dashboard.mjs
+  echo "status screen updated"
+  systemctl try-restart gd-relay-dashboard.service
+fi
 [ -f /etc/gd-relay/ngrok.yml ] && /usr/local/bin/ngrok update --config=/etc/gd-relay/ngrok.yml >/dev/null 2>&1 && systemctl try-restart gd-relay-ngrok.service
 exit 0

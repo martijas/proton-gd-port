@@ -26,6 +26,9 @@ ON_CARD = {  # path on the boot partition: file here
     "/gd-relay/gd-relay-setup.service": "gd-relay-setup.service",
     "/gd-relay/gd-relay-update.service": "gd-relay-update.service",
     "/gd-relay/gd-relay-update.timer": "gd-relay-update.timer",
+    "/gd-relay/gd-relay-dashboard.service": "gd-relay-dashboard.service",
+    "/gd-relay/50-gd-relay-dashboard.rules": "50-gd-relay-dashboard.rules",
+    "/gd-relay/dashboard.mjs": "dashboard.mjs",
     "/gd-relay/worker.js": "../worker.js",
     "/gd-relay/node-server.mjs": "../node-server.mjs",
 }

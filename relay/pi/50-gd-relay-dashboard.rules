@@ -1,0 +1,13 @@
+// The status screen's command line (dashboard.mjs) runs as the throwaway user
+// "gd-relay-dashboard". It may start, stop and restart the relay's own
+// services and reboot or power off the Pi; nothing else.
+polkit.addRule(function (action, subject) {
+  if (subject.user !== "gd-relay-dashboard") return polkit.Result.NOT_HANDLED;
+  if (action.id === "org.freedesktop.systemd1.manage-units") {
+    var unit = action.lookup("unit"), verb = action.lookup("verb");
+    var units = ["gd-relay.service", "gd-relay-ngrok.service", "gd-relay-update.service"];
+    if (units.indexOf(unit) >= 0 && ["start", "stop", "restart"].indexOf(verb) >= 0) return polkit.Result.YES;
+  }
+  if (/^org\.freedesktop\.login1\.(reboot|power-off)(-multiple-sessions|-ignore-inhibit)?$/.test(action.id)) return polkit.Result.YES;
+  return polkit.Result.NOT_HANDLED;
+});
