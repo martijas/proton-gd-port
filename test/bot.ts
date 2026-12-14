@@ -107,6 +107,15 @@ export interface BotConfig {
    * the other lasts a few ticks and is kept.
    */
   matchModes?: number;
+  /**
+   * Mode checkpoints: reaching each x in any other mode drops the node. For a
+   * portal off the line the search takes, where skipping it is no faster to
+   * die from (GRIEF's floor UFO portal at 46.7 % and the UFO portal at 58.8 %,
+   * which the verification takes and the search flew over as a wave). The
+   * check covers REQUIRE_MODE_REACH units past the x, so a window that steps
+   * over the x itself is still caught.
+   */
+  requireModes?: readonly { x: number; mode: string }[];
   log?: (message: string) => void;
   /** Called at each dead end with the inputs of the furthest death so far. */
   onDeadEnd?: (inputs: MacroInput[]) => void;
@@ -1220,6 +1229,16 @@ export function splitModesSince(sim: Sim, parentSince: number | undefined, stepp
   return parentSince ?? sim.tick - stepped;
 }
 
+/** How far past a mode checkpoint's x the check still applies. More than a window covers at any speed. */
+export const REQUIRE_MODE_REACH = 200;
+
+/** Whether player 1 is just past one of cfg.requireModes in another mode. */
+export function missesRequiredMode(cfg: Pick<BotConfig, "requireModes">, st: { x: number; mode: string }): boolean {
+  if (!cfg.requireModes) return false;
+  for (const r of cfg.requireModes) if (st.x >= r.x && st.x < r.x + REQUIRE_MODE_REACH && st.mode !== r.mode) return true;
+  return false;
+}
+
 export function rootNode(sim: Sim, snap: SimSnapshot, lineage: Lineage): Node {
   return { snap, input: RELEASE, input2: null, lineage, score: 0, ...childShape(sim, sim.level.header.twoPlayer) };
 }
@@ -1393,6 +1412,7 @@ export function solve(sim: Sim, overrides: Partial<BotConfig> = {}): SolveResult
           continue;
         }
         if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) continue;
+        if (missesRequiredMode(cfg, st)) continue;
         const modesSince = splitModesSince(sim, node.modesSince, stepped);
         if (modesSince !== undefined && cfg.matchModes !== undefined && sim.tick - modesSince > cfg.matchModes) continue;
         const key = bucketKey(sim, input, platformer, input2);

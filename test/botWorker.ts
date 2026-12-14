@@ -19,6 +19,7 @@ import {
   makeRanker,
   playPrefix,
   reportFromState,
+  missesRequiredMode,
   splitModesSince,
   stepWindow,
   type BotConfig,
@@ -135,6 +136,7 @@ function expand(req: Int32Array): Omit<ExpandResult, "imported"> {
       if (st.finished) num[o + F_OUTCOME] = 2;
       else if (st.dead) num[o + F_OUTCOME] = 1;
       else if (cfg.normalSizeAfter !== undefined && st.mini && st.x > cfg.normalSizeAfter) num[o + F_OUTCOME] = 3;
+      else if (missesRequiredMode(cfg, st)) num[o + F_OUTCOME] = 3;
       else if (cfg.matchModes !== undefined && tooLongSplit(splitModesSince(sim, parentSince, stepped))) num[o + F_OUTCOME] = 3;
       else {
         const since = splitModesSince(sim, parentSince, stepped);

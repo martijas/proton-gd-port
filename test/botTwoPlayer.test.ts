@@ -110,3 +110,14 @@ test("matchModes: a split between the players' modes is timed from when it began
   // One that carries on keeps its first tick, however long it lasts.
   assert.equal(splitModesSince(fake(5000, "cube", "wave"), 98, 2), 98);
 });
+
+test("requireModes: a node just past a checkpoint in another mode is dropped", async () => {
+  const { missesRequiredMode, REQUIRE_MODE_REACH } = await import("./bot");
+  const cfg = { requireModes: [{ x: 1000, mode: "ufo" }] };
+  assert.equal(missesRequiredMode(cfg, { x: 999, mode: "wave" }), false);
+  assert.equal(missesRequiredMode(cfg, { x: 1010, mode: "wave" }), true);
+  assert.equal(missesRequiredMode(cfg, { x: 1010, mode: "ufo" }), false);
+  // Well past it the player may have moved on to the next mode.
+  assert.equal(missesRequiredMode(cfg, { x: 1000 + REQUIRE_MODE_REACH, mode: "wave" }), false);
+  assert.equal(missesRequiredMode({}, { x: 1010, mode: "wave" }), false);
+});

@@ -2,7 +2,7 @@
 //
 //   node --import tsx test/run-bot.ts [levelId|all] [--save] [--save-best] [--replay] [--verbose]
 //                                    [--W=256 --D=4 --ticks=40e6 --ms=90000]
-//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --matchModes=<ticks> --seed=<n> --ringSize=16]
+//                                    [--maxW=4096 --backoff=1920 --normalSizeAfter=<x> --matchModes=<ticks> --requireModes=<x>:<mode>,... --seed=<n> --ringSize=16]
 //                                    [--from=<tick>] [--threads=<n>] [--minFreeMb=2500]
 //
 // One line per level: "Stereo Madness 87.3% — killed at tick 18804 by hazard
@@ -52,7 +52,17 @@ function parseArgs(argv: string[]): CliArgs {
     else if (arg === "--save-best") out.saveBest = true;
     else if (arg === "--replay") out.replayOnly = true;
     else if (arg === "--verbose" || arg === "-v") out.verbose = true;
-    else if (arg.startsWith("--")) {
+    else if (arg.startsWith("--requireModes=")) {
+      // x:mode,x:mode — see BotConfig.requireModes.
+      out.config.requireModes = arg
+        .slice("--requireModes=".length)
+        .split(",")
+        .map((spec) => {
+          const [x, mode] = spec.split(":");
+          if (!Number.isFinite(Number(x)) || !mode) throw new Error(`Expected x:mode in ${arg}`);
+          return { x: Number(x), mode };
+        });
+    } else if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       const key = eq < 0 ? arg.slice(2) : arg.slice(2, eq);
       const value = Number(eq < 0 ? "" : arg.slice(eq + 1));
