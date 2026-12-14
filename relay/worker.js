@@ -4,10 +4,11 @@
 // that lets them through. It does what server/serve.mjs's /api/robtop-server
 // tunnel does, for a host with no server of its own.
 //
-// Deploy: Cloudflare dashboard > Workers & Pages > Create > Worker, paste this
-// file over the starter code, Deploy. Or `npx wrangler deploy` in this folder.
-// .github/pages/host-config.json points the Pages copy at it:
-//   https://round-sky-761e.superboom915.workers.dev
+// It runs on a Raspberry Pi behind ngrok (node-server.mjs, pi/), which
+// .github/pages/host-config.json points the Pages copy at:
+//   https://boomlingsrelay.ngrok.app
+// RobTop's servers refuse requests from Cloudflare Workers, so it can't run
+// there.
 //
 // The game posts to <hostApi>/<endpoint>.php and fetches songs from
 // <hostApi>/audio?url=<song address>.

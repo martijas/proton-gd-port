@@ -1,4 +1,4 @@
 {
-  "server": { "mode": "hostApi", "hostApi": "https://round-sky-761e.superboom915.workers.dev" },
+  "server": { "mode": "hostApi", "hostApi": "https://boomlingsrelay.ngrok.app" },
   "hostedBy": "github/martijas"
 }
