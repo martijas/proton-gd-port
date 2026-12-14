@@ -21,7 +21,8 @@ TTYVHangup=yes
 Environment=TERM=linux LANG=C.UTF-8
 # Reads the journal and the Pi's sensors. Its commands can only manage the
 # relay's own services and reboot or power off (50-gd-relay-dashboard.rules).
-DynamicUser=yes
+User=gd-relay-dashboard
+Group=gd-relay-dashboard
 SupplementaryGroups=systemd-journal video
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -123,6 +123,10 @@ fi
 install -d -m 755 /opt/gd-relay
 for f in worker.js node-server.mjs dashboard.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
 install -m 755 "$SRC/update.sh" /opt/gd-relay/update.sh
+# The status screen's own user: no home, no shell, no password. (A dynamic
+# user has no name here, since Pi OS doesn't resolve systemd's users, and
+# the polkit rule needs one.)
+id -u gd-relay-dashboard >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gd-relay-dashboard
 install -d -m 755 /etc/polkit-1/rules.d
 install -m 644 "$SRC/50-gd-relay-dashboard.rules" /etc/polkit-1/rules.d/50-gd-relay-dashboard.rules
 for u in gd-relay.service gd-relay-ngrok.service gd-relay-setup.service gd-relay-update.service gd-relay-update.timer gd-relay-dashboard.service; do
