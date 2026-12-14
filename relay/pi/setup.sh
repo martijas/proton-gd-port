@@ -62,6 +62,9 @@ if [ -n "$WIFI_COUNTRY" ]; then
 fi
 if [ -n "$WIFI_NAME" ] && [ "$WIFI_PASSWORD" != "(saved)" ]; then
   rfkill unblock wifi || true
+  # A power cut while this was last saved can leave an empty file behind,
+  # which NetworkManager can neither load nor delete by name.
+  find /etc/NetworkManager/system-connections -maxdepth 1 -name 'gd-relay-wifi*' -size 0 -delete 2>/dev/null || true
   nmcli connection delete gd-relay-wifi >/dev/null 2>&1 || true
   if [ -n "$WIFI_PASSWORD" ]; then
     nmcli connection add type wifi ifname wlan0 con-name gd-relay-wifi ssid "$WIFI_NAME" \
@@ -69,6 +72,7 @@ if [ -n "$WIFI_NAME" ] && [ "$WIFI_PASSWORD" != "(saved)" ]; then
   else
     nmcli connection add type wifi ifname wlan0 con-name gd-relay-wifi ssid "$WIFI_NAME" connection.autoconnect yes
   fi
+  sync
   nmcli connection up gd-relay-wifi || true
   [ -n "$WIFI_PASSWORD" ] && mark_saved WIFI_PASSWORD
 fi

@@ -17,5 +17,15 @@ users:
 ssh_pwauth: false
 disable_root: true
 
-runcmd:
-  - [bash, /boot/firmware/gd-relay/setup.sh]
+# Setup runs from cloud-init's per-boot scripts until it has installed its own
+# boot service. A runcmd runs once per instance: if the power goes during the
+# first boot, cloud-init still counts it as done and setup never runs again.
+# bootcmd runs on every boot, so it puts the per-boot script back each time.
+bootcmd:
+  - - sh
+    - -c
+    - >-
+      mkdir -p /var/lib/cloud/scripts/per-boot &&
+      printf '#!/bin/sh\nsystemctl is-enabled --quiet gd-relay-setup.service || exec bash /boot/firmware/gd-relay/setup.sh\n'
+      > /var/lib/cloud/scripts/per-boot/gd-relay.sh &&
+      chmod 755 /var/lib/cloud/scripts/per-boot/gd-relay.sh
