@@ -1,0 +1,82 @@
+// Runs worker.js (the relay) as a plain Node server, for a machine of your own
+// such as the Raspberry Pi in relay/pi. It listens on 127.0.0.1 only: ngrok,
+// on the same machine, is what the internet reaches it through.
+//
+//   node node-server.mjs            (HOST and PORT from the environment,
+//                                    default 127.0.0.1:8787)
+
+import http from "node:http";
+import relay from "./worker.js";
+
+const HOST = process.env.HOST ?? "127.0.0.1";
+const PORT = Number(process.env.PORT ?? 8787);
+/** The game's forms are a few hundred bytes; worker.js allows 8 KB. */
+const MAX_BODY = 16 * 1024;
+const HOP_BY_HOP = new Set(["connection", "keep-alive", "transfer-encoding", "upgrade", "host", "content-length"]);
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY) {
+        // Stop keeping it (the rest is read and dropped) and answer.
+        req.removeAllListeners("data");
+        req.resume();
+        reject(new Error("too big"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (HOP_BY_HOP.has(name) || value === undefined) continue;
+      for (const v of Array.isArray(value) ? value : [value]) headers.append(name, v);
+    }
+    const hasBody = req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
+    let body;
+    if (hasBody) {
+      try {
+        body = await readBody(req);
+      } catch {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end('{"message":"That request is too big."}', () => req.socket.destroy());
+        return;
+      }
+    }
+    const request = new Request(new URL(req.url ?? "/", "http://relay.local"), { method: req.method, headers, body });
+    const response = await relay.fetch(request);
+    const out = {};
+    response.headers.forEach((value, name) => {
+      out[name] = value;
+    });
+    res.writeHead(response.status, out);
+    if (!response.body || req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    // Songs are several MB: stream them instead of holding them in memory.
+    const reader = response.body.getReader();
+    req.on("close", () => void reader.cancel().catch(() => {}));
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!res.write(value)) await new Promise((r) => res.once("drain", r));
+    }
+    res.end();
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json" });
+    res.end();
+  }
+});
+
+server.listen(PORT, HOST, () => console.log(`relay listening on http://${HOST}:${PORT}`));

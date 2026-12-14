@@ -1,0 +1,27 @@
+[Unit]
+Description=Geometry Dash level-server relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/gd-relay/node-server.mjs
+Environment=HOST=127.0.0.1 PORT=8787
+Restart=always
+RestartSec=3
+# Its own throwaway user, and nothing it doesn't need.
+DynamicUser=yes
+MemoryMax=200M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

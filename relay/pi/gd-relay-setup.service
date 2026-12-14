@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply the Geometry Dash relay's settings from the card
+After=NetworkManager.service cloud-init.target
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /boot/firmware/gd-relay/setup.sh
+
+[Install]
+WantedBy=multi-user.target

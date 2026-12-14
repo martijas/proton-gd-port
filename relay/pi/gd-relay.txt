@@ -1,0 +1,25 @@
+# Geometry Dash relay: settings. Fill these in after flashing the card (this
+# file is on the card's "bootfs" drive), then put the card in the Pi and turn
+# it on. Write each value straight after the "=", with no quotes.
+#
+# The Pi reads this file at every start. Once it has stored the Wi-Fi
+# password and the ngrok token somewhere safe, it replaces them here with
+# (saved). To change one later, write the new value over "(saved)".
+
+# Your ngrok authtoken: dashboard.ngrok.com > Getting Started > Your Authtoken.
+NGROK_AUTHTOKEN=
+
+# Your reserved ngrok domain, without https:// (dashboard.ngrok.com > Domains).
+# For example: my-gd-relay.ngrok.app
+NGROK_DOMAIN=
+
+# Wi-Fi. Leave WIFI_NAME empty if the Pi is on an Ethernet cable.
+# A Pi 3 Model B only sees 2.4 GHz networks; a 3 B+ sees 5 GHz too.
+WIFI_NAME=
+WIFI_PASSWORD=
+# Your country's two-letter code. Wi-Fi stays off until it is set.
+WIFI_COUNTRY=US
+
+# Optional: an SSH public key (one line, "ssh-ed25519 AAAA..."), to log in as
+# "relay" over your network. Leave it empty and SSH stays off.
+SSH_PUBLIC_KEY=

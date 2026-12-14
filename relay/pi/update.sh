@@ -1,0 +1,36 @@
+#!/bin/bash
+# Keeps the relay in step with relay/ on GitHub's main branch, as Proton
+# Catalog keeps the game, and keeps ngrok current. A file that fails to
+# download or doesn't parse is skipped and the running copy kept.
+set -u
+REPO=https://raw.githubusercontent.com/martijas/proton-gd-port/main/relay
+changed=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for f in worker.js node-server.mjs; do
+  if curl -fsSL --max-time 60 "$REPO/$f" -o "$tmp/$f" && [ -s "$tmp/$f" ]; then
+    :
+  else
+    echo "couldn't download $f; keeping the current one"
+    continue
+  fi
+  if ! cmp -s "$tmp/$f" "/opt/gd-relay/$f"; then
+    install -m 644 "$tmp/$f" "/opt/gd-relay/$f.new"
+    changed=1
+  fi
+done
+if [ $changed = 1 ]; then
+  for f in worker.js node-server.mjs; do [ -f "/opt/gd-relay/$f.new" ] || cp "/opt/gd-relay/$f" "/opt/gd-relay/$f.new"; done
+  # Check the new pair loads before swapping it in.
+  mkdir -p "$tmp/check" && cp /opt/gd-relay/worker.js.new "$tmp/check/worker.js" && cp /opt/gd-relay/node-server.mjs.new "$tmp/check/node-server.mjs"
+  if node --input-type=module -e "import('$tmp/check/worker.js').then(m => { if (typeof m.default?.fetch !== 'function') process.exit(1) })" && node --check "$tmp/check/node-server.mjs"; then
+    for f in worker.js node-server.mjs; do mv "/opt/gd-relay/$f.new" "/opt/gd-relay/$f"; done
+    echo "relay updated"
+    systemctl restart gd-relay.service
+  else
+    echo "the new relay didn't load; keeping the current one"
+    rm -f /opt/gd-relay/*.new
+  fi
+fi
+[ -f /etc/gd-relay/ngrok.yml ] && /usr/local/bin/ngrok update --config=/etc/gd-relay/ngrok.yml >/dev/null 2>&1 && systemctl try-restart gd-relay-ngrok.service
+exit 0

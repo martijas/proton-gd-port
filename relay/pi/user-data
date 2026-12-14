@@ -1,0 +1,21 @@
+#cloud-config
+# Geometry Dash relay: first boot. Makes the "relay" user (no password; log in
+# with the SSH key from gd-relay.txt, if you gave one) and hands over to
+# gd-relay/setup.sh, which does the rest and runs again at every start.
+
+hostname: gd-relay
+manage_etc_hosts: true
+
+users:
+  - name: relay
+    gecos: Geometry Dash relay
+    groups: [adm, sudo, netdev]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+
+ssh_pwauth: false
+disable_root: true
+
+runcmd:
+  - [bash, /boot/firmware/gd-relay/setup.sh]

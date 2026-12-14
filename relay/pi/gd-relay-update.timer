@@ -1,0 +1,11 @@
+[Unit]
+Description=Update the Geometry Dash relay daily
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1d
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

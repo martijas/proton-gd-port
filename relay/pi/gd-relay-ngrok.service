@@ -1,0 +1,32 @@
+[Unit]
+Description=ngrok tunnel to the Geometry Dash relay
+After=gd-relay.service network-online.target
+Wants=network-online.target
+Requires=gd-relay.service
+ConditionPathExists=/etc/gd-relay/ngrok.yml
+
+[Service]
+EnvironmentFile=/etc/gd-relay/domain.env
+# The token is handed over as a credential (%d is where systemd puts it), so
+# this throwaway user can read it while the file stays root's.
+LoadCredential=ngrok.yml:/etc/gd-relay/ngrok.yml
+Environment=HOME=/tmp
+ExecStart=/usr/local/bin/ngrok http 127.0.0.1:8787 --url=https://${NGROK_DOMAIN} --config=%d/ngrok.yml --log=stdout
+Restart=always
+RestartSec=10
+DynamicUser=yes
+MemoryMax=200M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
