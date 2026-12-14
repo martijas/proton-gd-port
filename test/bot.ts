@@ -122,9 +122,11 @@ export interface BotConfig {
    * many, which the search only meets long after the presses it cannot take
    * back (GRIEF: a Touch trigger at 87.5 % adds 1 to item 2 on every press, and
    * a Count trigger arms a hidden spike in front of the teleport at 88.1 % once
-   * it reaches 6).
+   * it reaches 6). With untilX the limit only holds while player 1 is short
+   * of that x: past the hazard the counter no longer matters, and holding the
+   * search to it there would cost it the presses the next section needs.
    */
-  itemLimits?: readonly { item: number; max: number }[];
+  itemLimits?: readonly { item: number; max: number; untilX?: number }[];
   log?: (message: string) => void;
   /** Called at each dead end with the inputs of the furthest death so far. */
   onDeadEnd?: (inputs: MacroInput[]) => void;
@@ -1251,7 +1253,10 @@ export function missesRequiredMode(cfg: Pick<BotConfig, "requireModes">, st: { x
 /** Whether one of cfg.itemLimits' counters is over its limit. */
 export function overItemLimit(cfg: Pick<BotConfig, "itemLimits">, sim: Sim): boolean {
   if (!cfg.itemLimits) return false;
-  for (const l of cfg.itemLimits) if (sim.triggers.itemCount(l.item) > l.max) return true;
+  for (const l of cfg.itemLimits) {
+    if (l.untilX !== undefined && sim.state.x >= l.untilX) continue;
+    if (sim.triggers.itemCount(l.item) > l.max) return true;
+  }
   return false;
 }
 
