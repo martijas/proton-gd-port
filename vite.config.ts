@@ -188,7 +188,7 @@ export default defineConfig({
   // (devTunnel) unless GD_DEV_API names another server to hand /api to.
   server: {
     port: 5199,
-    allowedHosts: ["pd.ngrok.dev"],
+    allowedHosts: ["pd.ngrok.dev", "catalog.ngrok.app"],
     proxy: DEV_API ? { "/api": DEV_API } : undefined,
     // Solves and manualmacro.html write these while pages are open; a write must not reload them.
     watch: { ignored: ["**/test/macros/**", "**/test/deadends/**", "**/test/_*"] },

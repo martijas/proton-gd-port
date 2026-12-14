@@ -66,6 +66,33 @@ for (const lv of OFFICIAL_LEVELS) {
   levelSelect.appendChild(opt);
 }
 
+// In the dev server, the online levels saved in test/levels (GRIEF and the
+// rest) are listed too, under their names. The build has no test folder, so
+// the list is empty there.
+const SAVED_ONLINE: Record<string, () => Promise<unknown>> = import.meta.env.DEV
+  ? import.meta.glob("/test/levels/*.json", { import: "name" })
+  : {};
+const savedOnlineIds = Object.keys(SAVED_ONLINE)
+  .map((path) => Number(/(\d+)\.json$/.exec(path)?.[1]))
+  .filter((id) => id > 0 && !OFFICIAL_LEVELS.some((l) => l.id === id));
+if (savedOnlineIds.length > 0) {
+  const group = document.createElement("optgroup");
+  group.label = "Online levels";
+  for (const id of savedOnlineIds) {
+    const opt = document.createElement("option");
+    opt.value = String(id);
+    opt.textContent = `${id} — online`;
+    group.appendChild(opt);
+    void SAVED_ONLINE[`/test/levels/${id}.json`]().then(
+      (name) => {
+        if (typeof name === "string" && name) opt.textContent = `${id} — ${name}`;
+      },
+      () => undefined,
+    );
+  }
+  levelSelect.appendChild(group);
+}
+
 const glCanvas = el<HTMLCanvasElement>("gl");
 const hitboxBox = el<HTMLInputElement>("hitboxes");
 let scene: Scene | null = null;
@@ -549,6 +576,7 @@ setInterval(() => {
   const params = new URLSearchParams(location.search);
   const wanted = Number(params.get("level"));
   if (OFFICIAL_LEVELS.some((l) => l.id === wanted)) levelId = wanted;
+  else if (savedOnlineIds.includes(wanted)) levelId = wanted;
   else if (wanted > 0 && import.meta.env.DEV) {
     levelId = wanted;
     const opt = document.createElement("option");
