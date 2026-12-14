@@ -14,7 +14,7 @@ import { loadLevel } from "../level/decode";
 import { createSim } from "../physics/index";
 import { NO_INPUT, SUBSTEPS_PER_FRAME, TICK_RATE, type ObjectTable, type PlayerInput, type Sim } from "../physics/types";
 import { PLAYER_SCREEN_FRACTION, Renderer2D } from "./render2d";
-import { GameAudio } from "../audio/gameAudio";
+import { GameAudio, type LevelTrack } from "../audio/gameAudio";
 import { Strings } from "../assets/strings";
 import { SPAWN_SPEED } from "../triggers/runtime";
 import { MacroPlayer, parseMacro } from "./macro";
@@ -43,6 +43,7 @@ const pauseBtn = el<HTMLButtonElement>("pause");
 const stepBtn = el<HTMLButtonElement>("step");
 const step4Btn = el<HTMLButtonElement>("step4");
 const noclipBox = el<HTMLInputElement>("noclip");
+const soundBox = el<HTMLInputElement>("sound");
 const startPct = el<HTMLInputElement>("startpct");
 const msg = el<HTMLSpanElement>("msg");
 
@@ -68,9 +69,40 @@ for (const lv of OFFICIAL_LEVELS) {
 const glCanvas = el<HTMLCanvasElement>("gl");
 const hitboxBox = el<HTMLInputElement>("hitboxes");
 let scene: Scene | null = null;
-/** Sound is off unless ?audio=1, so the physics harness stays silent by default. */
+/**
+ * Sound is off unless ?audio=1 or the Sound box is ticked, so the physics
+ * harness stays silent by default.
+ */
 const wantAudio = new URLSearchParams(location.search).get("audio") === "1";
 let audio: GameAudio | null = null;
+/** Kept while the Sound box is unticked, so ticking it again needs no reload. */
+let idleAudio: GameAudio | null = null;
+let strings: Strings | null = null;
+
+/**
+ * The song an online level saved in test/levels plays, as the game picks it
+ * when it opens one: its custom song, or the official track it names. Unset
+ * for an official level, which looks up its own.
+ */
+type SavedSong = { kind: "custom"; id: number } | { kind: "official"; index: number };
+let levelSong: SavedSong | undefined;
+
+function trackFor(song: SavedSong | undefined): LevelTrack | undefined {
+  if (!song) return undefined;
+  if (song.kind === "custom") return { songId: song.id };
+  const own = strings?.song(song.index);
+  const chosen = own ?? strings?.song(0);
+  return chosen ? { file: chosen.file, index: own ? song.index : 0 } : null;
+}
+
+/** Loads the open level's sounds and starts them where the run has got to. */
+async function startLevelAudio(lv: Level, id: number, token: number): Promise<void> {
+  if (!audio || !sim) return;
+  const track = trackFor(levelSong);
+  await audio.loadLevel(lv, track === undefined ? id : 0, track);
+  if (token !== loadToken || !audio || !sim) return;
+  audio.startAttempt(sim, false);
+}
 try {
   scene = new Scene(new GlContext(glCanvas));
 } catch (e) {
@@ -153,8 +185,60 @@ async function fetchSavedOnlineLevel(id: number): Promise<Level> {
   const [data, info] = await Promise.all([fetch(`/test/levels/${id}.txt`), fetch(`/test/levels/${id}.json`)]);
   if (!data.ok || !info.ok) throw new Error(`Level ${id} isn't saved in test/levels.`);
   const raw = new TextDecoder("latin1").decode(new Uint8Array(await data.arrayBuffer()));
-  const { capacity } = (await info.json()) as { capacity: string };
-  return { ...(await loadLevel(raw)), capacity };
+  const meta = (await info.json()) as { capacity: string; song?: SavedSong };
+  levelSong = meta.song;
+  return { ...(await loadLevel(raw)), capacity: meta.capacity };
+}
+
+/** Starts the sound engine. In a click handler, so the browser lets it play. */
+async function startAudio(): Promise<void> {
+  setMsg("Loading sound…");
+  try {
+    strings ??= await Strings.load();
+    audio = new GameAudio(strings);
+    await audio.engine.ensureRunning();
+    await audio.loadUi();
+    // The debug page's whole job is being pokeable from the console.
+    (window as unknown as { gdAudio: GameAudio }).gdAudio = audio;
+    // Sound stops when the pane is hidden; the simulation deliberately does
+    // not. This page is a harness whose whole point is running unattended —
+    // the rAF watchdog below exists precisely to keep a macro replaying when
+    // the pane stops handing out frames, and stopping the loop here would
+    // fight it. The shipped game wants the opposite and stops both; that
+    // policy belongs in src/main.ts, not in the harness.
+    audio.engine.attachLifecycle();
+  } catch (e) {
+    console.warn(e);
+    audio = null;
+    setMsg("Sound could not be started; the level still plays.");
+  }
+}
+
+/** The Sound box: on starts the level's sound where the run is; off stops it. */
+async function setSound(on: boolean): Promise<void> {
+  const url = new URL(location.href);
+  if (on) url.searchParams.set("audio", "1");
+  else url.searchParams.delete("audio");
+  history.replaceState(null, "", url);
+  if (!on) {
+    audio?.stopLevel();
+    idleAudio = audio ?? idleAudio;
+    audio = null;
+    return;
+  }
+  if (audio) return;
+  if (idleAudio) {
+    audio = idleAudio;
+    idleAudio = null;
+  } else {
+    await startAudio();
+    if (!audio) {
+      soundBox.checked = false;
+      return;
+    }
+    setMsg("");
+  }
+  if (level) await startLevelAudio(level, levelId, loadToken);
 }
 
 const WATCH_EVERY_MS = 5000;
@@ -195,6 +279,7 @@ async function loadLevelById(id: number): Promise<void> {
   levelId = id;
   setMsg(`Loading level ${id}…`);
   try {
+    levelSong = undefined;
     const lv = OFFICIAL_LEVELS.some((l) => l.id === id) ? await fetchLevel(id) : await fetchSavedOnlineLevel(id);
     if (token !== loadToken) return;
     level = lv;
@@ -204,11 +289,7 @@ async function loadLevelById(id: number): Promise<void> {
       if (token !== loadToken) return;
       if (built.missingFrames > 0) console.warn(`${built.missingFrames} sprite(s) had no frame`);
     }
-    if (audio && sim) {
-      await audio.loadLevel(lv, id);
-      if (token !== loadToken) return;
-      audio.startAttempt(sim, false);
-    }
+    await startLevelAudio(lv, id, token);
   } catch (e) {
     if (token !== loadToken) return;
     setMsg(e instanceof Error ? e.message : "Level could not be loaded.");
@@ -449,30 +530,12 @@ setInterval(() => {
       glCanvas.hidden = true;
     }
   }
-  if (wantAudio) {
-    setMsg("Loading sound…");
-    try {
-      const strings = await Strings.load();
-      audio = new GameAudio(strings);
-      await audio.engine.ensureRunning();
-      await audio.loadUi();
-      // The debug page's whole job is being pokeable from the console.
-      (window as unknown as { gdAudio: GameAudio }).gdAudio = audio;
-      // Sound stops when the pane is hidden; the simulation deliberately does
-      // not. This page is a harness whose whole point is running unattended —
-      // the rAF watchdog below exists precisely to keep a macro replaying when
-      // the pane stops handing out frames, and stopping the loop here would
-      // fight it. The shipped game wants the opposite and stops both; that
-      // policy belongs in src/main.ts, not in the harness.
-      audio.engine.attachLifecycle();
-    } catch (e) {
-      console.warn(e);
-      audio = null;
-      setMsg("Sound could not be started; the level still plays.");
-    }
-  }
+  if (wantAudio) await startAudio();
+  soundBox.checked = audio !== null;
+  soundBox.addEventListener("change", () => void setSound(soundBox.checked));
 
   // The scene and the simulation, for poking at from the console.
+
   (window as unknown as { gdScene: unknown }).gdScene = { get scene() { return scene; }, get sim() { return sim; } };
 
   // ?level=<id>&macro=1 opens a level with its saved autoplayer macro (test/macros/<id>.json;
