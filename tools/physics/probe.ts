@@ -144,7 +144,10 @@ async function main(): Promise<void> {
     if (running) seenGame = true;
     if (!modStarted && running) modStarted = modHasStarted();
     if (!modStarted && Date.now() - launchedAt > startLimitMs) {
-      if (launches > 2) throw new Error("The game hung while loading three times; see its Geode logs.");
+      if (launches > 2) {
+        killGame();
+        throw new Error("The game hung while loading three times; closed it. See its Geode logs.");
+      }
       console.log(`\nThe game hung while loading; closing it and starting it again.`);
       killGame();
       while (gameRunning()) await new Promise((r) => setTimeout(r, 2000));
