@@ -19,6 +19,8 @@
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 
+#include <array>
+#include <cmath>
 #include <map>
 
 using namespace geode::prelude;
@@ -37,6 +39,9 @@ struct Case {
     std::string level;
     int ticks;
     std::vector<Input> inputs;
+    // Objects to record each step as well, found by object id and starting
+    // position: {id, x, y}.
+    std::vector<std::array<double, 3>> track;
 };
 
 struct Runner {
@@ -58,6 +63,10 @@ struct Runner {
     int deathTick = -1;
     std::string rows;
     std::vector<std::string> summary;
+    // The case's tracked objects, found when its playtest starts (null for
+    // one that wasn't found).
+    std::vector<GameObject*> tracked;
+    bool trackFound = false;
 
     // The player's own "Ignore damage" editor option (game variable 0009),
     // switched off for the run and put back when it ends.
@@ -123,6 +132,13 @@ void loadCases() {
                 in["p1"].asBool().unwrapOr(true),
             });
         }
+        for (auto const& t : c["track"]) {
+            one.track.push_back({
+                static_cast<double>(t["id"].asInt().unwrapOr(0)),
+                t["x"].asDouble().unwrapOr(0),
+                t["y"].asDouble().unwrapOr(0),
+            });
+        }
         R.cases.push_back(std::move(one));
     }
     if (R.cases.empty()) return;
@@ -167,7 +183,7 @@ void endCase() {
     for (auto const& [steps, count] : R.stepsPerUpdate) spu.push_back(fmt::format("\"{}\":{}", steps, count));
     std::string out = fmt::format(
         "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
-        "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\"],\"rows\":[{}]}}",
+        "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\",\"objects\"],\"rows\":[{}]}}",
         c.name, R.tick, R.deathTick, fmt::join(spu, ","), R.rows
     );
     auto file = fmt::format("{:03}-{}.json", R.index, c.name);
@@ -194,6 +210,8 @@ void startCase() {
     R.stepsPerUpdate.clear();
     R.deathTick = -1;
     R.rows.clear();
+    R.tracked.clear();
+    R.trackFound = false;
     CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
 }
 
@@ -330,8 +348,27 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         // state after step t - 1. Recorded after the presses, a press's
         // velocity showed up a step before the player moved with it.
         auto p2 = m_gameState.m_isDualMode && m_player2 ? playerRow(m_player2) : std::string("null");
+        if (!R.trackFound) {
+            R.trackFound = true;
+            for (auto const& t : c.track) {
+                GameObject* found = nullptr;
+                for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
+                    if (obj->m_objectID == static_cast<int>(t[0]) && std::abs(obj->getPositionX() - t[1]) < 1 &&
+                        std::abs(obj->getPositionY() - t[2]) < 1) {
+                        found = obj;
+                        break;
+                    }
+                }
+                if (!found) log::warn("Physics Probe: no object {} at ({}, {})", t[0], t[1], t[2]);
+                R.tracked.push_back(found);
+            }
+        }
+        std::vector<std::string> objs;
+        for (auto obj : R.tracked) {
+            objs.push_back(obj ? fmt::format("[{:.6f},{:.6f}]", obj->getPositionX(), obj->getPositionY()) : std::string("null"));
+        }
         if (!R.rows.empty()) R.rows += ",";
-        R.rows += fmt::format("[{},{:.9f},{},{}]", R.tick, dt, playerRow(m_player1), p2);
+        R.rows += fmt::format("[{},{:.9f},{},{},[{}]]", R.tick, dt, playerRow(m_player1), p2, fmt::join(objs, ","));
         if (R.tick >= c.ticks || R.deathTick >= 0) {
             R.inCase = false;
             queueInMainThread([] { endCase(); });

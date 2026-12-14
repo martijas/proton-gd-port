@@ -78,6 +78,13 @@ async function main(): Promise<void> {
       const saved = `test/macros/${l.id}.json`;
       const macro = (levelSpecs.length === 1 ? arg("macro") : undefined) ?? (existsSync(saved) ? saved : `test/macros/${l.id}.best.json`);
       const c = await macroCase(l.id, macro, 240, l.steps);
+      // --track=<id>:<x>:<y>,...: objects to record each step too, by object
+      // id and starting position (needs the mod from this change on).
+      const track = (arg("track") ?? "").split(",").filter(Boolean).map((t) => {
+        const [id, x, y] = t.split(":").map(Number);
+        return { id, x, y };
+      });
+      if (track.length) Object.assign(c, { track });
       cases.push(c);
       console.log(`${macro}: ${c.inputs.length} presses over ${c.ticks} steps`);
     }
