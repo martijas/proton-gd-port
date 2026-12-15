@@ -392,11 +392,72 @@ function hudText(s: Sim): string {
   return lines.join("\n");
 }
 
+// Keeping the music with the run. Pause holds the sound too. Steps taken
+// while paused move the run on without the music, so on Resume the track is
+// put back where the run's own music clock is. And while playing, the two
+// clocks are compared every frame: a hitch (a slow frame, a tab in the
+// background) drops run time but not music time, and past a tenth of a second
+// apart the track is put back on the run's clock.
+const MUSIC_DRIFT_LIMIT = 0.1;
+const MUSIC_RESYNC_GAP_MS = 2000;
+let musicHeld = false;
+let steppingPaused = false;
+let heldAtTick = -1;
+let syncedSim: Sim | null = null;
+let syncCtxAt = 0;
+let syncMusicAt = 0;
+let audioRan = 0;
+let lastResync = 0;
+
+function markMusicSynced(): void {
+  if (!audio || !sim) return;
+  syncedSim = sim;
+  syncCtxAt = audio.engine.ctx.currentTime;
+  syncMusicAt = sim.triggers.musicTime;
+  audioRan = 0;
+}
+
+function syncMusic(): void {
+  if (!audio || !sim) return;
+  // A step taken while paused runs with the pause lifted for a moment; the
+  // sound stays held through it.
+  const hold = paused || steppingPaused;
+  if (hold !== musicHeld) {
+    musicHeld = hold;
+    if (hold) {
+      heldAtTick = sim.tick;
+      audio.pauseLevel();
+    } else {
+      audio.resumeLevel();
+      if (sim.tick !== heldAtTick && !sim.state.dead && !sim.state.finished) audio.startAttempt(sim, false);
+      markMusicSynced();
+    }
+    return;
+  }
+  if (hold) return;
+  const ctxNow = audio.engine.ctx.currentTime;
+  if (syncedSim !== sim) {
+    markMusicSynced();
+    return;
+  }
+  audioRan += (ctxNow - syncCtxAt) * loop.timeScale;
+  syncCtxAt = ctxNow;
+  if (sim.state.dead || sim.state.finished) return;
+  const apart = audioRan - (sim.triggers.musicTime - syncMusicAt);
+  const now = performance.now();
+  if (Math.abs(apart) > MUSIC_DRIFT_LIMIT && now - lastResync > MUSIC_RESYNC_GAP_MS) {
+    lastResync = now;
+    audio.startAttempt(sim, false);
+    markMusicSynced();
+  }
+}
+
 function render(alpha: number): void {
   frameCount++;
   // The music keeps time with the speed slider (and ?speed=): without this it
   // played at normal speed while the level ran faster or slower under it.
   audio?.setMusicSpeed(loop.timeScale);
+  syncMusic();
   if (audio && sim) audio.update(sim);
   const now = performance.now();
   if (now - statsAt >= 1000) {
@@ -471,7 +532,9 @@ function stepWhilePaused(n: number): void {
   if (!sim) return;
   const was = paused;
   paused = false;
+  steppingPaused = true;
   loop.stepTicks(n);
+  steppingPaused = false;
   paused = true;
   if (!was) pauseBtn.textContent = "Resume";
 }
