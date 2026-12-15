@@ -54,17 +54,17 @@ const AREA: TriggerEntry = { status: "todo", note: "the area triggers pick their
 /** Area Move, Rotate and Scale: worked out every step from each object's distance to the centre. */
 const AREA_MOTION: TriggerEntry = {
   status: "partial",
-  note: "falloff, easing, dual easing, variance, priority, the players or a group as centre, and the screen-edge centres are the game's; group parents are not moved as one piece, and the variance table's seed is not the game's",
+  note: "falloff, easing, dual easing, variance, priority, the players or a group as centre, and the screen-edge centres are the game's, and a linked set or a parented group with a leader moves, turns and scales as one piece; a turned object under unequal scale factors gets one angle where the game skews it, and the variance table's seed is not the game's",
 };
 /** Area Fade and Tint: colour only, once a frame. */
 const AREA_VISUAL: TriggerEntry = {
   status: "partial",
-  note: "worked out once a frame with the screen-edge centres; group parents are not faded or tinted as one piece, and the variance table's seed is not the game's",
+  note: "worked out once a frame with the screen-edge centres; a linked set or a parented group with a leader fades and tints as one piece, and the variance table's seed is not the game's",
 };
-/** Enter Fade / Enter Tint: custom enter effects on a channel's list. */
+/** Enter Rotate / Scale / Fade / Tint: custom enter effects on a channel's list. */
 const ENTER_CUSTOM: TriggerEntry = {
   status: "done",
-  note: "length, offset, dead zone, easing and the enter channel, as applyCustomEnterEffect; Move/Rotate/Scale (3017-3019) are not drawn",
+  note: "length, offset, dead zone, easing and the enter channel, as applyCustomEnterEffect, with Rotate's turn and Scale's two factors; Move (3017) is not drawn",
 };
 
 const STATUS: ReadonlyMap<number, TriggerEntry> = new Map<number, TriggerEntry>([
@@ -141,11 +141,11 @@ const STATUS: ReadonlyMap<number, TriggerEntry> = new Map<number, TriggerEntry>(
   [3015, AREA_VISUAL],
   [3024, DONE],
   [3017, AREA],
-  [3018, AREA],
-  [3019, AREA],
+  [3018, ENTER_CUSTOM],
+  [3019, ENTER_CUSTOM],
   [3020, ENTER_CUSTOM],
   [3021, ENTER_CUSTOM],
-  [3023, AREA],
+  [3023, DONE],
 
   // --- items and counters ---
   [1611, DONE],
@@ -182,13 +182,13 @@ const STATUS: ReadonlyMap<number, TriggerEntry> = new Map<number, TriggerEntry>(
   [1935, DONE],
   [2066, DONE],
   [2899, DONE],
-  [3613, { status: "partial", note: "layout at load and on mid-level re-fire pins the target group to the screen about the UI target with X/Y ref and aspect scale (positionUIObjects); the objects stay in the world draw list with a per-frame screen offset rather than a separate UI layer / section removal" }],
+  [3613, { status: "partial", note: "layout at load pins the target group to the screen about the UI target with X/Y ref and aspect scale (positionUIObjects), the first UI trigger to name an object keeping it, a trigger with no guide object taking nothing and a group's parent carrying its group, and the objects leave the level: no player touches them and their collision blocks only meet each other; they stay in the world draw list with a per-frame screen offset rather than a separate UI layer" }],
   [3614, { status: "partial", note: "runs, stops at its target and spawns there; key 469 (ignore time warp) divides the warp back out, which the decompile does not show" }],
   [3615, DONE],
   [3617, DONE],
   [3604, { status: "partial", note: "listens for game events and spawns its group; the sim raises landings, hit-head, orbs, pads, jumps, robot boosts, UFO jump, spider teleport, swing/wave/dash, fall distance and fall speed, gravity inverted/restored, mode/gravity/mirror/scale/dual/teleport portals, teleported, coin, pickup, checkpoint, checkpoint respawn and buttons; ship boost start/end are named in gameEventToString but never raised in the decompile" }],
   [3642, { status: "unsupported", note: "a beat guide for the editor; it has no effect while a level plays" }],
-  [3662, { status: "partial", note: "copies one group's visibility onto another once, rather than tracking it" }],
+  [3662, { status: "done", note: "does nothing when reached; at load its target groups become sets that show together, and the draw list shows a whole set, switched-off objects aside, while any of it is on screen (generateVisibilityGroups :457154-457359, preUpdateVisibility :452888-452921)" }],
 
   // --- scenery ---
   [3029, DONE],

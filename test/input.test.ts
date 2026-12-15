@@ -482,8 +482,10 @@ test("a press sees the level where the last step left it, before this step's mov
   const before = underside();
   sim.step(HOLD);
   assert.deepEqual(eventsAt(sim, 4), ["flip", "jump", "orb#100"]);
-  near(underside() - before, 1, "the block moved on this step");
-  near(yAtJump, before - p1(sim).hitboxSize() / 2, "the jump found it where it was");
+  // A move's clock is a float, so a step of it is 1 to a few parts in ten
+  // million. [gdp GroupCommandObject2::step :716517]
+  near(underside() - before, 1, "the block moved on this step", 1e-5);
+  near(yAtJump, before - p1(sim).hitboxSize() / 2, "the jump found it where it was", 1e-5);
 });
 
 /** A block in group 1, out of the way, and a Move trigger at x 0 that locks group 1 to player 1 on both axes. */

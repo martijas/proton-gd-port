@@ -9,7 +9,7 @@
 //  onRemoveAllFavorites, onSearch, onClearSearch, onFavorites, onSaved]
 
 import type { Game } from "../../../game/game";
-import { LIST_TYPE, OnlineError, searchLevels, type LevelQuery, type OnlineLevel, type OnlineList } from "../../../online/api";
+import { LIST_TYPE, OnlineError, progressKey, searchLevels, type LevelQuery, type OnlineLevel, type OnlineList } from "../../../online/api";
 import { OFFLINE } from "../../../online/robtop";
 import { FRAMES } from "../../art";
 import { corners, gradient, label, NO_ART, sizeOf, spriteButton, TRANSPARENT, type ArtLookup } from "../../chrome";
@@ -212,7 +212,7 @@ export class LevelBrowserScreen implements Screen {
     out.push(tableBack(view));
     if (levels.length > 0 && !this.loading) {
       const rows = levels.map((level, i) =>
-        levelRow(art, level, CELL_W, i, this.game.save.onlineLevel(level.id), songLine(level, (n) => this.game.strings.song(n)?.title)),
+        levelRow(art, level, CELL_W, i, this.game.save.onlineLevel(progressKey(level)), songLine(level, (n) => this.game.strings.song(n)?.title)),
       );
       out.push({ kind: "list", id: "rows", rect: box, rowSize: LEVEL_CELL_H, rows, scroll: this.scroll });
     }

@@ -29,10 +29,8 @@
 //   ring, from r + 2 to 4r (r its half size, 15 times its scale) in 0.3 s,
 //   straight, in that player's colour 1, is on the player that stays (the
 //   one +2044 marks), following it (exe VA 0x140239abb).
-// - the leaving player's ghost in playExitDualEffect, a SimplePlayer of its
-//   icon over the ring at z 100, fading out, shrinking to a tenth and
-//   turning half a turn in 0.4 s: only the ring, which follows its path, is
-//   drawn.
+// The leaving player's ghost in playExitDualEffect, which the ring follows,
+// is exitGhost.ts's.
 // Level-complete circles are made (completeEffectWaves → scene.spawnCompleteWaves).
 //
 // [gdp CCCircleWave::baseSetup :59911-59925, init :59939-60030 (the tweens),
@@ -487,6 +485,23 @@ const COMPLETE_RING_TO = 250;
 const COMPLETE_PLAYER_OPACITY = 0.7;
 
 /**
+ * PlayLayer::getEndPosition: where the level's end is for the completion
+ * effects. The stored end point in a platformer, with no end portal or once
+ * an End trigger set one (`end`); otherwise the end portal where it stands
+ * (`portal`). A level that finished with neither is given the player's place.
+ * [gdp PlayLayer::getEndPosition :88489-88507 (+10734 the platformer, +10952
+ *  the portal, +12120 the End trigger's object, +12112 the stored point)]
+ */
+export function completeEffectOrigin(
+  end: { x: number; y: number } | null,
+  portal: { x: number; y: number } | null,
+  player: { x: number; y: number },
+): { x: number; y: number } {
+  const at = end ?? portal ?? player;
+  return { x: at.x, y: at.y };
+}
+
+/**
  * The circles at the end of a level: showCompleteEffect's and showCompleteText's
  * rings at the end position, and each player's playCompleteEffect discs.
  * Low Detail Mode leaves none of them out. Key 460 (LevelEnd.effects false)
@@ -501,17 +516,28 @@ export function completeEffectWaves(
   endY: number,
   players: readonly { which: 1 | 2; x: number; y: number }[],
   ctx: WaveContext,
+  /**
+   * Whether showCompleteText makes its two circles: not in practice, where
+   * it shows its words alone. spawnCircle's, from levelComplete, is made in
+   * practice too. [gdp PlayLayer::showCompleteText :88660 (+10908);
+   *  levelComplete :92860-92870]
+   */
+  text = true,
 ): WaveSpawn[] {
   const c1 = ctx.playerColour(1, 1);
   const out: WaveSpawn[] = [
     // spawnCircle from showCompleteEffect: 10 → 250 in 0.5 s, fading in, eased
     // out, a 4-pixel ring at the end position.
     fixed(spec(10, COMPLETE_RING_TO, 0.5, true, true, c1, { outline: true, lineWidth: 4 }), endX, endY),
-    // showCompleteText: 10 → screen (250) in 0.8 s, eased out, 4-pixel ring.
-    fixed(spec(10, COMPLETE_RING_TO, 0.8, false, true, c1, { outline: true, lineWidth: 4 }), endX, endY),
-    // showCompleteText's second: 10 → 250 in 0.8 s, eased out, 4-pixel ring.
-    fixed(spec(10, COMPLETE_RING_TO, 0.8, false, true, c1, { outline: true, lineWidth: 4 }), endX, endY),
   ];
+  if (text) {
+    out.push(
+      // showCompleteText: 10 → screen (250) in 0.8 s, eased out, 4-pixel ring.
+      fixed(spec(10, COMPLETE_RING_TO, 0.8, false, true, c1, { outline: true, lineWidth: 4 }), endX, endY),
+      // showCompleteText's second: 10 → 250 in 0.8 s, eased out, 4-pixel ring.
+      fixed(spec(10, COMPLETE_RING_TO, 0.8, false, true, c1, { outline: true, lineWidth: 4 }), endX, endY),
+    );
+  }
   for (const p of players) {
     const colour1 = ctx.playerColour(p.which, 1);
     const colour2 = ctx.playerColour(p.which, 2);

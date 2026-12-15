@@ -50,6 +50,21 @@ export interface LevelProgress {
    */
   jumps?: number;
   practiceAttempts?: number;
+  /**
+   * A platformer's best time in milliseconds and best points; absent or 0 is
+   * none. [gdp GJGameLevel::saveNewScore :287569-287600 (+804 time, +808
+   *  points)]
+   */
+  bestTime?: number;
+  bestPoints?: number;
+  /**
+   * The level's own list of the distinct times (ms) and points its finishes
+   * have scored, best first, at most 10 each.
+   * [gdp GJGameLevel::storeNewLocalScore :287488-287552 (+816 times, +820
+   *  points)]
+   */
+  localTimes?: number[];
+  localPoints?: number[];
 }
 
 export interface Settings {
@@ -157,6 +172,16 @@ export function gvOn(s: Settings, key: string): boolean {
   if (field) return s[field] === true;
   const set = s.gv?.[key];
   return set === undefined ? GV_FIRST_LOAD.has(key) : set;
+}
+
+/**
+ * Whether a level's "Attempt N" label is hidden: by the level's Options
+ * trigger (`levelHides`), by Hide Attempts in practice mode (0134) while in
+ * practice, or by Hide Attempts (0135).
+ * [gdp PlayLayer::updateAttempts :92488-92492; toggleHideAttempts :87711-87716]
+ */
+export function attemptLabelHidden(s: Settings, levelHides: boolean, practice: boolean): boolean {
+  return levelHides || (practice && gvOn(s, "0134")) || gvOn(s, "0135");
 }
 
 /** Ticks or unticks an Options box, by its game variable. [2209 GameManager::setGameVariable] */

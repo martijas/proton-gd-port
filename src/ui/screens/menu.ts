@@ -16,7 +16,8 @@ import type { GameMode, Level, Speed } from "../../level/types";
 import { xSpeedFor } from "../../physics/constants";
 import { createSim } from "../../physics/index";
 import { TICK_RATE, type Sim } from "../../physics/types";
-import { clipFor, gravitySign } from "../../render/player";
+import { HardStreak } from "../../render/hardStreak";
+import { clipFor, gravitySign, skeletalRate } from "../../render/player";
 import { MENU_CUBE_SECRETS } from "../../save/unlocks";
 import { FRAMES } from "../art";
 import { hostConfig } from "../../online/hostConfig";
@@ -25,6 +26,7 @@ import { NEWS_ACHIEVEMENT } from "../../save/unlocks";
 import { picture } from "../pictures";
 import { backArrow, label, openLink, spriteButton, type ArtLookup } from "../chrome";
 import type { Tint } from "../draw";
+import { groundEdge } from "../groundEdge";
 import { UI_COLOURS } from "../render";
 import type { Screen } from "../screen";
 import type { UiViewport } from "../viewport";
@@ -260,6 +262,9 @@ interface Spark {
   alpha: number;
 }
 
+/** The music pulse the menu's player keeps. [gdp MenuGameLayer::init :237864] */
+const MENU_PULSE = 0.5;
+
 /** The disc that grows where the runner was destroyed. */
 interface Burst {
   x: number;
@@ -327,6 +332,13 @@ export class MainMenuScreen implements Screen {
   private destroyedOne = false;
   private sparks: Spark[] = [];
   private bursts: Burst[] = [];
+  /**
+   * The runner's wave band. The menu's player keeps one HardStreak, laid each
+   * step while it is a wave and redrawn every frame.
+   * [gdp MenuGameLayer::update :237510 -> PlayerObject::updateEffects
+   *  :142132-142135 (HardStreak::updateStroke)]
+   */
+  private readonly band = new HardStreak();
 
   constructor(private readonly game: Game) {}
 
@@ -387,6 +399,10 @@ export class MainMenuScreen implements Screen {
       }
     }
     const mini = Math.random() <= 0.1;
+    // The old runner's band goes with it; a wave starts its own where it
+    // comes in. [gdp MenuGameLayer::resetPlayer :237405-237410 (resetStreak,
+    //  placeStreakPoint, updateEffects(0))]
+    this.band.reset();
     const sim = createSim(emptyLevel(), this.game.objectTable, {
       visuals: false,
       start: { x: 0, y: 15, mode, speed: rollSpeed(), mini },
@@ -471,6 +487,7 @@ export class MainMenuScreen implements Screen {
     while (this.runnerSteps >= 1) {
       this.runnerSteps -= 1;
       r.sim.step({ jump: r.hold, left: false, right: false });
+      this.trackBand(r);
     }
     if (r.x0 + r.sim.state.x > this.game.view.width + 100) {
       this.runner = this.newRunner();
@@ -487,6 +504,29 @@ export class MainMenuScreen implements Screen {
     this.sparks = this.sparks.filter((s) => s.age < s.life);
     for (const b of this.bursts) b.age += dt;
     this.bursts = this.bursts.filter((b) => b.age < BURST_SECONDS);
+  }
+
+  /**
+   * One step of the band, on the screen: a wave lays it, nothing else does.
+   * It wears the runner's colour 1, and draws additive unless the saved
+   * colour 1 is black, as the menu's player is built from the save.
+   * [gdp PlayerObject::setupStreak :160812-160818; updateGlowColor
+   *  :146213-146224 (the band's colour off the icon)]
+   */
+  private trackBand(r: Runner): void {
+    const at = this.runnerAt(r);
+    const strings = this.game.strings;
+    const colour = strings ? strings.playerColour(r.colour1) : { r: 255, g: 255, b: 255 };
+    const saved = strings ? strings.playerColour(this.game.save.get().player.colour1) : colour;
+    const additive = !(saved.r === 0 && saved.g === 0 && saved.b === 0);
+    this.band.track(
+      { x: at.x, y: at.y, laying: r.mode === "wave", reversed: false },
+      r.clock,
+      { x0: 0, x1: this.game.view.width },
+      r.sim.state.mini ? 0.6 : 1,
+      additive,
+      colour,
+    );
   }
 
   /** Where the runner is on the screen. */
@@ -561,12 +601,20 @@ export class MainMenuScreen implements Screen {
     const out: Widget[] = [];
 
     out.push({ kind: "backdrop", tint: sky, groundTint: shaded(sky, GROUND_SHADE), offset: this.travelled, groundTop: MENU_GROUND_TOP });
-    out.push({ kind: "fill", rect: { x: 0, y: MENU_GROUND_TOP - 0.75, w, h: 1.5 }, frame: FRAMES.floorLine, tint: { r: 255, g: 255, b: 255, additive: true } });
+    out.push(...groundEdge(view, MENU_GROUND_TOP));
 
     const r = this.runner;
     if (r) {
       const s = r.sim.state;
       const at = this.runnerAt(r);
+      // The band, under the icon. The menu holds its player's pulse at 0.5.
+      // [gdp MenuGameLayer::init :237864 (+2156 = 0.5); PlayerObject::update
+      //  :161151-161153]
+      const white = art.quad(FRAMES.white);
+      if (white && !this.band.empty) {
+        const count = this.band.build(white, r.clock, MENU_PULSE, at);
+        if (count > 0) out.push({ kind: "instances", x: 0, y: 0, data: this.band.data, count });
+      }
       const kind = MODE_ICON[r.mode];
       const entity = kind === "robot" || kind === "spider" ? this.game.scene.player.entityFor(kind) : undefined;
       out.push({
@@ -581,7 +629,9 @@ export class MainMenuScreen implements Screen {
         flipY: gravitySign(r.mode, s.flipped) < 0,
         rider: r.mode === "ship" || r.mode === "ufo" ? r.cube : undefined,
         clip: entity ? clipFor(s, entity) : undefined,
-        clipSeconds: r.clock,
+        // A mini robot's or spider's clips play faster, as in a level.
+        // [gdp PlayerObject::updateRobotAnimationSpeed :150268-150302]
+        clipSeconds: r.clock * (entity ? skeletalRate(s.mode, s.speed, s.mini) : 1),
         colour1: r.colour1,
         colour2: r.colour2,
         glow: r.glow,

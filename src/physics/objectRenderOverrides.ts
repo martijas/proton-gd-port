@@ -22,6 +22,40 @@ export const RENDER_OVERRIDES: ReadonlyMap<number, Partial<ObjectRecord>> = new 
     // twin. [meas: assets/objects.json, every record with a `collectible` kind]
     { zl: 5, zo: 9 },
   ],
+  [
+    2063,
+    // The checkpoint object draws nothing itself, nor does its colour sprite:
+    // the art is four children of each, all at the object's centre, order -1.
+    // Three diamond pieces show until it is lit and one sprite after, with a
+    // detail-colour twin of each on the colour sprite. The fan port's table
+    // had all four at once, at a frozen frame of the hover, and no twins.
+    // [gdp CheckpointGameObject::setupCustomSprites :301904-301965 (+471 on
+    //  both, tags 1125-1128, 1128 hidden); updateCheckpointSpriteVisibility
+    //  :312122-312159]
+    {
+      dd: 1,
+      ch: [
+        { f: "checkpoint_d_01_001.png", dx: 0, dy: 0, z: -1, lit: 0 },
+        { f: "checkpoint_d_02_001.png", dx: 0, dy: 0, z: -1, lit: 0 },
+        { f: "checkpoint_d_03_001.png", dx: 0, dy: 0, z: -1, lit: 0 },
+        { f: "checkpoint_01_001.png", dx: 0, dy: 0, z: -1, lit: 1 },
+        {
+          f: "checkpoint_d_01_001.png",
+          dx: 0,
+          dy: 0,
+          z: -100,
+          ct: "D",
+          dd: 1,
+          ch: [
+            { f: "checkpoint_d_01_color_001.png", dx: 0, dy: 0, z: -1, ct: "D", lit: 0 },
+            { f: "checkpoint_d_02_color_001.png", dx: 0, dy: 0, z: -1, ct: "D", lit: 0 },
+            { f: "checkpoint_d_03_color_001.png", dx: 0, dy: 0, z: -1, ct: "D", lit: 0 },
+            { f: "checkpoint_01_color_001.png", dx: 0, dy: 0, z: -1, ct: "D", lit: 1 },
+          ],
+        },
+      ],
+    },
+  ],
 ]);
 
 /**

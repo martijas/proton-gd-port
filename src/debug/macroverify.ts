@@ -24,7 +24,7 @@ import { modesOf } from "../physics/levelModes";
 import { TICK_RATE, type Sim } from "../physics/types";
 import { loadEffectArt } from "../render/effects";
 import { Scene } from "../render/scene";
-import { loadLevelFont } from "../render/text";
+import { levelFontLoader } from "../render/text";
 import { MacroPlayer, parseMacro, type Macro } from "./macro";
 import { PLAYER_SCREEN_FRACTION, Renderer2D } from "./render2d";
 import { bindSpeedSlider } from "./speed";
@@ -132,6 +132,7 @@ renderer.overlay = scene !== null;
 
 let objectData: ObjectData | null = null;
 let atlas: AtlasSet | null = null;
+let fontFor: ReturnType<typeof levelFontLoader> | null = null;
 let level: Level | null = null;
 let macro: Macro | null = null;
 let sim: Sim | null = null;
@@ -252,6 +253,9 @@ async function load(index: number): Promise<void> {
     const next = freshRun();
     if (!next) return;
     if (scene && atlas && objectData) {
+      // The level's own face, before its text is baked.
+      // [gdp PlayLayer::prepareCreateObjectsFromSetup :102082-102083]
+      if (fontFor) scene.setFont(await fontFor(lv.header.font));
       await scene.setLevel(lv, objectData.render, atlas, next);
       // The player's icons for every mode in the level, now, so the first
       // portal of each kind does not blink the player out while one loads.
@@ -493,7 +497,8 @@ setInterval(() => {
       await scene.loadSheets(atlas);
       scene.useScenery(await Scenery.load());
       await scene.loadPlayer();
-      scene.setFont(await loadLevelFont(scene.gl.gl, "bigFont", SHEET_FONT));
+      fontFor = levelFontLoader(scene.gl.gl, SHEET_FONT);
+      scene.setFont(await fontFor(0));
       scene.setEffects(await loadEffectArt(scene.gl.gl, SHEET_UI));
     }
   } catch (e) {

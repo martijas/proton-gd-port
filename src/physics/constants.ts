@@ -22,6 +22,7 @@
  */
 
 import type { GameMode, Level, Speed } from "../level/types";
+import { GAME_OBJECT_TYPES, GOT } from "./gameObjectTypes";
 
 // --- time --------------------------------------------------------------------
 
@@ -513,9 +514,20 @@ export const SLOPE_BOOST_MIN_FACTOR = Math.fround(0.4);
 export const SLOPE_FLYING_CONTACT_CLAMP = 2;
 /** Hazard slopes shift their surface by 4 units. [gdp GameObject_slopeYPos] */
 export const SLOPE_HAZARD_SURFACE_OFFSET = 4;
-/** Platformer: slopes ≥ 40° (ice) / ≥ 80° drop m_isOnGround. [gdp] */
+/**
+ * Platformer: a slope of 80° or more, or of 40° or more that is an Ice
+ * Block, has no jump; a slope steeper than 40° is a slide, whose push grows
+ * with the angle up to 80°. [gdp updateJump, gd-ida-decomp.cpp:155439-155447;
+ *  performSlideCheck :142639-142644; updateMove :149300-149316]
+ */
 export const SLOPE_PLATFORMER_ICE_ANGLE = 40;
 export const SLOPE_PLATFORMER_STEEP_ANGLE = 80;
+/** The x velocity's ease after a slide, the float 0.1 per 60th of the step. [updateMove :149284-149287] */
+export const SLIDE_EASE = Math.fround(0.1);
+/** A run down a slide earns its bonus from the float 0.95 of the top speed. [updateMove :149099] */
+export const SLIDE_RUN_MIN_SHARE = Math.fround(0.95);
+/** The steering's share in the air against the last slide, the float 0.2. [updateMove :149059-149068] */
+export const SLIDE_AIR_CONTROL = Math.fround(0.2);
 
 // --- pads ----------------------------------------------------------------------
 // A pad sets 16 × what it is worth for the mode (getBumpMod), signed by
@@ -681,7 +693,12 @@ export const BALL_CORRIDOR_HEIGHT = 240;
 export const SPIDER_CORRIDOR_HEIGHT = 270;
 /** Cube/robot have no ceiling in classic mode. */
 export const OPEN_CEILING = Number.POSITIVE_INFINITY;
-/** Level length padding after the last object before the end wall. [meas] */
+/**
+ * Level.lengthUnits is the furthest object's x plus this. The end portal
+ * stands 20 short of it (LEVEL_END_MARGIN, 340 past the object), and takes
+ * the player 300 before that (Sim.checkForEnd).
+ * [gdp PlayLayer::createObjectsFromSetupFinished :102160-102177]
+ */
 export const LEVEL_END_PADDING = 30 * 12;
 
 /**
@@ -717,6 +734,70 @@ export const MAX_GAMEPLAY_Y_MARGIN = 390;
  */
 export function usesYSections(level: Level): boolean {
   return level.header.platformer || level.header.ySections;
+}
+
+/**
+ * Speed portals (200-203, 1334) and the State Block (3640): modifiers the
+ * game makes touch triggers by itself, so they go in the sections whatever
+ * key 11 says. [gdp EffectGameObject::customSetup :302374-302382 (LABEL_33),
+ *  :302406-302409, :302445-302446]
+ */
+const SECTIONED_MODIFIERS: ReadonlySet<number> = new Set([200, 201, 202, 203, 1334, 3640]);
+
+/**
+ * Whether the game files this object in the level's sections as the level
+ * loads: not a settings object (UI, Link Visible), and not a modifier
+ * (object type 20: the triggers and the like) unless it is a touch trigger
+ * (key 11, or one of SECTIONED_MODIFIERS) or the 2063 checkpoint. The touch
+ * flag (+1284) belongs to EffectGameObjects, which are the ones with +1076
+ * of 1 (EffectGameObject::init :307708), so a touch-set modifier is taken
+ * to be one. [gdp PlayLayer::addObject :89890-89900; GameObject::
+ *  isSettingsObject :174427-174433]
+ */
+export function inSections(id: number, props: Readonly<Record<number, string>>, modifier: boolean): boolean {
+  if (id === 3613 || id === 3662) return false;
+  if (!modifier) return true;
+  // Key 11 is read with atoi: any non-zero number sets it.
+  // [gdp EffectGameObject::customObjectSetup :298671-298676]
+  const touch = (parseInt(props[11] ?? "0", 10) || 0) !== 0;
+  return touch || SECTIONED_MODIFIERS.has(id) || id === 2063;
+}
+
+/**
+ * The game's guard against a level built to choke it: as the level loads it
+ * counts the objects in each section, and when the fullest holds more than
+ * 8000 (4000 when empty sections outnumber full ones by more than 0.9 to
+ * 1, counting only the sections up to each column's highest) it leaves the
+ * level at once.
+ * [gdp GJBaseGameLayer::shouldExitHackedLevel :417770-417815 (the counts at
+ *  +11400, filled by addToSection :444742-444810); its one caller
+ *  PlayLayer::setupHasCompleted :106492-106496 (removeAllObjects, onQuit)]
+ */
+export function shouldExitHackedLevel(level: Level): boolean {
+  const rows = usesYSections(level);
+  const columns: number[][] = [];
+  for (const o of level.objects) {
+    if (!inSections(o.id, o.props as Readonly<Record<number, string>>, GAME_OBJECT_TYPES.get(o.id)?.t === GOT.Modifier)) continue;
+    const col = o.x > 0 ? Math.trunc(o.x * COLLISION_SECTION_SCALE) : 0;
+    const gy = o.y + GAME_GROUND_Y;
+    const row = rows && gy > 0 ? Math.trunc(gy * COLLISION_SECTION_SCALE) : 0;
+    const column = (columns[col] ??= []);
+    while (column.length <= row) column.push(0);
+    column[row]++;
+  }
+  let most = 0;
+  let full = 0;
+  let empty = 0;
+  for (const column of columns) {
+    if (!column) continue;
+    for (const count of column) {
+      if (most < count) most = count;
+      if (count > 0) full++;
+      else empty++;
+    }
+  }
+  const limit = Math.fround(empty / full) <= 0.9 ? 8000 : 4000;
+  return most > limit;
 }
 
 /**

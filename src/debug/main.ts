@@ -5,7 +5,7 @@ import { Scenery } from "../assets/scenery";
 import { loadObjects, type ObjectData } from "../assets/objectTable";
 import { GlContext } from "../engine/gl/context";
 import { Scene } from "../render/scene";
-import { loadLevelFont } from "../render/text";
+import { levelFontLoader } from "../render/text";
 import { SHEET_FONT, SHEET_UI } from "../engine/gl/spriteBatch";
 import { loadEffectArt } from "../render/effects";
 import { GameLoop, InputState } from "../engine/loop";
@@ -145,6 +145,7 @@ input.attach(canvas);
 let objects: ObjectTable | null = null;
 let objectData: ObjectData | null = null;
 let atlas: AtlasSet | null = null;
+let fontFor: ReturnType<typeof levelFontLoader> | null = null;
 let level: Level | null = null;
 let levelId = OFFICIAL_LEVELS[0].id;
 let sim: Sim | null = null;
@@ -312,6 +313,9 @@ async function loadLevelById(id: number): Promise<void> {
     level = lv;
     buildSim();
     if (scene && atlas && objectData) {
+      // The level's own face, before its text is baked.
+      // [gdp PlayLayer::prepareCreateObjectsFromSetup :102082-102083]
+      if (fontFor) scene.setFont(await fontFor(lv.header.font));
       const built = await scene.setLevel(lv, objectData.render, atlas, sim);
       if (token !== loadToken) return;
       if (built.missingFrames > 0) console.warn(`${built.missingFrames} sprite(s) had no frame`);
@@ -612,7 +616,8 @@ setInterval(() => {
       scene.useScenery(await Scenery.load());
       await scene.loadPlayer();
       // The harness has no menus to borrow the face from, so it loads its own.
-      scene.setFont(await loadLevelFont(scene.gl.gl, "bigFont", SHEET_FONT));
+      fontFor = levelFontLoader(scene.gl.gl, SHEET_FONT);
+      scene.setFont(await fontFor(0));
       scene.setEffects(await loadEffectArt(scene.gl.gl, SHEET_UI));
     } catch (e) {
       // Without the art the page falls back to hitboxes, which is still useful.

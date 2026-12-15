@@ -7,6 +7,7 @@
 
 import type { ObjectKind, Rect, Sim, WorldShape } from "../physics/types";
 import type { Scene } from "../render/scene";
+import { OUTLINE_WIDTH, type Outline } from "./debugDraw";
 
 /** Mega Hack's colours: solids blue, hazards red, everything you touch on purpose green. */
 const KIND_COLOUR: Partial<Record<ObjectKind, string>> = {
@@ -111,6 +112,27 @@ export class HitboxLayer {
     }
   }
 
+  /**
+   * The game's own Show Hitboxes view, over whatever draw() left: each
+   * outline a thin line in its colour, with no fill.
+   * [gdp GJBaseGameLayer::updateDebugDraw :415512-415860 (drawRect,
+   *  drawPolygon and drawCircle with a clear fill, 0.25 wide on a screen 320
+   *  high, which the draw node strokes to both sides)]
+   */
+  drawOutlines(scene: Scene, outlines: readonly Outline[], fresh: boolean): void {
+    this.fit();
+    const ctx = this.ctx;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (fresh) ctx.clearRect(0, 0, this.width, this.height);
+    this.drawn = true;
+    ctx.lineWidth = Math.max(1, (2 * OUTLINE_WIDTH * this.height) / 320);
+    for (const { shape, colour } of outlines) {
+      ctx.strokeStyle = `rgb(${Math.round(colour[0] * 255)}, ${Math.round(colour[1] * 255)}, ${Math.round(colour[2] * 255)})`;
+      this.shape(scene, shape, false);
+    }
+  }
+
   private path(scene: Scene, pts: ReadonlyArray<readonly [number, number]>, colour: string): void {
     const ctx = this.ctx;
     ctx.strokeStyle = colour;
@@ -176,13 +198,13 @@ export class HitboxLayer {
     );
   }
 
-  private shape(scene: Scene, shape: WorldShape): void {
+  private shape(scene: Scene, shape: WorldShape, fill = true): void {
     switch (shape.type) {
       case "rect":
-        this.rect(scene, shape.rect, shape.rotation, true);
+        this.rect(scene, shape.rect, shape.rotation, fill);
         return;
       case "triangle":
-        this.polygon(scene, [[shape.ax, shape.ay], [shape.bx, shape.by], [shape.cx, shape.cy]], true);
+        this.polygon(scene, [[shape.ax, shape.ay], [shape.bx, shape.by], [shape.cx, shape.cy]], fill);
         return;
       case "circle": {
         const [x, y] = this.point(scene, shape.cx, shape.cy);
@@ -190,7 +212,7 @@ export class HitboxLayer {
         const ctx = this.ctx;
         ctx.beginPath();
         ctx.arc(x, y, Math.hypot(ex - x, ey - y), 0, Math.PI * 2);
-        ctx.fill();
+        if (fill) ctx.fill();
         ctx.stroke();
       }
     }

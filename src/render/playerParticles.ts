@@ -32,7 +32,34 @@ export const PLAYER_EFFECTS = {
   dash: "dashEffect",
   /** The swing's sparks, one system at each side thruster. */
   swingBurst: "swingBurstEffect",
+  /** The burst under a UFO at each click. */
+  burst: "burstEffect",
 } as const;
+
+/**
+ * How long a UFO click's burst emits, and the same in steps of the player's
+ * clock. Each click starts the time again without resetting the system.
+ * [gdp PlayerObject::playBurstEffect :145217-145241 (0x3DF5C28F = 0.12, action
+ *  tag 7); stopBurstEffect :140655-140658]
+ */
+export const BURST_SECONDS = 0.12;
+const BURST_TICKS = BURST_SECONDS * 240;
+/**
+ * The burst's aim, turned over with the player; in rotated gameplay 240, or
+ * 60 upside down. Its spread is (5, 1), the halves traded when rotated.
+ * [gdp PlayerObject::updatePlayerArt :145492-145517 (+496 the angle, +472
+ *  the position variance, which is (5, 1) in burstEffect.plist too)]
+ */
+const BURST_ANGLE = 330;
+const BURST_ANGLE_ROTATED = 240;
+const BURST_ANGLE_ROTATED_FLIPPED = 60;
+const BURST_SPREAD = { x: 5, y: 1 } as const;
+
+/** Whether a UFO click's burst is still emitting. */
+function bursting(s: PlayerState): boolean {
+  const at = s.burstAt ?? -1;
+  return at >= 0 && !s.dead && s.clock >= at && s.clock - at < BURST_TICKS;
+}
 
 /**
  * The swing's sparks: swingBurstEffect, made twice, grouped (position type
@@ -224,6 +251,8 @@ interface Slot {
    * particles are grouped with it.
    */
   aim?(state: PlayerState): number;
+  /** Its owner sets its angle itself: the re-signing with the player's gravity skips it. */
+  own?: boolean;
 }
 
 export class PlayerParticles {
@@ -231,12 +260,17 @@ export class PlayerParticles {
   private land: Slot | null = null;
   private drag: Slot | null = null;
   private dash: Slot | null = null;
+  private burst: Slot | null = null;
   /** The pair the effects were last tinted with. */
   private tinted: { p1: Rgb; p2: Rgb } | null = null;
   private wasOnGround = false;
   private wasFlipped = false;
   private wasRotated = false;
   private landFor = 0;
+  /** The player was hidden on the last frame, so its particles are already cleared. */
+  private isHidden = false;
+  /** There was a player on the last frame. */
+  private present = false;
   private quad: BakedQuad | null = null;
   private count = 0;
   private under = 0;
@@ -268,7 +302,21 @@ export class PlayerParticles {
     const behindBody = at(() => 0, true);
 
     const land = wrap(make(PLAYER_EFFECTS.land, 2), (_s, landing) => landing, feet, true);
-    const drag = wrap(make(PLAYER_EFFECTS.drag, 1), (s) => grounded(s.mode) && s.onGround && !s.dashing, justBehindAndAboveFeet, false);
+    // A death stops the dust and the exhaust where they are; what is already
+    // out fades on its own. The landing puff and the dash spray are not
+    // among the systems it stops.
+    // [gdp PlayerObject::stopParticles :142216-142223; deactivateParticle
+    //  :140630-140639; called by playerDestroyed :149948]
+    // Nor does the dust run while a mirror portal's flip is mid-tween.
+    // [gdp PlayerObject::update :161116-161123 (levelFlipping at :161119)]
+    const drag = wrap(make(PLAYER_EFFECTS.drag, 1), (s) => !s.dead && grounded(s.mode) && s.onGround && !s.dashing && !s.flipping, justBehindAndAboveFeet, false);
+    // The UFO's burst: under the player (z 39) and where the dust is, as
+    // setPosition copies the dust system's position to it. The game aims it
+    // by hand, so the re-signing below leaves it alone.
+    // [gdp PlayerObject::init :162377-162382; addAllParticles :141843-141846;
+    //  setPosition :144024-144027]
+    const burst = wrap(make(PLAYER_EFFECTS.burst, 7), (s) => bursting(s), justBehindAndAboveFeet, false);
+    if (burst) burst.own = true;
     const dash = wrap(make(PLAYER_EFFECTS.dash, 4), (s) => s.dashing, body, false);
     const built: Array<Slot | null> = [
       drag,
@@ -279,16 +327,18 @@ export class PlayerParticles {
       // runs while m_isOnGround is set, which a flyer keeps from its first
       // floor on, and stops while it falls faster than 1 (rises, upside
       // down). [gdp PlayerObject::update, gd-ida-decomp.cpp:161329-161357]
-      wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => EXHAUST_MODES.has(s.mode) && s.onGround && (s.flipped ? s.yVel < 1 : s.yVel > -1), behindBody, true),
+      wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => !s.dead && EXHAUST_MODES.has(s.mode) && s.onGround && (s.flipped ? s.yVel < 1 : s.yVel > -1), behindBody, true),
       dash,
       // The swing's two spark systems, under the player with the dust.
       sparks(file, "lower", 5),
       sparks(file, "upper", 6),
+      burst,
     ];
     this.slots = built.filter((s): s is Slot => s !== null);
     this.land = land;
     this.drag = drag;
     this.dash = dash;
+    this.burst = burst;
     this.tinted = null;
     this.quad = { u0: quad.u0, v0: quad.v0, du: quad.du, dv: quad.dv, sheet: quad.unit, rotated: 0 };
     const cap = this.slots.reduce((n, s) => n + s.emitter.capacity, 0);
@@ -304,9 +354,10 @@ export class PlayerParticles {
    * Tints the effects with the player's strengthened colours, as the game
    * does whenever they change: the dust and the landing puff start in colour
    * 1, and the dash spray runs from colour 2 to colour 2 at half alpha
-   * (colour 1 with option 0062, which the port does not offer). The exhaust
-   * keeps the plist's own.
-   * [gdp PlayerObject::updateGlowColor :146162-146212]
+   * (colour 1 with option 0062, which the port does not offer). The UFO's
+   * burst starts and ends in colour 1. The exhaust keeps the plist's own.
+   * [gdp PlayerObject::updateGlowColor :146162-146212 (the burst, +442, at
+   *  :146197-146198)]
    */
   tint(p1: Rgb, p2: Rgb): void {
     const was = this.tinted;
@@ -314,14 +365,65 @@ export class PlayerParticles {
     this.tinted = { p1: { ...p1 }, p2: { ...p2 } };
     const start = (c: Rgb, alpha: number): [number, number, number, number] => [c.r / 255, c.g / 255, c.b / 255, alpha];
     for (const slot of [this.drag, this.land]) if (slot) slot.emitter.def.startColor = start(p1, 1);
+    if (this.burst) {
+      this.burst.emitter.def.startColor = start(p1, 1);
+      this.burst.emitter.def.endColor = start(p1, 1);
+    }
     if (this.dash) {
       this.dash.emitter.def.startColor = start(p2, 1);
       this.dash.emitter.def.endColor = start(p2, 0.5);
     }
   }
 
+  /**
+   * resetAllParticles: every system is reset and stopped, so what is in the
+   * air is gone at once. The systems keep the gravity and the aim the
+   * player's side gave them, and whether it stood on the ground.
+   * [gdp PlayerObject::resetAllParticles :142181-142198]
+   */
+  clear(): void {
+    for (const slot of this.slots) slot.emitter.reset();
+    this.landFor = 0;
+    this.count = 0;
+    this.under = 0;
+  }
+
+  /**
+   * A frame of a hidden player: hiding it clears its particles, and nothing
+   * emits while it stays hidden. Whether it stands on the ground is still
+   * followed, so showing it again on a floor is not taken for a landing.
+   * [gdp PlayerObject::toggleVisibility :148249-148255; the emit paths ask
+   *  +1483 at :161121, :161316, :161339]
+   */
+  hidden(state: PlayerState): number {
+    if (!this.isHidden) this.clear();
+    this.isHidden = true;
+    this.wasOnGround = state.onGround;
+    this.count = 0;
+    this.under = 0;
+    return 0;
+  }
+
+  /**
+   * One frame for a player that may not be there. A player that has gone
+   * takes its particles with it at once, as the second player's do when a
+   * dual ends; the next one starts from fresh systems.
+   * [gdp PlayerObject::removeAllParticles :141897-141916, called by
+   *  GJBaseGameLayer::removePlayer2 :420913-420922; added back :420890-420891]
+   */
+  frame(state: PlayerState | null, hidden: boolean, dt: number, burning: "upper" | "lower" | null = null): number {
+    if (!state) {
+      if (this.present) this.reset();
+      this.present = false;
+      return 0;
+    }
+    this.present = true;
+    return hidden ? this.hidden(state) : this.update(state, dt, state.flipped, burning);
+  }
+
   reset(): void {
     for (const slot of this.slots) slot.emitter.reset();
+    this.isHidden = false;
     this.wasOnGround = false;
     this.wasFlipped = false;
     this.landFor = 0;
@@ -333,6 +435,11 @@ export class PlayerParticles {
       slot.emitter.def.gravityY = slot.fallsAt;
       slot.emitter.def.angle = slot.aimedAt;
     }
+  }
+
+  /** The UFO burst's emitter, for a test to look at. */
+  get burstEmitter(): ParticleEmitter | null {
+    return this.burst ? this.burst.emitter : null;
   }
 
   /**
@@ -349,11 +456,14 @@ export class PlayerParticles {
     this.under = 0;
     const quad = this.quad;
     if (!quad) return 0;
+    this.isHidden = false;
 
     // The landing puff is a burst: its plist gives it two hundredths of a
     // second of duration, so it is restarted on the tick the player touches
     // down and left to finish.
-    if (!this.wasOnGround && state.onGround) {
+    // A landing while a mirror portal's flip is mid-tween throws none.
+    // [gdp PlayerObject::hitGround :150096]
+    if (!this.wasOnGround && state.onGround && !state.flipping) {
       if (this.land) this.land.emitter.reset();
       this.landFor = LAND_BURST;
     }
@@ -373,13 +483,22 @@ export class PlayerParticles {
       this.wasFlipped = flipped;
       this.wasRotated = state.rotated;
       for (const slot of this.slots) {
-        if (slot.aim) continue;
+        if (slot.aim || slot.own) continue;
         const fall = flipped ? -slot.fallsAt : slot.fallsAt;
         const aim = flipped ? -slot.aimedAt : slot.aimedAt;
         slot.emitter.def.gravityX = state.rotated ? fall : slot.driftsAt;
         slot.emitter.def.gravityY = state.rotated ? 0 : fall;
         slot.emitter.def.angle = state.rotated ? aim - 90 : aim;
       }
+    }
+
+    // The burst's aim and spread, set every frame.
+    // [gdp PlayerObject::updatePlayerArt :145492-145517]
+    if (this.burst) {
+      const def = this.burst.emitter.def;
+      def.angle = state.rotated ? (flipped ? BURST_ANGLE_ROTATED_FLIPPED : BURST_ANGLE_ROTATED) : flipped ? -BURST_ANGLE : BURST_ANGLE;
+      def.posVarX = state.rotated ? BURST_SPREAD.y : BURST_SPREAD.x;
+      def.posVarY = state.rotated ? BURST_SPREAD.x : BURST_SPREAD.y;
     }
 
     let budget = this.data.length / INSTANCE_FLOATS;

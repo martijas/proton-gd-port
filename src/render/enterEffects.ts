@@ -68,9 +68,9 @@ export const ENTER = {
   /** Nothing at all, not even the fade: id 1915. */
   none: 14,
   /**
-   * The 2.2 custom enter triggers (3017-3021). Enter Fade (3020) and Enter Tint
-   * (3021) are drawn from the channel's custom list; Move/Rotate/Scale (3017-3019)
-   * are not placed in the official levels and leave the object at rest.
+   * The 2.2 custom enter triggers (3017-3021). Enter Rotate (3018), Scale
+   * (3019), Fade (3020) and Tint (3021) are drawn from the channel's custom
+   * list; Move (3017) is not, and leaves the object where it is.
    */
   custom: 15,
 } as const;

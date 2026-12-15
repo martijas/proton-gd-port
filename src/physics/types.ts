@@ -1,6 +1,7 @@
 import type { LevelEnd, TriggerRuntime } from "../triggers/runtime";
 import type { ShaderState } from "../triggers/shaderState";
 import type { GameMode, Level, LevelObject, Speed } from "../level/types";
+import type { JumpSquash } from "./platformerJump";
 
 // ---------------------------------------------------------------------------
 // Object table — what an object id *is* to the physics engine. Built from the
@@ -106,6 +107,16 @@ export interface PlayerInput {
    * up on the same frame.
    */
   tap?: boolean;
+  /**
+   * The jump button's commands since the last step, in order: true a press,
+   * false a release. Given (and not empty), the step runs each as it comes,
+   * a press on a button that is already down included, and `jump` is the
+   * last of them; `tap` is then not read. Absent, the step works the
+   * commands out from `jump` and `tap`, as a recorded run needs.
+   * [gdp GJBaseGameLayer::queueButton :438352-438363; processQueuedButtons
+   *  :464029-464045]
+   */
+  buttons?: readonly boolean[];
   /** Platformer only. */
   left: boolean;
   right: boolean;
@@ -139,6 +150,8 @@ export interface PlayerState {
   /** Gameplay turned a quarter: travelling along y, falling along x. */
   rotated: boolean;
   onGround: boolean;
+  /** The gravity multiplier (m_gravityMod, +2356), for the info label. [gdp PlayLayer::updateInfoLabel :102919-102926] */
+  readonly gravityMod?: number;
   onSlope: boolean;
   /**
    * The world y the player was at when it last met the ground, or was
@@ -172,6 +185,8 @@ export interface PlayerState {
   dashArtClock: number;
   /** The icon's spin while dashing, in degrees a second clockwise; 0 for a mode that does not spin. */
   dashSpinRate: number;
+  /** The platformer's standing-jump squash on the icon (platformerJump.ts); none when null or absent. */
+  squash?: JumpSquash | null;
   dead: boolean;
   finished: boolean;
   /** Object index that killed the player, for hitbox debugging. */
@@ -189,6 +204,43 @@ export interface PlayerState {
    * still lay. The ribbon follows it; nothing in the physics reads it.
    */
   streak?: number;
+  /**
+   * A mirror portal's flip is mid-tween (0.4 s): no streak, no wave band and
+   * none of the player's particles start while it is.
+   * [gdp PlayerObject::levelFlipping :145142-145153]
+   */
+  flipping?: boolean;
+  /**
+   * The player's clock at its last UFO click, or -1: the burst under the UFO
+   * runs for 0.12 s from it. A click mid mirror flip leaves none.
+   * [gdp PlayerObject::playBurstEffect :145217-145241]
+   */
+  burstAt?: number;
+  /**
+   * A size portal's bounce (sizeTween.ts): the scale it started from and the
+   * player's clock when it did, or -1 for none. The player is drawn at
+   * drawnSize(); its boxes take the new size at once.
+   * [gdp PlayerObject::togglePlayerScale :150466-150484]
+   */
+  sizeFrom?: number;
+  sizeAt?: number;
+  /**
+   * The level's end has taken the player (the end's pull, or an End
+   * trigger): a spider falls for the rest of it.
+   * [gdp PlayerObject::playingEndEffect :147225-147241]
+   */
+  endEffect?: boolean;
+  /**
+   * Counts the times the streak was emptied to start afresh, which the
+   * ribbon follows. [gdp PlayerObject::resetStreak :145170-145185]
+   */
+  streakResets?: number;
+  /**
+   * Counts the times leaving dual cut player 1's wave band: the old band
+   * fades where it was. Drawing only. [gdp GJBaseGameLayer::toggleDualMode
+   *  :462665-462666 (PlayerObject::createFadeOutDartStreak)]
+   */
+  streakCut?: number;
 }
 
 /** PlayerState.streak. [gdp PlayerObject::deactivateStreak :147767-147784; setupStreak :160750-160757 (+1817)] */
@@ -211,7 +263,9 @@ export interface SimEvent {
     | "finish"
     | "collect"
     | "checkpoint"
-    | "break";
+    | "break"
+    // A Reset trigger gave a pickup, a broken block or a checkpoint back.
+    | "restore";
   player: 1 | 2;
   object?: number; // object index
   /**
@@ -303,6 +357,59 @@ export interface SimWave {
   y2: number;
   /** The player's size then (+2016): 1, or 0.6 mini. */
   size: number;
+  /**
+   * For "exitDual", the leaving player's mode and turn as it goes, which its
+   * ghost is drawn from. [gdp GJBaseGameLayer::playExitDualEffect :421040-421106]
+   */
+  mode?: GameMode;
+  rotation?: number;
+}
+
+/**
+ * An effect the game layer itself plays, at the moment the game would make
+ * it; nothing in the simulation reads these.
+ *
+ * "speed": a speed portal changed a player's speed, and the streaks fly in
+ * from the screen's right edge. `speed` is the new one.
+ * [gdp PlayerObject::updateTimeMod :150529-150534 →
+ *  GJBaseGameLayer::playSpeedParticle :431548-431610]
+ *
+ * "bolt": a teleport's lightning from (x, y) to (x2, y2), level space, in
+ * `player`'s colour, with the scene's flash.
+ * [gdp GJBaseGameLayer::teleportPlayer :462430-462447 → lightningFlash
+ *  :433247-433306]
+ *
+ * "checkpointBolt": a checkpoint object, at (x, y), was activated, and
+ * lightning strikes it from above the screen.
+ * [gdp PlayLayer::checkpointActivated :86960-86965 →
+ *  GJBaseGameLayer::checkpointActivated :433324-433361]
+ *
+ * "sizeBolt": a size portal changed a player's size, and lightning strikes
+ * what the player last met, at (x, y), from above the screen, with the
+ * scene's flash and its blink: pink to `mini`, green back to full size.
+ * [gdp PlayerObject::togglePlayerScale :150483-150494 →
+ *  GJBaseGameLayer::lightningFlash :433380-433404]
+ */
+export interface SimScreenEffect {
+  kind: "speed" | "bolt" | "checkpointBolt" | "sizeBolt" | "gravity";
+  /** For "sizeBolt": the new size is mini. */
+  mini?: boolean;
+  /**
+   * For "gravity": PlayLayer::playGravityEffect's argument, the gravity the
+   * lines sweep for (true is upside down), and whether player 1's gameplay
+   * is turned (+1971), which turns the sweep.
+   * [gdp PlayLayer::playGravityEffect :94065-94135]
+   */
+  flipped?: boolean;
+  turned?: boolean;
+  player: 1 | 2;
+  /** The object it is for, or -1. */
+  object: number;
+  speed: Speed;
+  x: number;
+  y: number;
+  x2: number;
+  y2: number;
 }
 
 /**
@@ -401,6 +508,20 @@ export interface SimOptions {
    */
   practice?: boolean;
   /**
+   * The Disable Checkpoints option (game variable "0146"): a platformer's
+   * checkpoint object lays no checkpoint, and every reset puts the
+   * checkpoint objects back to their unlit art.
+   * [gdp PlayLayer::postUpdate :105313-105316; CheckpointGameObject::
+   *  resetObject :312412-312414]
+   */
+  noCheckpoints?: boolean;
+  /**
+   * The checkpoint objects the previous attempt of this visit left lit, by
+   * object index: a reset does not put them out. Not read with
+   * `noCheckpoints`. [gdp CheckpointGameObject::resetObject :312400-312416]
+   */
+  litCheckpoints?: Iterable<number>;
+  /**
    * The previous attempt's screen effects, on a restart from the start: the
    * game resets its one layer rather than making a new one, so some values
    * carry over. Only read with `visuals`. [gdp resetLevelVariables
@@ -412,6 +533,19 @@ export interface SimOptions {
    * [gdp GJEffectManager::transferPersistentItems]
    */
   persistent?: import("../triggers/persistent").PersistentCarry;
+  /**
+   * Whether the previous attempt of this visit left the middleground hidden,
+   * which a reset does not undo.
+   * [gdp PlayLayer::toggleMGVisibility :87583-87591; resetLevelVariables
+   *  :463035-463036 (the ground only)]
+   */
+  middleground?: import("../triggers/runtime").MiddlegroundCarry;
+  /**
+   * Whether the previous attempt of this visit left the attempt label
+   * hidden, which a reset does not undo.
+   * [gdp PlayLayer::toggleHideAttempts :87699-87726]
+   */
+  hideAttempts?: boolean;
 }
 
 /**
@@ -425,6 +559,13 @@ export interface Sim {
   /** Level logic: what has fired, what has moved, what colour everything is. */
   readonly triggers: TriggerRuntime;
   readonly tick: number;
+  /**
+   * The attempt's play time in real seconds: a 240th each step, or a warp's
+   * share of one while a time warp above 1 adds steps.
+   * [gdp PlayLayer::updateAttemptTime :90501-90512 (+11992 += the step's
+   *  time over the warp); GJBaseGameLayer::update :469724, :469774, :469831]
+   */
+  readonly attemptTime?: number;
   readonly state: PlayerState;
   /** Second player while in dual mode, else null. */
   readonly state2: PlayerState | null;
@@ -442,12 +583,29 @@ export interface Sim {
    */
   readonly waves: readonly SimWave[];
   /**
+   * The orbs a player took in the last step, by object index, in order; kept
+   * and emptied as `waves` is. Each bounces, whether or not it makes a
+   * circle. [gdp PlayerObject::ringJump LABEL_153 :159956-159958 →
+   *  EffectGameObject::playTriggerEffect :308579-308704]
+   */
+  readonly ringHits: readonly number[];
+  /**
+   * The game layer's own effects the last step made (SimScreenEffect), kept
+   * and emptied as `waves` is.
+   */
+  readonly screenEffects: readonly SimScreenEffect[];
+  /**
    * How an End trigger ended the level, once one has: where the players are
    * flown and the trigger's switches, which say among other things whether
    * the end sound plays. Null for a level that has not ended or ended by
    * running off its right edge.
    */
   readonly end: LevelEnd | null;
+  /**
+   * Where the end portal stood when it took the players; null before that
+   * and in a platformer. [gdp PlayLayer::getEndPosition :88489-88507]
+   */
+  readonly endPortal: { x: number; y: number } | null;
   /** Current floor and ceiling y of the play corridor (ceiling = Infinity when open). */
   readonly floorY: number;
   readonly ceilingY: number;
@@ -521,11 +679,32 @@ export interface Sim {
    */
   objectDestroyed(index: number): boolean;
   /**
+   * Whether a checkpoint object (2063) is lit: touched or spawned, and not
+   * reset since. The renderer reads this to pick its art. Read only.
+   * [gdp CheckpointGameObject::updateCheckpointSpriteVisibility
+   *  :312122-312159 (+1635)]
+   */
+  checkpointLit(index: number): boolean;
+  /**
    * The checkpoint a platformer's checkpoint object (2063) laid down in the
    * last step, once: a snapshot to respawn from, with player 1 moved to the
    * respawn point. Null otherwise, and always in a classic level.
    */
   takePlatformerCheckpoint(): SimSnapshot | null;
+  /** Where the checkpoint last taken that way puts the player: where the game moves its marker. [gdp PlayLayer::postUpdate :105337-105340] */
+  readonly platformerCheckpointAt?: { x: number; y: number } | null;
+  /**
+   * Whether player 1 just landed off a jump, pad, orb or flip in a ground
+   * mode. True once: reading it clears it.
+   * [gdp PlayerObject::hitGround :150192-150196 (+1897)]
+   */
+  takeCheckpointLanding(): boolean;
+  /**
+   * Clears player 1's "off a jump, pad, orb or flip" flag, as the automatic
+   * checkpoint's look at a landing does.
+   * [gdp PlayerObject::tryPlaceCheckpoint :150730-150732 (+1603)]
+   */
+  spendCheckpointJump(): void;
   /** Objects whose bounding boxes overlap the given world rect (debug drawing / the bot). */
   query(x0: number, y0: number, x1: number, y1: number): LevelObject[];
   /** World-space hitbox of a level object as the sim sees it right now, or null when it has none. */

@@ -251,6 +251,61 @@ export interface BandScene {
    *  ShaderLayer::objectPosToShaderPos :656553-656570]
    */
   targetOnScreen(target: number, out: [number, number]): boolean;
+  /**
+   * How far a shader target moved, in units: a player over its last step
+   * (-1, and -2 for player 2 or player 1 with no dual), the camera over its
+   * last step for any other id of 0 or less, a group's main object since the
+   * place it last moved from, and nothing for a group with no main object.
+   * A scene without it reads as nothing moving.
+   * [gdp GJBaseGameLayer::speedForShaderTarget :424376-424426]
+   */
+  targetSpeed?(target: number, out: [number, number]): void;
+  /**
+   * The motion blur's speed on each axis as it stands (ShaderLayer +756,
+   * +760), which {@link updateMotionBlurSpeed} moves once a drawn frame.
+   * It belongs to the drawing, not to the level's state.
+   */
+  motionSpeed?: [number, number];
+}
+
+const scratchSpeed: [number, number] = [0, 0];
+
+/**
+ * One axis of the motion blur's speed after a frame: the target's speed, or
+ * with an easing above 1 the old speed moved toward it by one part in
+ * `ease / dt60` (`ease` when no time passed).
+ * [gdp ShaderLayer::updateMotionBlurSpeedX :658670-658685, Y :658701-658716]
+ */
+export function motionBlurSpeed(prev: number, raw: number, ease: number, dt60: number): number {
+  if (!(ease > 1)) return raw;
+  if (dt60 > 0) ease = ease / dt60;
+  return prev + (raw - prev) / ease;
+}
+
+/**
+ * A drawn frame's step of the motion blur's speeds, `dt60` being the frame's
+ * time in sixtieths of a second: the x speed from the x target's move across,
+ * the y speed from the y target's move up, and 0 for an axis with no target.
+ * [gdp GJBaseGameLayer::updateShaderLayer :424662-424683]
+ */
+export function updateMotionBlurSpeed(st: ShaderState, scene: BandScene, dt60: number): void {
+  const speed = scene.motionSpeed;
+  if (!speed) return;
+  const s = st.s;
+  let rawX = 0;
+  let rawY = 0;
+  if (s.motionTargetX !== 0) {
+    scratchSpeed[0] = scratchSpeed[1] = 0;
+    scene.targetSpeed?.(s.motionTargetX, scratchSpeed);
+    rawX = scratchSpeed[0];
+  }
+  if (s.motionTargetY !== 0) {
+    scratchSpeed[0] = scratchSpeed[1] = 0;
+    scene.targetSpeed?.(s.motionTargetY, scratchSpeed);
+    rawY = scratchSpeed[1];
+  }
+  speed[0] = Math.fround(motionBlurSpeed(speed[0], rawX, s.motionEaseX, dt60));
+  speed[1] = Math.fround(motionBlurSpeed(speed[1], rawY, s.motionEaseY, dt60));
 }
 
 const scratchPoint: [number, number] = [0, 0];
@@ -514,8 +569,11 @@ export function bandUniforms(st: ShaderState, scene: BandScene, out: BandUniform
   } else if (v[TWEEN.MOTION_X] !== 0 || v[TWEEN.MOTION_Y] !== 0) {
     out.radialBlurValue = 0;
     const mr = s.motionRelative ? zoom : 1;
-    let sx = s.motionTargetX !== 0 ? 1 : 1;
-    let sy = s.motionTargetY !== 0 ? 1 : 1;
+    // An axis with a target blurs by how fast the target moves, and one
+    // without by 1; a speed of 0 is 0.001, so the blur all but goes.
+    // [gdp ShaderLayer::preMotionBlurShader :658586-658602]
+    let sx = s.motionTargetX !== 0 ? (scene.motionSpeed?.[0] ?? 0) : 1;
+    let sy = s.motionTargetY !== 0 ? (scene.motionSpeed?.[1] ?? 0) : 1;
     if (sx === 0) sx = 0.001;
     if (sy === 0) sy = 0.001;
     out.motionBlurValue[0] = sx * v[TWEEN.MOTION_X] * 0.1 * out.textureScaleInv[0] * mr * SCREEN_SCALE;

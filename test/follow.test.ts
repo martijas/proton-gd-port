@@ -112,8 +112,10 @@ test("a Follow's clock adds the float step, so half a second is 120 steps", () =
     stepN(sim, NO_INPUT, 1000);
     return centre(sim, at(3))[0] - 600;
   };
-  near(run("0.5"), 120, "half a second", 1e-9);
-  near(run("1"), 240, "a second", 1e-9);
+  // The leader's own clock is a float too, so its steps are 1 to a few parts
+  // in ten million. [gdp GroupCommandObject2::step :716517]
+  near(run("0.5"), 120, "half a second", 1e-3);
+  near(run("1"), 240, "a second", 1e-3);
 });
 
 test("a Follow follows its group's parent, and nothing in a group of several without one", () => {
@@ -167,27 +169,29 @@ test("a non-uniform Scale about a centre shears a rotated group's transform", ()
 });
 
 test("a dynamic aim Rotate closes key 403's share of the remaining angle each step", () => {
-  // Group 2's block at (400, 600) aims at group 3 at (400, 700): a quarter
-  // turn counter-clockwise from 0. With key 403 = 2, the first real step
-  // takes half of that (45°). Absent, or 0, it takes all of it.
-  // [gdp processDynamicObjectActions :445487-445490; m_dynamicModeEasing]
+  // Group 2's block at (400, 600), its own centre, aims (key 100) at group 3
+  // at (500, 600): a quarter turn clockwise from pointing up. With key
+  // 403 = 2, its first step takes half of that (45°). Absent, or 0, it takes
+  // all of it.
+  // [gdp processDynamicObjectActions :445487-445490; m_dynamicModeEasing;
+  //  getRotateCommandAngleDelta :428101-428136]
   const run = (props: Record<number, string>): number => {
     const { level } = withGroups(
       [
-        { id: 1346, x: 0, y: 300, props: { 51: "2", 71: "2", 401: "3", 397: "1", 10: "-1", ...props } },
+        { id: 1346, x: 0, y: 300, props: { 51: "2", 71: "2", 100: "1", 401: "3", 397: "1", 10: "-1", ...props } },
         { id: 1, x: 400, y: 600 },
-        { id: 1, x: 400, y: 700 },
+        { id: 1, x: 500, y: 600 },
       ],
       { 1: [2], 2: [3] },
     );
     const sim = simOn(level);
-    // Fresh tick does nothing; the next applies the first share.
-    stepN(sim, NO_INPUT, 2);
+    // The aim's first step acts, and spends none of its time.
+    stepN(sim, NO_INPUT, 1);
     return sim.triggers.groupSpinOf(2);
   };
-  near(run({}), -90, "full gap when 403 is absent");
-  near(run({ 403: "0" }), -90, "full gap when 403 is below 1");
-  near(run({ 403: "2" }), -45, "half the gap when 403 is 2");
+  near(run({}), 90, "full gap when 403 is absent");
+  near(run({ 403: "0" }), 90, "full gap when 403 is below 1");
+  near(run({ 403: "2" }), 45, "half the gap when 403 is 2");
 });
 
 test("a rotate turns about where its centre is now", () => {
@@ -372,7 +376,8 @@ test("a dynamic Move measures its gap before this step's moves, whichever was ma
   stepN(sim, NO_INPUT, 120);
   const [x, y] = centre(sim, at(2));
   near(x, 600, "x", 1e-6);
-  near(y, 659, "y", 1e-6);
+  // The carrying move's clock is a float. [gdp GroupCommandObject2::step :716517]
+  near(y, 659, "y", 1e-3);
 });
 
 // --- Follow Player Y ---------------------------------------------------------

@@ -22,8 +22,10 @@
 
 import type { HsvShift, Level, LevelHeader, LevelObject } from "../level/types";
 import { K_SLOPE, K_SOLID, type ObjectSet } from "../physics/collision";
+import { obbsTouch } from "../physics/geometry";
+import { GAME_OBJECT_TYPES, GOT } from "../physics/gameObjectTypes";
 import { COLLISION_SECTION_SCALE, GAME_GROUND_Y, maxGameplayYFor, usesYSections } from "../physics/constants";
-import { OBJECT_KEY, objectFlag, parseHsv } from "../level/decode";
+import { OBJECT_KEY, clampGroupId, objectFlag, parseHsv } from "../level/decode";
 import {
   GAMEPLAY_OFFSET_X,
   LEVEL_END_MARGIN,
@@ -36,7 +38,8 @@ import {
   type StaticCameraAxis,
 } from "../render/camera";
 import { CHANNEL, ColorTable, type ColorSnapshot, type PulseAction, type Rgb } from "../render/colors";
-import { animateSwitchesClip } from "../render/anim";
+import { animateSwitchesClip, animationForID } from "../render/anim";
+import { groundArtId } from "../assets/scenery";
 import { wrapDegrees } from "../engine/math";
 import { ENTER, ENTER_TRIGGER_IDS, enterCode } from "../render/enterEffects";
 import { type Command, commandProgress, newCommand, stepCommand } from "./commands";
@@ -66,6 +69,7 @@ import {
 import {
   AdvancedFollowSystem,
   cloneAdvFollow,
+  closestDirectionMod,
   type AdvFollowHost,
   type AdvFollowSnapshot,
 } from "./advancedFollow";
@@ -76,7 +80,7 @@ import {
   type PersistentCarry,
 } from "./persistent";
 import { uiKeysOf, uiOffsetFromCentre, type UiAnchor } from "./uiLayout";
-import { flag, hsvOf, idList, int, isSpawnableTrigger, num, type TriggerIndex, type TriggerSpec } from "./spec";
+import { flag, hsvOf, idList, int, isSettingsObject, isSpawnableTrigger, isStoppableTrigger, num, type TargetGroup, type TriggerIndex, type TriggerSpec } from "./spec";
 import { CowRows, type CowRowsSnapshot } from "./cowRows";
 import {
   buildKeyframePath,
@@ -241,23 +245,61 @@ const OWN_ALPHA = 8;
 const OWN_ENABLED = 16;
 const OWN_FIRED = 32;
 const OWN_TOUCHING = 64;
-const OWN_CONTROL = 128;
-const OWN_ALL = 255;
+const OWN_CARRY = 256;
+const OWN_ALL = 511;
 /** composeBatched's memo: the nine numbers of a composition, then whether any group had moved. */
 const COMPOSE_SLOT = 10;
 /** composeBatched's id for an object in no group. */
 const NO_GROUPS_SIG = -2;
 /** A trigger has no art and no hitbox; the game treats it as one grid square. */
-const TOUCH_HALF = 15;
 /** The collision block object, and its half-size before the object's own scale. */
 const COLLISION_BLOCK_ID = 1816;
+/** The State Block: see TriggerRuntime.touchStateBlocks. */
+const STATE_BLOCK_ID = 3640;
 const COLLISION_BLOCK_HALF = 15;
 
-/** One question a Collision trigger asks: two block ids, or a block and a player. */
+/**
+ * The block ids of the two hidden blocks that follow the players, and the
+ * highest id the table of touching pairs takes.
+ * [gdp GJBaseGameLayer::createPlayerCollisionBlock :421560-421569;
+ *  GJEffectManager::objectsCollided :482467]
+ */
+const PLAYER_BLOCK_1 = 10000;
+const PLAYER_BLOCK_2 = 10001;
+const MAX_BLOCK_ID = 10001;
+
+/**
+ * One question a Collision trigger asks: two block ids, the larger first as
+ * the game keys them. A player is its own block's id.
+ * [gdp GJEffectManager::objectsCollided :482469-482476]
+ */
 interface CollisionPair {
-  a: number;
-  b: number;
-  player: 0 | 1 | 2;
+  hi: number;
+  lo: number;
+}
+
+/**
+ * A Collision trigger that has been activated: what it does when its pair
+ * starts or stops touching. [gdp GJEffectManager::registerCollisionTrigger
+ *  :485517-485588 (CollisionTriggerAction)]
+ */
+interface CollisionReg {
+  /** Index into the pair list, or -1 for a pair that can never touch. */
+  pair: number;
+  /** Key 51, already read through the remap in force when it was activated. */
+  group: number;
+  /** Key 56. */
+  activate: boolean;
+  /** Key 93: answers the pair parting rather than meeting. */
+  onExit: boolean;
+  /** The trigger itself, for the spawn guard and for Stop. */
+  spawner: number;
+  /** The trigger's control id, for Stop with key 535. */
+  controlId: number;
+  /** Paused by a Stop trigger. */
+  paused: boolean;
+  /** The remap chain in force when it was activated, as flat pairs. */
+  remap: readonly number[];
 }
 
 /**
@@ -309,6 +351,46 @@ function unflatten(flat: readonly number[]): Remap {
   return out;
 }
 
+/** How far apart a Sequence trigger's per-remap step counters sit in `items`. */
+const SEQUENCE_KEY_SPAN = 0x400000;
+
+/**
+ * Under this key, which is no group id, a chain names the Spawn trigger it
+ * started at (its object index + 1): the first one with pairs of its own
+ * that was handed no chain, or that reset the chain (key 581). GD ends the
+ * chain with that trigger's id, and a Sequence trigger with key 505 keeps a
+ * step for each.
+ * [gdp SpawnTriggerGameObject::updateRemapKeys :325395-325600 (its own table
+ *  first, then the chain it was handed :325520-325565; -(+772) at the end
+ *  when it was handed none or resets :325567-325590); read by
+ *  SequenceTriggerGameObject::triggerObject :315998-316006]
+ */
+const REMAP_ROOT = 0.5;
+
+/**
+ * A Sequence trigger's key 435 as (group, count) pairs, flat. Each part is
+ * read as a whole number, 0 when it is not one, so a bad part does not shift
+ * the pairs, and a group with no count has count 0.
+ * [gdp SequenceTriggerGameObject::customObjectSetup :314405-314412]
+ */
+function sequenceEntries(raw: string | undefined): number[] {
+  if (!raw) return [];
+  const out: number[] = [];
+  for (const part of raw.split(".")) out.push(parseInt(part, 10) | 0);
+  if (out.length % 2 === 1) out.push(0);
+  return out;
+}
+
+/**
+ * Where `stateTouch` keeps the step a State Block was last powered on. Its
+ * other keys are 0 or more: an object index times 4, plus 0 to 2 for who
+ * touched it, or plus 3 for a State Block without key 87 that has been
+ * activated.
+ */
+function statePowerKey(index: number): number {
+  return -index - 1;
+}
+
 /** A small stable number for a chain, so the spawn guard can tell two apart. */
 function remapKey(remap: Remap): number {
   if (!remap) return 0;
@@ -322,7 +404,7 @@ function remapKey(remap: Remap): number {
 
 export interface TriggerEvent {
   tick: number;
-  kind: "sfx" | "sfxEdit" | "song" | "songEdit" | "shader" | "ui" | "particle";
+  kind: "sfx" | "sfxEdit" | "sfxStop" | "song" | "songEdit" | "shader" | "ui" | "particle";
   id: number;
   /**
    * An audio trigger's object index: the sound reads its settings from the
@@ -343,8 +425,8 @@ export interface TriggerEvent {
   anchor?: number;
 }
 
-/** The trigger events that are sound: Song, Edit Song, SFX and Edit SFX. */
-export const AUDIO_EVENT_KINDS: ReadonlySet<TriggerEvent["kind"]> = new Set(["song", "songEdit", "sfx", "sfxEdit"]);
+/** The trigger events that are sound: Song, Edit Song, SFX and Edit SFX, and an SFX trigger stopped by a Stop trigger. */
+export const AUDIO_EVENT_KINDS: ReadonlySet<TriggerEvent["kind"]> = new Set(["song", "songEdit", "sfx", "sfxEdit", "sfxStop"]);
 
 /** What the renderer needs that is not a colour or a transform. */
 export interface VisualState {
@@ -352,6 +434,15 @@ export interface VisualState {
   background: number;
   ground: number;
   middleground: number;
+  /**
+   * Whether the ground shown was last put there by a Change Ground trigger
+   * rather than by the level's start or a checkpoint: a trigger's ground is
+   * made with the thin first line, the others with the header's.
+   * [gdp GJBaseGameLayer::asyncGLoaded :418864-418868 (createGroundLayer(id,
+   *  0)); syncBGTextures :430724-430726 (the header's line, only when the
+   *  ground differs)]
+   */
+  groundSwapped: boolean;
   /** Camera shake, in units; the renderer offsets by a wobble of this size. */
   shakeStrength: number;
   shakeInterval: number;
@@ -367,13 +458,32 @@ export interface VisualState {
   ghostTrail: boolean;
   /** Player 2's Ghost Trail; only written while a dual is on. */
   ghostTrail2: boolean;
-  /** Whether the player is drawn at all. */
-  hidePlayer: boolean;
   /**
-   * BG Effect Off/On (1819/1818): hides the player's trail/dust particle system.
+   * Each player's own hidden flag (+1483). Hide/Show Player (1612/1613) and
+   * the Options trigger's keys 162/163 write the same flag; player 2's is
+   * only written while a dual is on, and a dual starting copies player 1's.
+   * [gdp GJBaseGameLayer::togglePlayerVisibility :429684-429699, :429715-429719;
+   *  PlayerObject::toggleVisibility :148214-148219; spawnFromPlayer
+   *  :153371-153374; resetObject :153614]
+   */
+  hidden1: boolean;
+  hidden2: boolean;
+  /**
+   * BG Effect Off/On (1819/1818): stops the level's glitter while it is set
+   * (+12029). The players' own dust and exhaust are not its to hide.
    * [gdp PlayLayer::toggleBGEffectVisibility :92292-92303]
    */
   bgEffectHidden: boolean;
+  /**
+   * Whether the level's glitter is wanted (+12028): on when a player is put
+   * in a flying mode, off at a mode portal of any other kind and at every
+   * reset. It shows while this is set and bgEffectHidden is not
+   * (render/glitter.ts). The sim writes it (Sim.setGlitter).
+   * [gdp PlayLayer::toggleGlitter :87773-87788; GJBaseGameLayer::
+   *  switchToFlyMode :420245; playerWillSwitchMode :462532-462533;
+   *  PlayLayer::resetLevel :105838]
+   */
+  glitter: boolean;
   /**
    * The screen effects: one value per parameter, eased by the shader
    * triggers, and the draw layers they reach.
@@ -445,8 +555,6 @@ export interface LevelOptions {
   streakAdditive: boolean;
   unlinkDualGravity: boolean;
   hideGround: boolean;
-  hidePlayer1: boolean;
-  hidePlayer2: boolean;
   hideMiddleground: boolean;
   disableControlsPlayer1: boolean;
   disableControlsPlayer2: boolean;
@@ -473,8 +581,6 @@ function defaultOptions(header: LevelHeader): LevelOptions {
     streakAdditive: true,
     unlinkDualGravity: false,
     hideGround: false,
-    hidePlayer1: false,
-    hidePlayer2: false,
     hideMiddleground: false,
     disableControlsPlayer1: false,
     disableControlsPlayer2: false,
@@ -498,8 +604,6 @@ const OPTION_KEYS: readonly [number, keyof LevelOptions][] = [
   [159, "streakAdditive"],
   [160, "unlinkDualGravity"],
   [161, "hideGround"],
-  [162, "hidePlayer1"],
-  [163, "hidePlayer2"],
   [195, "hideMiddleground"],
   [165, "disableControlsPlayer1"],
   [199, "disableControlsPlayer2"],
@@ -582,19 +686,72 @@ export interface TriggerOptions {
    * [gdp GJEffectManager::transferPersistentItems]
    */
   persistent?: PersistentCarry;
+  /**
+   * Whether the previous attempt of this visit left the middleground hidden
+   * (keepMiddleground).
+   */
+  middleground?: MiddlegroundCarry;
+  /**
+   * Whether the previous attempt of this visit left the attempt label hidden
+   * (keepHideAttempts).
+   */
+  hideAttempts?: boolean;
+  /** The checkpoint objects the previous attempt of this visit left lit (litCheckpoints). */
+  litCheckpoints?: Iterable<number>;
+}
+
+/**
+ * The number of the last clip command given to any beast. The draw list
+ * remembers the last one it applied to each beast for as long as the level is
+ * loaded, across attempts and checkpoints, so a number is never used twice:
+ * it is in no snapshot and no reset starts it again.
+ */
+let skeletonGen = 0;
+function nextSkeletonGen(): number {
+  return ++skeletonGen;
+}
+
+/** A middleground's shown-or-hidden flag and the id it was built for (TriggerRuntime.keepMiddleground). */
+export interface MiddlegroundCarry {
+  hidden: boolean;
+  id: number;
+}
+
+/**
+ * The id the middleground layer is built with: none at 0 or under, and 3 for
+ * anything past it. [gdp GJBaseGameLayer::createMiddleground :418222-418230]
+ */
+export function middlegroundLayerId(id: number): number {
+  return id > 0 ? Math.min(id, 3) : 0;
 }
 
 interface SpawnAction {
   group: number;
   /** An ordered spawn staggers single objects, not whole groups; -1 otherwise. */
   object: number;
-  /** Seconds left before it fires. */
-  remaining: number;
+  /**
+   * The wait in seconds, held as a float, and the clock that counts up to it
+   * by the float step: it fires on the step the clock reaches the wait, and
+   * what the clock ran past it is handed on as time already spent.
+   * [gdp SpawnTriggerAction::step :472755-472767 (+8 the wait, +16 the
+   *  clock); GJEffectManager::updateSpawnTriggers :484081]
+   */
+  delay: number;
+  elapsed: number;
   /** Where in the chain it came from, for the re-entrancy guard. */
   spawner: number;
+  /**
+   * The control id of what queued it, for Stop with key 535.
+   * [gdp GJEffectManager::spawnGroup :485988 and spawnObject :485895 (+32)]
+   */
+  controlId: number;
   /** Spawn the group's members staggered by their x rather than all at once. */
   ordered: boolean;
-  baseDelay: number;
+  /**
+   * Its clock has reached the wait and it has fired; it leaves the queue at
+   * the end of the walk. [gdp SpawnTriggerAction::isFinished :472784-472787]
+   */
+  done?: boolean;
   /** The remap chain in force when this was queued, as flat pairs. */
   remap: readonly number[];
   /** Paused by a Stop trigger: its clock holds. */
@@ -639,7 +796,7 @@ interface CountListener {
  * stands still at a speed of 1. [gdp GJEffectManager::startTimer
  *  :486742-486857; updateTimer :486903-486908]
  */
-interface TimerRun {
+export interface TimerRun {
   /** Item +16: counting (key 471 unset, or a resume). */
   running: boolean;
   /** Key 470: what each second of game time adds. */
@@ -673,6 +830,27 @@ interface TimerWatch {
   multi: boolean;
   last: number;
   spawner: number;
+  /** The trigger's control id, for Stop with key 535. [gdp TimerTriggerAction +20] */
+  controlId: number;
+  /** Paused by a Stop trigger: it fires nothing. [gdp updateTimers :482785] */
+  paused: boolean;
+  remap: readonly number[];
+}
+
+/**
+ * An On Death trigger that has been activated: what a death does with its
+ * group. One for each activation.
+ * [gdp GJEffectManager::runDeathTrigger :487029-487068 (ToggleTriggerAction:
+ *  +0 paused, +4 group, +8 activate, +12 the trigger, +16 its control id,
+ *  +20 the remap)]
+ */
+interface DeathReg {
+  group: number;
+  /** Key 56: switch the group on and spawn it, or switch it off. */
+  activate: boolean;
+  spawner: number;
+  controlId: number;
+  paused: boolean;
   remap: readonly number[];
 }
 
@@ -721,6 +899,10 @@ interface EventListener {
   spawner: number;
   /** The remap chain in force when it was armed, as flat pairs. */
   remap: readonly number[];
+  /** The Event trigger's control id (key 534), for Stop/Pause/Resume by id. [gdp activateEventTrigger :464250 (+8 from +1484)] */
+  controlId: number;
+  /** Paused by a Pause trigger: it stays armed and spawns nothing. [gdp controlEventLink :441269; gameEventTriggered :462243] */
+  paused: boolean;
 }
 
 /** An armed Touch trigger (1595): see TriggerRuntime.armTouch. [gdp TouchToggleAction, 44 bytes] */
@@ -761,6 +943,12 @@ export interface CameraModeRequest {
 export type PlayerRequest =
   | { kind: "reverse" }
   | { kind: "gravity"; value: number; p1: boolean; p2: boolean }
+  /**
+   * An Options trigger's key 165 or 199: the controls go (`off`) or come
+   * back, for one player. Giving them back acts even when they were not
+   * away. [gdp processOptionsTrigger :429837-429842 → toggleLockPlayer]
+   */
+  | { kind: "controls"; player: 1 | 2; off: boolean }
   | {
       kind: "control";
       p1: boolean;
@@ -964,8 +1152,18 @@ export function closestDirection(v: number): number {
   return v;
 }
 
+/**
+ * An Edit Area's ids for an Area Tint's hue, saturation and brightness: its
+ * slots 28, 29 and 30, which have no level key of their own.
+ * [gdp EnterEffectInstance::setValue :717026-717034]
+ */
+const AREA_HSV_H = -1;
+const AREA_HSV_S = -2;
+const AREA_HSV_V = -3;
+
 /** An Edit Area trigger's tween of one field of a running area. */
 interface AreaTween {
+  /** The field's level key, or one of the AREA_HSV ids. */
   key: number;
   from: number;
   to: number;
@@ -1012,6 +1210,22 @@ interface AreaInstance {
   /** Bumped by 2 a step; dual easing's side memory is stamped with it. */
   counter: number;
   sides: Map<number, number>;
+  /**
+   * Held by a Pause until a Resume: it neither steps nor has any effect.
+   * [gdp EnterEffectInstance +188, ctor :441859; processAreaEffects
+   *  :468945-468946; set by controlAreaEffect :468205-468220]
+   */
+  paused: boolean;
+  /**
+   * Keys 280 and 281, which pick how the group is split into single objects
+   * and led pieces (TriggerIndex.targetGroup), and key 539: a leader the
+   * area measures is itself left out of what its piece gets.
+   * [gdp EnterEffectObject +1632/+1633, read by generateTargetGroups
+   *  :457565-457580; +1817 = key 539, customObjectSetup :300238-300242]
+   */
+  noParents?: boolean;
+  noLinked?: boolean;
+  skipMeasured?: boolean;
 }
 
 /** What the area triggers have done to one object this step: x, y, spin, and the two scale factors. */
@@ -1024,7 +1238,7 @@ interface AreaTintSource {
   hsv: HsvShift | null;
 }
 
-/** A custom enter effect (3020/3021) sitting on one channel's coming-in or going-out list. */
+/** A custom enter effect (3017-3021) sitting on one channel's coming-in or going-out list. */
 export interface CustomEnterEffect {
   id: number;
   source: number;
@@ -1036,6 +1250,22 @@ export interface CustomEnterEffect {
   deadzone: number;
   easing: number;
   rate: number;
+  /**
+   * Enter Rotate (3018): the turn at the edge in degrees clockwise (key 270)
+   * and its ± (key 271).
+   * [gdp PlayLayer::applyCustomEnterEffect :90861-90876]
+   */
+  rotation: number;
+  rotationPm: number;
+  /**
+   * Enter Scale (3019): the x and y scale at the edge (keys 233, 235) and
+   * their ± (keys 234, 236). Both 0 is no effect.
+   * [gdp PlayLayer::applyCustomEnterEffect :90878-90895]
+   */
+  scaleX: number;
+  scaleXPm: number;
+  scaleY: number;
+  scaleYPm: number;
   /** Enter Tint key 265: how hard it blends at the edge. */
   percent: number;
   /** Enter Tint (3021): the channel blend, or null for Enter Fade. */
@@ -1075,11 +1305,12 @@ export interface TriggerSnapshot {
   groupSpin: Float64Array;
   groupScale: Float64Array;
   poseScale: Float64Array;
+  carryScale: Float64Array | null;
   groupAlpha: Float32Array;
   groupEnabled: Int8Array;
   fired: Uint8Array;
   touching: Uint8Array;
-  collisionControl: Uint8Array;
+  collisionRegs: readonly CollisionReg[];
   activeChannel: number;
   channelAt: Int32Array;
   channelReversed: Uint8Array;
@@ -1091,14 +1322,21 @@ export interface TriggerSnapshot {
   items: Map<number, number>;
   timers: Map<number, number>;
   persistentItems: Map<number, number>;
-  persistentTimers: Map<number, number>;
+  persistentTimers: Set<number>;
   timerRuns: Map<number, TimerRun>;
   timerWatches: TimerWatch[];
   countListeners: CountListener[];
   eventListeners: readonly EventListener[];
   eventStamps: ReadonlyMap<string, number>;
+  stateTouch: ReadonlyMap<number, number>;
+  stateOn: ReadonlyMap<number, number>;
+  sequenceTimes: ReadonlyMap<number, number>;
+  runTime: number;
   touchActions: readonly TouchAction[];
   points: number;
+  pointsTouched: boolean;
+  labelLocks: ReadonlyMap<number, string>;
+  labelShown: ReadonlyMap<number, string>;
   levelTime: number;
   levelTimeStopped: boolean;
   viewX: number;
@@ -1107,10 +1345,11 @@ export interface TriggerSnapshot {
   yHistory: Float32Array | null;
   yHistoryAt: number;
   yHistoryClock: number;
+  lastPos: Float32Array | null;
   followDy: CowRowsSnapshot | null;
   advFollow: AdvFollowSnapshot | null;
   advMotion: CowRowsSnapshot | null;
-  onDeath: readonly number[];
+  onDeath: readonly DeathReg[];
   toggleGen: number;
   seed: number;
   timeWarp: number;
@@ -1138,6 +1377,12 @@ export class TriggerRuntime {
   private groupScale: Float64Array;
   /** groupScale as the sprites take it in place: see scaleGroup's Only Move. */
   private poseScale: Float64Array;
+  /**
+   * What Only Move scales about a centre have spread each group's objects
+   * by, x and y: in the affine, and in no object's own scale. Null until
+   * there is one. See scaleGroup and carryOnlyScale.
+   */
+  private carryScale: Float64Array | null = null;
   private groupAlpha: Float32Array;
   private groupEnabled: Int8Array;
   private fired: Uint8Array;
@@ -1197,11 +1442,23 @@ export class TriggerRuntime {
   private commands: Command[] = [];
   private spawns: SpawnAction[] = [];
   private items = new Map<number, number>();
+  /** The level's Item Counter labels (1615), by object index. */
+  private labels: ReadonlyMap<number, LabelSpec> = new Map();
+  /** The locked labels and the text each keeps; replaced, never written, as snapshots share it. */
+  private labelLocks: ReadonlyMap<number, string> = new Map();
+  /**
+   * What each label of the count list last had written to it, by object
+   * index: its item's count as the attempt began, then each change of that
+   * item. Replaced, never written, as snapshots share it.
+   * [gdp GJBaseGameLayer::refreshCounterLabels :458666-458710,
+   *  updateCounters :458946-458986]
+   */
+  private labelShown: ReadonlyMap<number, string> = new Map();
   private timers = new Map<number, number>();
   /** Item ids marked Persistent Item Setup so a death restart keeps them. */
   private persistentItems = new Map<number, number>();
-  /** Timer ids marked the same way. */
-  private persistentTimers = new Map<number, number>();
+  /** Timer ids marked the same way: ids alone. [gdp the set at GJEffectManager +556] */
+  private persistentTimers = new Set<number>();
   /** UI Trigger layout: object index -> anchor for screen pinning. */
   private uiAnchors = new Map<number, UiAnchor>();
   /** How each timer a Time trigger started runs; a timer missing here stands still. */
@@ -1218,6 +1475,38 @@ export class TriggerRuntime {
    *  the step count +816]
    */
   private eventStamps: Map<string, number> = new Map();
+  /** The level's State Blocks (3640), by object index. */
+  private readonly stateBlocks: number[] = [];
+  /**
+   * The State Blocks a player is in, with the step of its last touch: the
+   * key is the object index times 4 plus the player (0 when key 284 makes
+   * both players one). An entry a step does not renew goes at its end.
+   * [gdp GJBaseGameLayer::playerTouchedTrigger :456794-456808 (the map at
+   *  +992); GJGameState::processStateTriggers :417693-417713]
+   */
+  private stateTouch: Map<number, number> = new Map();
+  /**
+   * The State Blocks that are on, with the step each was last powered on
+   * (-1 for one a spawn switched on that no player has touched).
+   * [gdp GJBaseGameLayer::registerStateObject :442591-442625 (the table at
+   *  +1084); EnhancedGameObject::powerOnObject :164059-164065 (+1160)]
+   */
+  private stateOn: Map<number, number> = new Map();
+  /**
+   * When each Sequence trigger last ran, on `runTime`, under the key its
+   * step counter has in `items`. Only kept for one with a min interval or a
+   * reset time. [gdp SequenceTriggerGameObject::triggerObject :316063-316068
+   *  (the map at +1648); cleared by resetObject :313797-313802; kept by a
+   *  checkpoint, PlayLayer::createCheckpoint :105122-105136]
+   */
+  private sequenceTimes: Map<number, number> = new Map();
+  /**
+   * The clock a Sequence trigger times itself by: the level time, except
+   * that the end of the level does not stop it.
+   * [gdp GJBaseGameLayer::update :469829 (+808), beside the level time
+   *  :469830-469831]
+   */
+  private runTime = 0;
   /** The armed Touch triggers, oldest first; replaced, never changed in place. */
   private touchActions: readonly TouchAction[] = [];
   /**
@@ -1232,6 +1521,15 @@ export class TriggerRuntime {
    *  :105114]
    */
   private points = 0;
+  /**
+   * Whether a collectible or an Item Edit has touched the points this
+   * attempt, even to write 0: a platformer's finish only keeps a best points
+   * score when it is set. A checkpoint brings it back with the points.
+   * [gdp GJBaseGameLayer::addPoints :430303 (+1520), activateItemEditTrigger
+   *  :459220; zeroed in resetLevelVariables :462930; GJGameState::operator=
+   *  :105019 (+328 + 1192); read by PlayLayer::levelComplete :92793]
+   */
+  private pointsTouched = false;
   /**
    * Seconds this attempt has run, item type 4. It counts from the first step,
    * so a start position's warm-up leaves it at 0, and a practice respawn does
@@ -1275,6 +1573,19 @@ export class TriggerRuntime {
   private yHistory: Float32Array | null = null;
   private yHistoryAt = 0;
   private yHistoryClock = 0;
+  /**
+   * GameObject's lastPosition (+1052) for the few objects an Advanced Follow
+   * reads it from: the object of each reference group (key 560) a 3016 or
+   * 3660 names. Four floats an object: where it stood as the step under way
+   * began, then its lastPosition as of then — where it stood before the
+   * first move of the latest earlier step that moved it, or where the level
+   * placed it. Null in a level with no such reference.
+   * [gdp getFollowSpeedVal :428180-428191; the write, guarded by the step
+   *  stamp +1064, moveObjects :427729-427740, processRotationActions
+   *  :439980-439986; resetObject :170022-170023]
+   */
+  private lastPos: Float32Array | null = null;
+  private readonly lastPosSlot = new Map<number, number>();
   /**
    * How far Follow Player Y has carried each object up or down, on top of its
    * groups: the game moves each member by its own gap, so one group transform
@@ -1336,23 +1647,46 @@ export class TriggerRuntime {
    * tested each tick, so a level with no collision trigger pays nothing at all.
    */
   private readonly blocksById = new Map<number, number[]>();
+  /** The blocks with Dynamic Block (key 94) set: the ones that look for others. */
+  private readonly dynamicBlocks = new Set<number>();
   private readonly collisionPairs: CollisionPair[] = [];
-  private readonly collisionTriggers: { spec: TriggerSpec; pair: number }[] = [];
+  /** The level's Collision and Instant Collision triggers, in file order. */
+  private readonly collisionTriggers: TriggerSpec[] = [];
+  private readonly pairIndex = new Map<number, number>();
   /**
-   * Per collision trigger: 0 live, 1 paused by Stop, 2 stopped. Parallel to
-   * `collisionTriggers`; part of the snapshot so a rewind can re-arm.
-   * [gdp controlActionsForTrigger :484873-484899 (CollisionTriggerAction)]
+   * The Collision triggers activated so far, oldest first. Never changed in
+   * place, so a snapshot can hold the array as it is.
+   * [gdp GJEffectManager::registerCollisionTrigger :485517-485588;
+   *  controlActionsForTrigger :484873-484899]
    */
-  private collisionControl: Uint8Array = new Uint8Array(0);
-  /** One byte a pair: were the two overlapping at the end of the last tick. */
+  private collisionRegs: readonly CollisionReg[] = [];
+  /**
+   * One byte a pair: is it in the game's table of touching pairs, which a
+   * pair enters when a scan first finds it and leaves at the end of the first
+   * step whose scan does not.
+   * [gdp GJEffectManager::objectsCollided :482477-482506; postCollisionCheck
+   *  :482367-482428]
+   */
   private touching: Uint8Array;
-  /** Both players' boxes as (x, y, half) triples, filled by checkTouch. */
-  private readonly playerBox = [0, 0, -1, 0, 0, -1];
-  private readonly boxA = [0, 0, 0, 0];
-  private readonly boxB = [0, 0, 0, 0];
+  /** One byte a pair: did this step's scan find it. Not kept between steps. */
+  private pairSeen: Uint8Array = new Uint8Array(0);
+  private scanned = false;
+  /**
+   * The players' hidden blocks as (x, y, half, angle) each, where the sim
+   * last put them; a half below 0 is a block that is not there.
+   */
+  private readonly playerBlock = [0, 0, -1, 0, 0, 0, -1, 0];
+  /** x, y, half width, half height, cos, sin, turned (0 or 1), the upright box's two halves. */
+  private readonly boxA = new Float64Array(9);
+  private readonly boxB = new Float64Array(9);
   private readonly blockScratch = new Float64Array(9);
   /** Groups whose transform changed since the geometry was last rebuilt. */
   private dirty = new Set<number>();
+  /**
+   * Carried objects (TriggerIndex.carriedObjects) an Advanced Follow's leader
+   * has moved since the geometry was last rebuilt: no group stands for them.
+   */
+  private dirtyCarried = new Set<number>();
   /** The dirty groups a silent Move moved, which leaves no motion behind. */
   private silentDirty = new Set<number>();
   private allDirty = true;
@@ -1414,6 +1748,12 @@ export class TriggerRuntime {
    *  teleportPlayer]
    */
   readonly pendingTeleports: { object: number; target: number }[] = [];
+  /**
+   * The objects a Reset trigger (3618) gave back since the sim last looked:
+   * checkpoints, pickups and breakable blocks, by object index. The sim
+   * restores each (Sim.takeRestores). [gdp activateResetTrigger :429106]
+   */
+  readonly pendingRestore: number[] = [];
   /** A Camera Mode trigger's switches, for the sim to apply as a portal would. */
   pendingCameraMode: CameraModeRequest | null = null;
   /**
@@ -1447,6 +1787,18 @@ export class TriggerRuntime {
    *  zeroing +12104, :105786 and :105965-105973]
    */
   pendingCheckpoint = -1;
+  /**
+   * The checkpoint objects (2063) that are lit (+1635), by object index: one
+   * a player has touched or a spawn has fired shows its lit art from then
+   * on. It is the object's own flag, in no checkpoint and not in the hash: a
+   * death or a restart leaves it, unless checkpoints are disabled; a Reset
+   * trigger puts it out.
+   * [gdp CheckpointGameObject::triggerActivated :312199-312214;
+   *  updateCheckpointSpriteVisibility :312122-312159; resetCheckpoint
+   *  :312380-312384; resetObject :312400-312416; restoreObject
+   *  :312432-312442]
+   */
+  readonly litCheckpoints = new Set<number>();
   /** Set while the On Death groups spawn: an End trigger ignores a dead player. */
   private dying = false;
 
@@ -1479,7 +1831,27 @@ export class TriggerRuntime {
     );
     this.fixedAngle = level.header.allowStaticRotate ? null : fixedAngles(objs);
     this.lockX = level.header.platformer ? null : lockedX(level.objects);
+    this.labels = labelSpecs(level);
     if (index.hasPlayerFollow) this.yHistory = new Float32Array(Y_HISTORY_SLOTS);
+    for (const spec of index.byObject.values()) {
+      if (spec.id !== 3016 && spec.id !== 3660) continue;
+      const o = this.targetObject(int(spec, 560));
+      if (o >= 0 && !this.lastPosSlot.has(o)) this.lastPosSlot.set(o, this.lastPosSlot.size);
+    }
+    // A Motion Blur that follows a group reads how far its main object moved.
+    // [gdp GJBaseGameLayer::speedForShaderTarget :424412-424418]
+    for (const spec of index.byObject.values()) {
+      if (spec.id !== 2915 || spec.target <= 0) continue;
+      const o = this.mainObject(spec.target);
+      if (o >= 0 && !this.lastPosSlot.has(o)) this.lastPosSlot.set(o, this.lastPosSlot.size);
+    }
+    if (this.lastPosSlot.size > 0) {
+      const lp = (this.lastPos = new Float32Array(this.lastPosSlot.size * 4));
+      for (const [o, k] of this.lastPosSlot) {
+        lp[k * 4] = lp[k * 4 + 2] = level.objects[o].x;
+        lp[k * 4 + 1] = lp[k * 4 + 3] = level.objects[o].y;
+      }
+    }
     for (const spec of index.byObject.values()) {
       if (spec.id !== 1814) continue;
       this.followDy = new CowRows(level.objects.length, 1, OBJECT_CHUNK_SHIFT);
@@ -1498,20 +1870,34 @@ export class TriggerRuntime {
       if (!this.areaRand) this.areaRand = areaRandom(level.objects.length);
       if (!this.advFollow) this.advFollow = new AdvancedFollowSystem();
       if (!this.advMotion) this.advMotion = new CowRows(level.objects.length, 3, OBJECT_CHUNK_SHIFT);
-      break;
+    }
+    if (this.advFollow) {
+      // Every followed target has its ring from the start, as long as the
+      // longest delay that can read it.
+      // [gdp updateSpecialGroupData :467057 → prepareSavePositionObjects
+      //  :466589-467035; the remap tables, the layer's +1604 :466729]
+      const links: [number, number][] = [];
+      for (const spec of index.byObject.values()) {
+        const own = spec.id === 1268 ? ownRemap(spec) : null;
+        if (own) for (const pair of own) links.push(pair);
+      }
+      this.advFollow.prepare(index.byObject.values(), links);
     }
     this.colors = ColorTable.resolve(level.header, { player1: opts.player1, player2: opts.player2 });
     this.visual = {
       background: level.header.background,
       ground: level.header.ground,
       middleground: Number(level.header.raw.kA25 ?? 0) || 0,
+      groundSwapped: false,
       shakeStrength: 0,
       shakeInterval: 0,
       shakeRemaining: 0,
       ghostTrail: false,
       ghostTrail2: false,
-      hidePlayer: false,
+      hidden1: false,
+      hidden2: false,
       bgEffectHidden: false,
+      glitter: false,
       shader: opts.shader && this.visuals ? carriedShaderState(opts.shader) : createShaderState(),
       gradients: [],
       options: defaultOptions(level.header),
@@ -1536,9 +1922,14 @@ export class TriggerRuntime {
     this.movedGroupFlag = new Uint8Array(index.groupCount);
     this.buildCollisionIndex();
     this.touching = new Uint8Array(this.collisionPairs.length);
+    this.pairSeen = new Uint8Array(this.collisionPairs.length);
     this.resetGroups();
     this.layoutUIObjects();
     if (opts.persistent) this.applyPersistentCarry(opts.persistent);
+    if (opts.middleground) this.keepMiddleground(opts.middleground);
+    if (opts.hideAttempts !== undefined) this.keepHideAttempts(opts.hideAttempts);
+    if (opts.litCheckpoints) for (const index of opts.litCheckpoints) this.litCheckpoints.add(index);
+    this.refreshCounterLabels();
   }
 
   /**
@@ -1549,44 +1940,79 @@ export class TriggerRuntime {
    * what gets tested each tick is this short pair list rather than every block
    * against every other.
    * [block_id 80 and dynamic_block 94 on object 1816; block_a 80, block_b 95,
-   *  trigger_on_exit 93, p1 138, p2 200 on trigger 1815; Instant Collision 3609
-   *  branches to true_id 51 and false_id 71 — flowvix's gd-info-explorer
-   *  property table, agreeing with the Geode 2.2074 bindings]
+   *  trigger_on_exit 93, p1 138, p2 200, pp 201 on trigger 1815; Instant
+   *  Collision 3609 branches to true_id 51 and false_id 71 — flowvix's
+   *  gd-info-explorer property table, agreeing with the Geode 2.2074 bindings;
+   *  the keys' fields, GameObject parsing :298944-298953, :299012-299016,
+   *  :299131-299133]
    */
   private buildCollisionIndex(): void {
     for (const o of this.level.objects) {
+      if (o.id === STATE_BLOCK_ID) this.stateBlocks.push(o.index);
       if (o.id !== COLLISION_BLOCK_ID) continue;
       const id = Number(o.props[80] ?? 0);
-      if (!Number.isFinite(id) || id <= 0) continue;
+      // An id left unset is 0, and 0 is an id like any other: the game's only
+      // bound is the upper one. A negative id is left out (its key runs into
+      // other pairs' in the game's table; not ported).
+      // [gdp GameObject parsing :298765-298768 (a bare atoi into +1492);
+      //  GJEffectManager::objectsCollided :482467; registerCollisionTrigger
+      //  :485576-485585 and handleObjectCollision :482328 (the ids as they are)]
+      if (!Number.isFinite(id) || id < 0) continue;
       let list = this.blocksById.get(id);
       if (!list) this.blocksById.set(id, (list = []));
       list.push(o.index);
+      // Only a dynamic block is in the array the scan walks.
+      // [gdp PlayLayer::addObject :89973-89976 (+1489)]
+      if (Number(o.props[94] ?? 0) !== 0) this.dynamicBlocks.add(o.index);
     }
-    const seen = new Map<string, number>();
     for (const spec of this.index.byObject.values()) {
       if (spec.id !== 1815 && spec.id !== 3609) continue;
-      const player: 0 | 1 | 2 = flag(spec, 138) ? 1 : flag(spec, 200) ? 2 : 0;
-      // Either slot may hold the only block when the other side is a player, so
-      // the pair is normalised rather than assuming A is always filled in.
-      const first = int(spec, 80);
-      const second = int(spec, 95);
-      const a = first > 0 ? first : second;
-      const b = first > 0 ? second : 0;
-      if (a <= 0) continue;
-      const key = a + "|" + (player === 0 ? b : 0) + "|" + player;
-      let at = seen.get(key);
-      if (at === undefined) {
-        at = this.collisionPairs.length;
-        this.collisionPairs.push({ a, b: player === 0 ? b : 0, player });
-        seen.set(key, at);
-      }
-      this.collisionTriggers.push({ spec, pair: at });
+      this.collisionTriggers.push(spec);
+      for (const [a, b] of this.pairIdsOf(spec)) this.pairAt(a, b, true);
     }
-    this.collisionControl = new Uint8Array(this.collisionTriggers.length);
+  }
+
+  /**
+   * The pair or pairs of block ids a Collision or Instant Collision trigger
+   * is about. PP is the two players' blocks, whatever else is set. With P1 or
+   * P2 the player's block stands in for Block A and the other side is Block B
+   * alone; with both, a second pair asks the same of player 2.
+   * [gdp EffectGameObject::triggerObject :315295-315388 (1815),
+   *  :315063-315090 (3609)]
+   */
+  private pairIdsOf(spec: TriggerSpec): [number, number][] {
+    if (flag(spec, 201)) return [[PLAYER_BLOCK_1, PLAYER_BLOCK_2]];
+    const p1 = flag(spec, 138);
+    const p2 = flag(spec, 200);
+    const b = int(spec, 95);
+    const out: [number, number][] = [[p1 ? PLAYER_BLOCK_1 : p2 ? PLAYER_BLOCK_2 : int(spec, 80), b]];
+    if (p1 && p2) out.push([PLAYER_BLOCK_2, b]);
+    return out;
+  }
+
+  /**
+   * Where the pair of two block ids is in the pair list, or -1 for one that
+   * is not there. Only buildCollisionIndex adds; a pair with an id no block
+   * can carry here is left out, and never touches.
+   */
+  private pairAt(a: number, b: number, add = false): number {
+    const hi = a < b ? b : a;
+    const lo = a < b ? a : b;
+    if (lo < 0) return -1;
+    const key = hi * 0x100000000 + lo;
+    let at = this.pairIndex.get(key);
+    if (at === undefined) {
+      if (!add) return -1;
+      at = this.collisionPairs.length;
+      this.collisionPairs.push({ hi, lo });
+      this.pairIndex.set(key, at);
+    }
+    return at;
   }
 
   private resetGroups(): void {
     const g = this.index.groupCount;
+    this.carryScale = null;
     for (let i = 0; i < g; i++) {
       const gm = this.groupM.write(i);
       const at = this.groupM.at(i);
@@ -1620,19 +2046,22 @@ export class TriggerRuntime {
     this.items = new Map(this.items);
     this.timers = new Map(this.timers);
     this.persistentItems = new Map(this.persistentItems);
-    this.persistentTimers = new Map(this.persistentTimers);
+    this.persistentTimers = new Set(this.persistentTimers);
     this.timerRuns = new Map(this.timerRuns);
     this.timerWatches = this.timerWatches.map((w) => ({ ...w }));
     this.countListeners = this.countListeners.map((l) => ({ ...l }));
     this.eventStamps = new Map(this.eventStamps);
+    this.stateTouch = new Map(this.stateTouch);
+    this.stateOn = new Map(this.stateOn);
+    this.sequenceTimes = new Map(this.sequenceTimes);
     if (this.yHistory) this.yHistory = this.yHistory.slice();
+    if (this.lastPos) this.lastPos = this.lastPos.slice();
     if (this.advFollow) {
       const snap = this.advFollow.capture();
       this.advFollow = new AdvancedFollowSystem();
       this.advFollow.restore(snap);
     }
     if (this.areas.length > 0) this.areas = this.areas.map(cloneArea);
-    this.onDeath = [...this.onDeath];
     this.shared = false;
   }
 
@@ -1650,6 +2079,9 @@ export class TriggerRuntime {
       case OWN_POSE:
         this.poseScale = this.poseScale.slice();
         break;
+      case OWN_CARRY:
+        if (this.carryScale) this.carryScale = this.carryScale.slice();
+        break;
       case OWN_ALPHA:
         this.groupAlpha = this.groupAlpha.slice();
         break;
@@ -1661,9 +2093,6 @@ export class TriggerRuntime {
         break;
       case OWN_TOUCHING:
         this.touching = this.touching.slice();
-        break;
-      case OWN_CONTROL:
-        this.collisionControl = this.collisionControl.slice();
         break;
     }
   }
@@ -1681,11 +2110,12 @@ export class TriggerRuntime {
       groupSpin: this.groupSpin,
       groupScale: this.groupScale,
       poseScale: this.poseScale,
+      carryScale: this.carryScale,
       groupAlpha: this.groupAlpha,
       groupEnabled: this.groupEnabled,
       fired: this.fired,
       touching: this.touching,
-      collisionControl: this.collisionControl,
+      collisionRegs: this.collisionRegs,
       activeChannel: this.activeChannel,
       channelAt: this.channelAt,
       channelReversed: this.channelReversed,
@@ -1703,8 +2133,15 @@ export class TriggerRuntime {
       countListeners: this.countListeners,
       eventListeners: this.eventListeners,
       eventStamps: this.eventStamps,
+      stateTouch: this.stateTouch,
+      stateOn: this.stateOn,
+      sequenceTimes: this.sequenceTimes,
+      runTime: this.runTime,
       touchActions: this.touchActions,
       points: this.points,
+      pointsTouched: this.pointsTouched,
+      labelLocks: this.labelLocks,
+      labelShown: this.labelShown,
       levelTime: this.levelTime,
       levelTimeStopped: this.levelTimeStopped,
       viewX: this.viewX,
@@ -1713,6 +2150,7 @@ export class TriggerRuntime {
       yHistory: this.yHistory,
       yHistoryAt: this.yHistoryAt,
       yHistoryClock: this.yHistoryClock,
+      lastPos: this.lastPos,
       followDy: this.followDy ? this.followDy.capture() : null,
       advFollow: this.advFollow ? this.advFollow.capture() : null,
       advMotion: this.advMotion ? this.advMotion.capture() : null,
@@ -1760,11 +2198,12 @@ export class TriggerRuntime {
     this.groupSpin = s.groupSpin;
     this.groupScale = s.groupScale;
     this.poseScale = s.poseScale;
+    this.carryScale = s.carryScale;
     this.groupAlpha = s.groupAlpha;
     this.groupEnabled = s.groupEnabled;
     this.fired = s.fired;
     this.touching = s.touching;
-    this.collisionControl = s.collisionControl;
+    this.collisionRegs = s.collisionRegs;
     this.shared = true;
     this.arraysShared = OWN_ALL;
     this.activeChannel = s.activeChannel;
@@ -1785,8 +2224,15 @@ export class TriggerRuntime {
     this.countListeners = s.countListeners;
     this.eventListeners = s.eventListeners;
     this.eventStamps = s.eventStamps as Map<string, number>;
+    this.stateTouch = s.stateTouch as Map<number, number>;
+    this.stateOn = s.stateOn as Map<number, number>;
+    this.sequenceTimes = s.sequenceTimes as Map<number, number>;
+    this.runTime = s.runTime;
     this.touchActions = s.touchActions;
     this.points = s.points;
+    this.pointsTouched = s.pointsTouched;
+    this.labelLocks = s.labelLocks;
+    this.labelShown = s.labelShown;
     this.levelTime = s.levelTime;
     this.levelTimeStopped = s.levelTimeStopped;
     this.viewX = s.viewX;
@@ -1795,6 +2241,7 @@ export class TriggerRuntime {
     this.yHistory = s.yHistory;
     this.yHistoryAt = s.yHistoryAt;
     this.yHistoryClock = s.yHistoryClock;
+    this.lastPos = s.lastPos ?? null;
     if (this.followDy && s.followDy) this.followDy.restore(s.followDy);
     if (s.advFollow) {
       if (!this.advFollow) this.advFollow = new AdvancedFollowSystem();
@@ -1806,7 +2253,7 @@ export class TriggerRuntime {
           physics: new Map(),
           dirtySort: false,
           nextOrdinal: 0,
-          history: { samples: 0, rings: new Map(), ring: new Float32Array(0), nextBase: 0 },
+          history: { samples: 0, clock: 0, lastSample: 0, rings: new Map(), ring: new Float32Array(0), nextBase: 0 },
         }),
       );
     }
@@ -1821,6 +2268,7 @@ export class TriggerRuntime {
     // before taking them must not pass them on to the state restored here.
     this.pendingCheckpoint = s.pendingCheckpoint;
     this.pendingEnd = null;
+    this.pendingRestore.length = 0;
     this.pendingTeleports.length = 0;
     this.pendingCameraMode = null;
     this.pendingGround = null;
@@ -1830,7 +2278,13 @@ export class TriggerRuntime {
     this.rng.setSeed(s.seed);
     this.timeWarp = s.timeWarp;
     Object.assign(this.camera, cloneCamera(s.camera));
+    // The ground a checkpoint puts back is made with the header's line; one
+    // that is already shown is left as it is, a trigger's thin line with it.
+    // [gdp GJBaseGameLayer::syncBGTextures :430724-430726]
+    const groundWas = groundArtId(this.visual.ground);
+    const swappedWas = this.visual.groundSwapped;
     Object.assign(this.visual, s.visual);
+    this.visual.groundSwapped = groundArtId(this.visual.ground) === groundWas && swappedWas;
     // A copy again, so the snapshot survives being restored more than once.
     // [gdp PlayLayer::loadFromCheckpoint :105529-105531]
     this.visual.shader = this.visuals ? cloneShaderState(s.visual.shader) : s.visual.shader;
@@ -1855,6 +2309,7 @@ export class TriggerRuntime {
       if (changed) this.restoreDirty = changed;
       else this.allDirty = true;
       this.dirty.clear();
+      this.dirtyCarried.clear();
       this.silentDirty.clear();
     }
   }
@@ -1883,6 +2338,7 @@ export class TriggerRuntime {
       for (const i of this.index.groups.get(g) ?? []) add(i);
     };
     for (const g of this.dirty) addGroup(g);
+    for (const i of this.dirtyCarried) add(i);
     if (this.groupM.current !== s.groupM || this.groupSpin !== s.groupSpin || this.groupScale !== s.groupScale) {
       const gm = this.groupM;
       const sameM = gm.current === s.groupM;
@@ -2004,6 +2460,32 @@ export class TriggerRuntime {
     return out[0] !== 0 || out[1] !== 1 || out[2] !== 1;
   }
 
+  /**
+   * What Only Move scales have spread an object's groups by, x and y, into
+   * `out` [0..1]: the part of objectTransform's 2×2 that moved the object
+   * and did not resize it, for the draw to take out of the sprite's shape.
+   * False when there is none, and for an object that keeps its angle, whose
+   * 2×2 is its own scale alone already.
+   * [gdp processTransformActions :440453-440459]
+   */
+  carryOnlyScale(objectIndex: number, out: Float64Array): boolean {
+    const carry = this.carryScale;
+    if (!carry) return false;
+    const o = this.level.objects[objectIndex];
+    if (!o || o.groups.length === 0) return false;
+    if (this.fixedAngle !== null && this.fixedAngle[objectIndex] !== 0) return false;
+    let x = 1;
+    let y = 1;
+    for (const g of o.groups) {
+      if (g <= 0 || g * 2 + 1 >= carry.length) continue;
+      x *= carry[g * 2];
+      y *= carry[g * 2 + 1];
+    }
+    out[0] = x;
+    out[1] = y;
+    return (x !== 1 || y !== 1) && x !== 0 && y !== 0;
+  }
+
   groupAlphaOf(group: number): number {
     return group >= 0 && group < this.index.groupCount ? this.groupAlpha[group] : 1;
   }
@@ -2029,15 +2511,24 @@ export class TriggerRuntime {
   }
 
   /** Groups whose transform has moved since the last time geometry was rebuilt. */
-  takeDirty(): { all: boolean; groups: Iterable<number>; silent: ReadonlySet<number>; objects: readonly number[] } {
+  takeDirty(): {
+    all: boolean;
+    groups: Iterable<number>;
+    silent: ReadonlySet<number>;
+    objects: readonly number[];
+    /** Moved objects no dirty group stands for: what an Advanced Follow's leader carried. */
+    carried: readonly number[];
+  } {
     const out = {
       all: this.allDirty,
       groups: this.dirty.size > 0 ? [...this.dirty] : NO_DIRTY,
       silent: this.silentDirty.size > 0 ? new Set(this.silentDirty) : NO_GROUPS,
       objects: this.restoreDirty,
+      carried: this.dirtyCarried.size > 0 ? [...this.dirtyCarried] : NO_DIRTY,
     };
     this.allDirty = false;
     this.dirty.clear();
+    this.dirtyCarried.clear();
     this.silentDirty.clear();
     this.restoreDirty = NO_DIRTY;
     return out;
@@ -2073,6 +2564,12 @@ export class TriggerRuntime {
    * handful have moved so far.
    */
   private readonly movedGroups = new Set<number>();
+  /**
+   * Objects an Advanced Follow's leader has carried that no moving group
+   * holds (TriggerIndex.carriedObjects): moved objects all the same. Like
+   * movedGroups it only grows.
+   */
+  private readonly movedCarried = new Set<number>();
   /** movedGroups as one byte a group id, for objectTransform's inner loop. */
   private readonly movedGroupFlag: Uint8Array;
   private movedList: Int32Array = new Int32Array(0);
@@ -2088,6 +2585,7 @@ export class TriggerRuntime {
       for (const g of this.movedGroups) {
         for (const i of this.index.groups.get(g) ?? []) seen.add(i);
       }
+      for (const i of this.movedCarried) seen.add(i);
       this.activeMoving = Int32Array.from([...seen].sort((a, b) => a - b));
       this.movedList = Int32Array.from([...this.movedGroups].sort((a, b) => a - b));
       for (const i of this.activeMoving) this.movedMark[i] = 1;
@@ -2120,15 +2618,77 @@ export class TriggerRuntime {
    * loadUpToPosition :469472-469474]
    */
   beginStep(dt: number, loading = false, gameDt = dt): void {
+    this.loadingStep = loading;
     // The level time runs first, so the first step reads one tick, and stops
     // once the level is done. It and the music clock take the step before
     // time warp shrinks it, `dt`; the spawn queue takes the shrunk one,
     // `gameDt`. [gdp GJBaseGameLayer::update :469828-469831, the delta divided
     //  back by the warp at :469724 and :469774; the queue's v27 :469844-469846;
     //  the music clock's v15 / warp :469941]
-    if (!this.levelTimeStopped && !loading) this.levelTime += dt;
+    // The level time is a double that takes a float's worth each step, like
+    // the spawn queue's clocks, so a spawn delayed half a second reads at
+    // least 0.5 when it fires. [gdp :469723-469724 (v6 a float), :469774,
+    //  :469831]
+    if (!this.levelTimeStopped && !loading) this.levelTime += Math.fround(dt);
+    if (!loading) this.runTime += Math.fround(dt); // [gdp :469829]
     this.musicClock += dt;
     if (this.spawns.length > 0) this.stepSpawns(gameDt);
+  }
+
+  /**
+   * The top of a step for the tracked lastPositions (see lastPos): an object
+   * the last step moved now has the place it started that step from as its
+   * lastPosition, and where it stands is where this step starts it from.
+   */
+  private stepLastPositions(): void {
+    let lp = this.lastPos as Float32Array;
+    for (const [o, k] of this.lastPosSlot) {
+      const p = this.objectPosition(o);
+      const x = Math.fround(p[0]);
+      const y = Math.fround(p[1]);
+      const at = k * 4;
+      if (x === lp[at] && y === lp[at + 1]) continue;
+      if (this.shared) {
+        this.fork();
+        lp = this.lastPos as Float32Array;
+      }
+      lp[at + 2] = lp[at];
+      lp[at + 3] = lp[at + 1];
+      lp[at] = x;
+      lp[at + 1] = y;
+    }
+  }
+
+  /**
+   * GameObject's lastPosition for an Advanced Follow's reference object: the
+   * place it started this step from once the step has moved it, else what it
+   * was as the step began. An object nothing tracks reads as not moved.
+   */
+  private objectLastPosition(index: number): [number, number] {
+    const k = this.lastPosSlot.get(index);
+    const lp = this.lastPos;
+    const p = this.objectPosition(index);
+    if (k === undefined || !lp) return p;
+    const at = k * 4;
+    if (Math.fround(p[0]) !== lp[at] || Math.fround(p[1]) !== lp[at + 1]) return [lp[at], lp[at + 1]];
+    return [lp[at + 2], lp[at + 3]];
+  }
+
+  /**
+   * How far a group's main object stands from its lastPosition, into `out`:
+   * its last step's move, kept after it stops, and nothing for an object
+   * that never moved or a group with no main object.
+   * [gdp GJBaseGameLayer::speedForShaderTarget :424412-424423; the stamp,
+   *  moveObjects :427729-427740]
+   */
+  groupStepMove(group: number, out: [number, number]): void {
+    out[0] = out[1] = 0;
+    const main = this.mainObject(group);
+    if (main < 0) return;
+    const p = this.objectPosition(main);
+    const last = this.objectLastPosition(main);
+    out[0] = p[0] - last[0];
+    out[1] = p[1] - last[1];
   }
 
   /**
@@ -2138,9 +2698,10 @@ export class TriggerRuntime {
    * [gdp GJBaseGameLayer::update, gd-ida-decomp.cpp:469890-469893]
    */
   stepMoves(dt: number, playerDx: number, playerDy: number, cameraDx: number, cameraDy: number, playerY: number): void {
+    if (this.lastPos) this.stepLastPositions();
     if (this.timers.size > 0) this.stepTimers(dt);
     if (this.commands.length > 0) this.stepCommands(dt, playerDx, playerDy, cameraDx, cameraDy, playerY);
-    else if (this.advFollow?.active) this.stepAdvFollowOnly(dt, playerY);
+    else if (this.advFollow) this.stepAdvFollowOnly(dt, playerY);
     if (this.areas.length > 0 || this.areaGroups.length > 0) this.stepAreas(dt);
     if (this.visual.shakeRemaining > 0) {
       this.visual.shakeRemaining -= dt;
@@ -2235,7 +2796,11 @@ export class TriggerRuntime {
    * kA35 "Reset Camera" on the start position a run warms up to: the turn,
    * the static camera and the four camera edges the warm-up's camera triggers
    * left are dropped, the turn through the Camera Rotate trigger's own call
-   * with 0. The zoom and the offset stay.
+   * with 0. The zoom, the offset and the gameplay offset stay: the gameplay
+   * offset goes back to 75 only in the reset before the warm-up, so one a
+   * Gameplay Offset trigger set while warming up is kept.
+   * [gdp GJBaseGameLayer::restoreDefaultGameplayOffsetY :430064-430067, only
+   *  from resetCamera :451344-451345]
    * [gdp GJBaseGameLayer::loadStartPosObject :469562-469586 (the edge slots
    *  :469565-469568; vtable +688, as CameraTriggerGameObject::triggerObject
    *  calls it for 2015 :315599-315609; resetStaticCamera(1, 1)
@@ -2254,11 +2819,6 @@ export class TriggerRuntime {
     }
     cam.edgeLeft = cam.edgeRight = cam.edgeTop = cam.edgeBottom = 0;
     cam.limitLeft = cam.limitRight = cam.limitTop = cam.limitBottom = null;
-    // [gdp resetCamera :451344-451345 → restoreDefaultGameplayOffsetX/Y]
-    cam.gameplayOffsetX = GAMEPLAY_OFFSET_X;
-    cam.gameplayOffsetY = GAMEPLAY_OFFSET_X;
-    cam.gameplayOffsetXRaw = false;
-    cam.gameplayOffsetYRaw = false;
   }
 
   /**
@@ -2295,64 +2855,227 @@ export class TriggerRuntime {
    * walk backwards because a teleport can put the player behind it.
    * [gdp GJBaseGameLayer::playerTouchedTrigger :456781-456824]
    */
+  /** The widest half-width of any touch trigger, how far left of the player the scan starts. */
+  private touchReachCache = -1;
+  private touchReach(): number {
+    if (this.touchReachCache < 0) this.touchReachCache = this.index.touch.reduce((m, s) => Math.max(m, s.touchHw), 0);
+    return this.touchReachCache;
+  }
+
   checkTouch(x: number, y: number, half: number, player: 1 | 2): void {
     const list = this.index.touch;
     if (list.length === 0) return;
-    const x0 = x - half - TOUCH_HALF;
-    const x1 = x + half + TOUCH_HALF;
+    const reach = this.touchReach();
+    const x0 = x - half - reach;
+    const x1 = x + half + reach;
     let at = Math.min(this.touchIndex, list.length - 1);
     while (at > 0 && list[at - 1].x >= x0) at--;
     while (at < list.length && list[at].x < x0) at++;
     this.touchIndex = at;
-    const slot = player === 1 ? 0 : 3;
-    this.playerBox[slot] = x;
-    this.playerBox[slot + 1] = y;
-    this.playerBox[slot + 2] = half;
     for (let k = at; k < list.length; k++) {
       const spec = list[k];
       if (spec.x > x1) break;
-      if (Math.abs(spec.y - y) > half + TOUCH_HALF) continue;
+      // The trigger's own rect, scaled: see TriggerSpec.touchHw.
+      if (Math.abs(spec.x - x) > half + spec.touchHw || Math.abs(spec.y - y) > half + spec.touchHh) continue;
       if (this.objectDisabled(spec.index)) continue;
+      // A UI object is in no section. [gdp addUIObject :444342-444345]
+      if (this.uiAnchors.has(spec.index)) continue;
       if (!this.canTouch(spec.channel)) continue;
+      if (!this.touchIsEntry(spec, player)) continue;
       this.activate(spec, player, 0);
     }
+  }
+
+  /**
+   * Whether a touch on a touch trigger is one to fire on. A trigger that can
+   * fire again (key 87) fires on the step a player comes into it, each
+   * player by itself or both as one with key 284, and not again until a
+   * whole step has gone by with that player out of it: the game stamps the
+   * touch every step of the contact, forgets a stamp a step did not renew,
+   * and clears the trigger's fired mark only on a touch with no stamp.
+   * A stamp of step T is dropped at the end of step T + 1, so a touch is an
+   * entry again from T + 2. The stamps are the State Blocks' too, and are
+   * part of the snapshot, as the game keeps them in its state.
+   * [gdp GJBaseGameLayer::playerTouchedTrigger :456793-456822 (the stamp
+   *  :456802-456808, removeTriggeredID only with no stamp :456806-456807,
+   *  the fire gate :456810-456820); GJGameState::processStateTriggers
+   *  :417693-417716; EffectGameObject::triggerActivated :298093-298101]
+   */
+  private touchIsEntry(spec: TriggerSpec, player: 1 | 2): boolean {
+    if (!spec.multi || spec.id === STATE_BLOCK_ID) return true;
+    const key = spec.index * 4 + (spec.sharedPlayer ? 0 : player);
+    const last = this.stateTouch.get(key);
+    this.fork();
+    this.stateTouch.set(key, this.tick);
+    return last === undefined || last < this.tick - 1;
+  }
+
+  /** Whether the level has a State Block for the sim to ask about. */
+  get hasStateBlocks(): boolean {
+    return this.stateBlocks.length !== 0;
+  }
+
+  /**
+   * The State Blocks (3640) a player's box is in. A State Block is always a
+   * touch trigger, whatever its key 11 says, and it is tested with its own
+   * box, scale and turn included, where its groups have carried it. Every
+   * step a player is in it powers it on. With key 87, which the editor
+   * writes for it, the step a player comes into it — each player by itself,
+   * or both as one with key 284 — it spawns key 51 with no remap and is on
+   * from then; without key 87 it does that for a player's first touch only.
+   * `x`, `y` are the player's world position, `half` half its box.
+   *
+   * The setup that makes it a touch trigger also sets +1476, but the level's
+   * keys are read after it, and key 87 is read whether or not it is there.
+   * [gdp EffectGameObject::customSetup :302406-302409 (+1284, +1476), called
+   *  just before customObjectSetup, GameObject::objectFromVector
+   *  :184192-184193; customObjectSetup :298669-298676 (key 11 only when
+   *  +1284 is not set), :298685-298688 (+1476 from key 87);
+   *  GJBaseGameLayer::collisionCheckObjects :463671-463673 →
+   *  playerTouchedTrigger :456781-456824 (powerOnObject :456791-456792, the
+   *  touching map :456794-456808, the once-only gate :456810-456812, the
+   *  activated mark :456823 → EffectGameObject::triggerActivated
+   *  :298093-298101); EffectGameObject::triggerObject :315029-315045 →
+   *  registerStateObject :442591-442625]
+   */
+  touchStateBlocks(x: number, y: number, half: number, player: 1 | 2): void {
+    const B = this.boxB;
+    for (const index of this.stateBlocks) {
+      if (this.objectDisabled(index)) continue;
+      this.blockBox(index, B);
+      if (Math.abs(x - B[0]) > half + B[7] || Math.abs(y - B[1]) > half + B[8]) continue;
+      if (B[6] !== 0 && !obbsTouch(x, y, half, half, 1, 0, B[0], B[1], B[2], B[3], B[4], B[5])) continue;
+      const props = this.level.objects[index].props;
+      if (this.uiAnchors.has(index)) continue;
+      if (!this.canTouch(Math.trunc(Number(props[170] ?? 0)) || 0)) continue;
+      this.fork();
+      // powerOnObject: on for this step, whether or not it is among the
+      // blocks that are on yet. [gdp :456791-456792, :164059-164065]
+      this.stateTouch.set(statePowerKey(index), this.tick);
+      const key = index * 4 + (props[284] === "1" ? 0 : player);
+      const fresh = !this.stateTouch.has(key);
+      if (props[87] === "1") {
+        this.stateTouch.set(key, this.tick);
+      } else {
+        // Once for a player, and marked as activated on every touch, which
+        // keeps a spawn from firing it. Neither mark runs out.
+        if (fresh) this.stateTouch.set(key, Infinity);
+        this.stateTouch.set(index * 4 + 3, Infinity);
+      }
+      if (fresh) this.stateBlockOn(index, 0, null);
+      if (this.stateOn.has(index)) this.stateOn.set(index, this.tick);
+    }
+  }
+
+  /**
+   * A State Block fires: it spawns key 51, unordered, and joins the blocks
+   * that are on. [gdp EffectGameObject::triggerObject :315029-315045]
+   */
+  private stateBlockOn(index: number, depth: number, remap: Remap): void {
+    const group = clampGroupId(Math.trunc(Number(this.level.objects[index].props[51] ?? 0)) || 0);
+    const outer = this.activeRemap;
+    this.activeRemap = remap;
+    try {
+      this.spawnGroup(this.grp(group), index, false, 0, depth, remap);
+    } finally {
+      this.activeRemap = outer;
+    }
+    this.fork();
+    // It is on for the step if a player has powered it this step already.
+    // [gdp EnhancedGameObject::updateState :181603-181610 (+1160)]
+    if (!this.stateOn.has(index)) this.stateOn.set(index, this.stateTouch.get(statePowerKey(index)) === this.tick ? this.tick : -1);
+  }
+
+  /**
+   * The end of the step for the State Blocks: one that is on and that no
+   * player powered this step goes off — it spawns key 71, with no remap, and
+   * is on no longer — and a touch this step did not renew is forgotten, so
+   * the next one is an entry again.
+   * [gdp GJBaseGameLayer::update :469986-469987 → processStateObjects
+   *  :421383-421441 (EnhancedGameObject::updateState :181603-181610, then
+   *  vtable +912 and the erase) → EffectGameObject::stateSensitiveOff
+   *  :313871-313886 (+1280, an empty remap); GJGameState::processStateTriggers
+   *  :417693-417713]
+   */
+  processStateBlocks(): void {
+    if (this.stateOn.size === 0 && this.stateTouch.size === 0) return;
+    let stale = false;
+    for (const powered of this.stateOn.values()) if (powered < this.tick) stale = true;
+    if (!stale) for (const at of this.stateTouch.values()) if (at < this.tick) stale = true;
+    if (!stale) return;
+    this.fork();
+    for (const [index, powered] of [...this.stateOn]) {
+      if (powered >= this.tick) continue;
+      this.stateOn.delete(index);
+      const group = clampGroupId(Math.trunc(Number(this.level.objects[index].props[71] ?? 0)) || 0); // [gdp EffectGameObject::customObjectSetup :299859-299861]
+      this.spawnGroup(group, index, false, 0, 0, null);
+    }
+    for (const [key, at] of this.stateTouch) if (at < this.tick) this.stateTouch.delete(key);
   }
 
   /** A trigger the player is standing on, when the sim already knows which one. */
   touched(objectIndex: number, player: 1 | 2): void {
     const spec = this.index.byObject.get(objectIndex);
     if (!spec || !spec.touch) return;
+    // A UI or Link Visible trigger is in no section, so it is never touched.
+    // [gdp GameObject::isSettingsObject :174427-174433; PlayLayer::addObject
+    //  :89890-89900]
+    if (isSettingsObject(spec.id)) return;
     if (this.objectDisabled(objectIndex)) return;
+    if (this.uiAnchors.has(objectIndex)) return;
     if (!this.canTouch(spec.channel)) return;
+    if (!this.touchIsEntry(spec, player)) return;
     this.activate(spec, player, 0);
   }
 
   private stepSpawns(dt: number): void {
     this.fork();
-    const due: SpawnAction[] = [];
-    // The game snapshots the queue length first, so a spawn that queues another
-    // spawn does not also step it this tick.
-    const n = this.spawns.length;
-    for (let i = 0; i < n; i++) {
-      const a = this.spawns[i];
+    // The game notes the queue's length first, so a spawn that queues another
+    // spawn does not also step it this tick. Each record is stepped and, when
+    // its clock reaches the wait, fired before the next is stepped: a Stop or
+    // Pause it fires reaches the records after it, even one due this same
+    // step. The fired ones leave the queue after the walk.
+    // [gdp GJEffectManager::updateSpawnTriggers :484071-484097 (step, then
+    //  isFinished, then the spawn, per record), the sweep :484098ff;
+    //  SpawnTriggerAction::step :472760-472766 (skipped when finished +0 or
+    //  paused +1); isFinished :472784-472787; controlActionsForTrigger
+    //  :485018-485048 pauses or erases queued records]
+    const snap = this.spawns.slice();
+    let fired = false;
+    for (const a of snap) {
       if (a.paused) continue;
-      a.remaining -= dt;
-      if (a.remaining <= 0) due.push(a);
-    }
-    if (due.length === 0) return;
-    this.spawns = this.spawns.filter((a) => a.remaining > 0);
-    for (const a of due) {
+      // Stopped by a record fired earlier in this walk.
+      if (fired && !this.spawns.includes(a)) continue;
+      a.elapsed += Math.fround(dt);
+      if (a.elapsed < a.delay) continue;
+      a.done = true;
+      fired = true;
       const chain = unflatten(a.remap);
-      if (a.object >= 0) this.spawnObject(a.object, 0, chain);
-      else this.spawnGroup(a.group, a.spawner, a.ordered, a.baseDelay, 0, chain);
+      // A group is spawned with how far its clock ran past the wait, which a
+      // Spawn trigger in it takes off its own delay; a single object of an
+      // ordered spawn is not handed one.
+      // [gdp GJEffectManager::updateSpawnTriggers :484081-484093]
+      if (a.object >= 0) this.spawnObject(a.object, 0, chain, 0);
+      else this.spawnGroup(a.group, a.spawner, a.ordered, a.elapsed - a.delay, 0, chain);
     }
+    if (fired) this.spawns = this.spawns.filter((a) => !a.done);
   }
 
   /**
    * One step of every live command, in the game's fixed passes: every scale,
    * then every rotate and aim, every dynamic move, every move and fade, then
    * Follow Player Y, and Follow last. Each pass takes its commands in the
-   * order they were made. A move lands only in its own pass, so a scale or
+   * order they were made.
+   *
+   * Every plain move's share of the step is worked out before the first
+   * pass, as the game sums them for each group before it processes any. A
+   * scale or rotate about a main object then takes its group's moves with
+   * it: it reads its pivot, turns or scales the group about it, and adds the
+   * group's whole move for the step straight after, so a later scale or
+   * rotate this step that pivots on one of that group's objects finds it
+   * already moved. A group claimed once is not claimed again, and one that a
+   * dynamic move or aim or a keyframe animation is working on is never
+   * claimed. Whatever is left lands in the move pass, so any other scale or
    * rotate pivots on its centre where it stood before this step's moves, a
    * dynamic move measures its gap before them, and a Follow sees everything
    * else this step did.
@@ -2361,7 +3084,10 @@ export class TriggerRuntime {
    *  processDynamicObjectActions(0), processMoveActions,
    *  processPlayerFollowActions, processFollowActions; the pivots read at
    *  :440326 and :439939, the gap at :445524-445526, and the moves applied
-   *  by processMoveActions :427806-427835]
+   *  by processMoveActions :427806-427835, which skips a claimed group
+   *  :427814; the sums, GJEffectManager::prepareMoveActions :486186-486265;
+   *  GJBaseGameLayer::claimMoveAction :427624-427683, called at :439940 and
+   *  :440337; the groups that cannot be claimed (+205) :469379-469392]
    */
   private stepCommands(dt: number, playerDx: number, playerDy: number, cameraDx: number, cameraDy: number, playerY: number): void {
     this.fork();
@@ -2376,7 +3102,7 @@ export class TriggerRuntime {
     followFrom.clear();
     let followers = false;
     for (const c of this.commands) {
-      if (c.finished || c.paused || commandPass(c) >= 0) continue;
+      if (c.finished || c.paused || c.kind === "alpha" || commandPass(c) >= 0) continue;
       followers = true;
       if (c.kind !== "follow" || followFrom.has(c.followGroup)) continue;
       const main = this.mainObject(c.followGroup);
@@ -2395,9 +3121,8 @@ export class TriggerRuntime {
     // their clocks on and lose this step's share. A keyframe that emits a
     // turn this step joins that list after its pose pass (it registers the
     // same way, :486625-486638). A dynamic aim joins without emptying it.
-    // The port leaves its non-dynamic aim out too, although the game runs one
-    // as an ordinary rotate over the trigger's duration: the port turns it at
-    // once (see "aim" in stepOne), so there is no running command to weigh.
+    // An aim that is not dynamic is an ordinary rotate by the turn worked
+    // out as it fired (runRotate), and counts here like any other.
     // A 0° rotate is done as it is made: it is listed for its first step,
     // holding the others back, and then goes.
     // [gdp GJEffectManager::prepareMoveActions :486272-486289 (with +1064 =
@@ -2411,13 +3136,43 @@ export class TriggerRuntime {
     //  after that step, prepareMoveActions :486713-486718]
     const newest = this.newestRotate;
     newest.clear();
+    // Each plain move's share of this step, before anything is processed.
+    const pending = this.pendingMoves;
+    pending.clear();
+    this.claimedMoves.clear();
+    this.unclaimable.clear();
+    this.claimedRotates.clear();
+    this.steppedRotates.clear();
+    this.rotatePairs = null;
+    this.anchorsRead.clear();
+    for (const c of this.commands) {
+      if (c.finished) continue;
+      if (c.kind === "keyframe" && !c.paused && c.anchor >= 0) this.readAnchor(c);
+      if (c.kind === "keyframe" || (c.dynamic && (c.kind === "move" || c.kind === "aim"))) {
+        this.unclaimable.add(c.group);
+        continue;
+      }
+      if (c.paused || c.kind !== "move") continue;
+      const wasFresh = c.fresh;
+      stepCommand(c, dt);
+      // The first step eases nothing (the progress is 0), but an axis locked
+      // to the player or the camera moves on it like on any other.
+      // [gdp GJEffectManager::prepareMoveActions :486215-486265, after step()
+      //  whatever the step; GroupCommandObject2::step :716512-716516]
+      const share: PendingMove = { x: 0, y: 0, done: false };
+      this.moveShare(c, playerDx, playerDy, cameraDx, cameraDy, share);
+      if (wasFresh && share.x === 0 && share.y === 0) share.done = true;
+      pending.set(c, share);
+    }
     for (let pass = 0; pass < COMMAND_PASSES; pass++) {
       if (pass === 1 && !this.multiRotation) {
         newest.clear();
         for (const c of this.commands) {
-          if (c.finished || c.paused) continue;
+          // One a scale has claimed this step was registered all the same.
+          const claimed = this.claimedRotates.has(c);
+          if (c.paused || (c.finished && !claimed)) continue;
           if (c.kind === "rotate") newest.set(c.group, c);
-          else if (c.kind === "keyframe" && c.dueRotation !== 0) newest.set(c.group, c);
+          else if (c.kind === "keyframe" && (c.dueRotation !== 0 || claimed)) newest.set(c.group, c);
         }
       }
       for (const c of this.commands) {
@@ -2426,13 +3181,24 @@ export class TriggerRuntime {
         // its turn to the rotate pass and its move to the move pass, as the
         // game's temporary commands do. [gdp prepareMoveActions :486588-486670]
         if (c.kind === "keyframe" && pass > 0) {
-          this.handOverKeyframe(c, pass);
+          this.handOverKeyframe(c, pass, dt);
           continue;
         }
-        if (c.finished || commandPass(c) !== pass) continue;
+        if (pass === 3 && c.kind === "move") {
+          // Worked out before the passes; one made since then starts below.
+          const share = pending.get(c);
+          if (share) {
+            if (!share.done && (share.x !== 0 || share.y !== 0)) this.translateGroup(c.group, share.x, share.y);
+            share.done = true;
+            continue;
+          }
+        }
+        // A group's opacity fade steps once a frame, from updateVisuals.
+        if (c.finished || c.kind === "alpha" || commandPass(c) !== pass) continue;
         this.stepOne(c, dt, playerDx, playerDy, cameraDx, cameraDy);
       }
     }
+    pending.clear();
     if (followers) this.stepPlayerFollows(dt, playerY);
     this.stepAdvFollow(dt, playerY);
     if (followers) this.stepFollows(dt, followFrom);
@@ -2441,18 +3207,176 @@ export class TriggerRuntime {
     if (finished) this.commands = this.commands.filter((c) => !c.finished);
   }
 
+  /** A plain move's share of one step: the port's stepOne arithmetic, into `out`. */
+  private moveShare(c: Command, playerDx: number, playerDy: number, cameraDx: number, cameraDy: number, out: PendingMove): void {
+    const f = commandProgress(c);
+    if (c.lockPlayerX) out.x = playerDx * c.modX;
+    else if (c.lockCameraX) out.x = cameraDx * c.modX;
+    else {
+      const absX = c.dx * f;
+      out.x = absX - c.appliedX;
+      c.appliedX = absX;
+    }
+    if (c.lockPlayerY) out.y = playerDy * c.modY;
+    else if (c.lockCameraY) out.y = cameraDy * c.modY;
+    else {
+      const absY = c.dy * f;
+      out.y = absY - c.appliedY;
+      c.appliedY = absY;
+    }
+  }
+
+  /**
+   * claimMoveAction: a scale or rotate about a main object has just worked
+   * on `group`, and takes the group's plain moves of this step with it: they
+   * land now, unturned and unscaled, and the move pass leaves them out. Once
+   * a step for a group, and never for one a dynamic move or aim or a
+   * keyframe animation is working on, whose moves wait for their own pass.
+   * [gdp GJBaseGameLayer::claimMoveAction :427624-427683 (+204 claimed, +205
+   *  dynamic; the step's sum +56/+64); the callers add it after the turn
+   *  :439998-440003 and after the scale :440337; +205 set for each dynamic
+   *  action's group, processMoveActionsStep :469379-469392, and by a
+   *  keyframe's move, GJEffectManager::addMoveCalculation :477044]
+   */
+  private claimMove(group: number): void {
+    if (this.pendingMoves.size === 0 || this.claimedMoves.has(group) || this.unclaimable.has(group)) return;
+    this.claimedMoves.add(group);
+    let dx = 0;
+    let dy = 0;
+    let any = false;
+    for (const [c, share] of this.pendingMoves) {
+      if (share.done || c.group !== group) continue;
+      share.done = true;
+      dx += share.x;
+      dy += share.y;
+      any = true;
+    }
+    if (any && (dx !== 0 || dy !== 0)) this.translateGroup(group, dx, dy);
+  }
+
+  /**
+   * claimRotationAction: every rotate registered this step for the pair
+   * (target group, centre group) that nothing has claimed yet is claimed
+   * now, and its turn for the step goes into one total, so the group is
+   * turned once, about the centre as it stands at this moment. The second
+   * total is what the objects themselves turn by: the same, less the rotates
+   * that lock object rotation. `self` is the caller, already counted.
+   *
+   * Without kA27 each rotate empties its pair's list as it joins, so only
+   * the pair's newest is there. A keyframe's turn of the step registers the
+   * same way. A claimed rotate still runs its clock and still finishes; its
+   * own place in the list then does nothing.
+   * [gdp GJBaseGameLayer::claimRotationAction :439607-439800 (the sum over
+   *  the unclaimed, +424, :439701-439723; +184 keeps a turn out of the
+   *  objects' total; the key erased :439779-439798);
+   *  GJEffectManager::registerRotationCommand :481210-481252 (the map at
+   *  +1016, emptied first with +1064); a keyframe's temporary command
+   *  :486620-486638; the callers, processRotationActions :439924-439936 and
+   *  processTransformActions :440334-440336]
+   */
+  private claimRotates(group: number, centre: number, self: Command | null, dt: number): void {
+    const out = this.claimedTurn;
+    out[0] = 0;
+    out[1] = 0;
+    const multi = this.multiRotation;
+    let last: Command | null = null;
+    // The step's rotates and keyframes by pair, in the list's order, made
+    // at the step's first claim; most pairs have the one.
+    let pairs = this.rotatePairs;
+    if (!pairs) {
+      pairs = this.rotatePairs = new Map();
+      for (const o of this.commands) {
+        if (o.kind !== "rotate" && o.kind !== "keyframe") continue;
+        const key = o.group * 1048576 + o.centre;
+        const list = pairs.get(key);
+        if (list) list.push(o);
+        else pairs.set(key, [o]);
+      }
+    }
+    const list = pairs.get(group * 1048576 + centre);
+    if (!list || (list.length === 1 && list[0] === self)) return;
+    for (const o of list) {
+      if (o.paused) continue;
+      const claimed = this.claimedRotates.has(o);
+      if (o.finished && !claimed && o !== self) continue;
+      if (o.kind !== "rotate" && !(o.kind === "keyframe" && (o.dueRotation !== 0 || claimed))) continue;
+      if (multi) this.claimRotate(o, self, dt);
+      else last = o;
+    }
+    if (last) this.claimRotate(last, self, dt);
+  }
+
+  private claimRotate(o: Command, self: Command | null, dt: number): void {
+    if (o === self || this.claimedRotates.has(o)) return;
+    this.claimedRotates.add(o);
+    let share: number;
+    let locked = false;
+    if (o.kind === "keyframe") {
+      share = o.dueRotation;
+      o.dueRotation = 0;
+    } else {
+      // One the pass has already been to had no turn this step, or it would
+      // have made this claim itself.
+      share = this.steppedRotates.has(o) ? 0 : this.rotateShare(o, dt);
+      locked = o.lockRotation;
+    }
+    this.claimedTurn[0] += share;
+    if (!locked) this.claimedTurn[1] += share;
+  }
+
+  /** A rotate's clock for one step, and the turn that step gives it: stepOne's arithmetic. */
+  private rotateShare(c: Command, dt: number): number {
+    const wasFresh = c.fresh;
+    stepCommand(c, dt);
+    this.steppedRotates.add(c);
+    if (c.angle === 0) {
+      c.finished = true;
+      return 0;
+    }
+    if (wasFresh) return 0;
+    const abs = c.angle * commandProgress(c);
+    const step = abs - c.appliedAngle;
+    c.appliedAngle = abs;
+    return step;
+  }
+
   /**
    * Where the players stand for an area centred on one, in the port's frame,
    * before this step's update: player 2 only while a dual is on.
    */
-  setAreaPlayers(x1: number, y1: number, p2: [number, number] | null): void {
+  setAreaPlayers(x1: number, y1: number, p2: [number, number] | null, angle1 = 0, angle2 = 0): void {
     // A dual ending drops player 2's Ghost Trail with the player; starting
     // one does not copy player 1's. [toggleGhostEffect :92269-92276]
     if (!p2) this.visual.ghostTrail2 = false;
     this.areaP1x = x1;
     this.areaP1y = y1;
     this.areaP2 = p2;
+    this.dualOn = p2 !== null;
+    this.areaP1Angle = angle1;
+    this.areaP2Angle = angle2;
   }
+
+  /**
+   * Whether a dual is on (+870) for the triggers that only touch player 2
+   * then: set with the players each step, and at once when a dual starts.
+   */
+  private dualOn = false;
+
+  /**
+   * A dual has just started: player 2 takes player 1's hidden flag, and the
+   * rest of this step's triggers see the dual.
+   * [gdp PlayerObject::spawnFromPlayer :153371-153374]
+   */
+  dualStarted(): void {
+    this.dualOn = true;
+    this.visual.hidden2 = this.visual.hidden1;
+  }
+
+  /** Whether the step under way is one of a start position's warm-up (beginStep). */
+  private loadingStep = false;
+  /** The players' own angles, for a Rotate that follows a player's. */
+  private areaP1Angle = 0;
+  private areaP2Angle = 0;
 
   // --- area triggers ---------------------------------------------------------
 
@@ -2475,12 +3399,29 @@ export class TriggerRuntime {
   private stepAreas(dt: number): void {
     this.fork();
     const before = this.areaGroups;
+    const pushed = this.areaOffsets;
     const offsets = new Map<number, AreaOffset>();
     const groups = new Set<number>();
     this.areaOffsets = offsets;
     for (const kind of [2, 1, 0] as const) {
       for (const a of this.areas) {
-        if (a.kind === kind) this.stepAreaMotion(a, dt, offsets, groups);
+        // A paused area is passed over whole. [gdp processAreaEffects :468945-468946]
+        if (a.kind === kind && !a.paused) this.stepAreaMotion(a, dt, offsets, groups);
+      }
+    }
+    // What a led piece took along that no moving group holds: rebuilt as its
+    // push goes and as it comes.
+    const carried = this.index.carriedObjects;
+    if (carried.size > 0) {
+      for (const i of pushed.keys()) if (carried.has(i)) this.dirtyCarried.add(i);
+      for (const i of offsets.keys()) {
+        if (!carried.has(i)) continue;
+        this.motion = true;
+        this.dirtyCarried.add(i);
+        if (!this.movedCarried.has(i)) {
+          this.movedCarried.add(i);
+          this.activeMovingStale = true;
+        }
       }
     }
     for (const g of before) this.markDirty(g);
@@ -2508,7 +3449,8 @@ export class TriggerRuntime {
     const fadeAt = new Map<number, number>();
     for (const kind of [3, 4] as const) {
       for (const a of this.areas) {
-        if (a.kind === kind) this.stepAreaVisual(a, dt, visuals, fadeAt);
+        // [gdp processAreaEffects :468945-468946]
+        if (a.kind === kind && !a.paused) this.stepAreaVisual(a, dt, visuals, fadeAt);
       }
     }
     this.areaVisuals = visuals.size > 0 ? visuals : NO_AREA_VISUALS;
@@ -2517,12 +3459,11 @@ export class TriggerRuntime {
   private stepAreaTweens(a: AreaInstance, dt: number): void {
     // Edit Area's tweens land first. [gdp updateTransitions :717056-717096]
     if (a.tweens.length === 0) return;
-    const v = a.vals;
     for (const t of a.tweens) {
       t.elapsed += dt;
-      if (t.elapsed < t.duration) {
-        v[t.key] = t.from + (t.to - t.from) * areaEase(t.elapsed / t.duration, t.easing, t.rate);
-      } else v[t.key] = t.to;
+      const value =
+        t.elapsed < t.duration ? t.from + (t.to - t.from) * areaEase(t.elapsed / t.duration, t.easing, t.rate) : t.to;
+      this.setAreaValue(a, t.key, value);
     }
     a.tweens = a.tweens.filter((t) => t.elapsed < t.duration);
   }
@@ -2618,9 +3559,55 @@ export class TriggerRuntime {
     cx += v[220];
     cy += v[252];
     if (a.twoSided) v[263] = -Math.abs(v[263]);
+    // A group with led pieces goes in two passes: the objects on their own,
+    // then the leaders, each measured as one object and its effect given to
+    // the whole of what it leads.
+    // [gdp processAreaEffects :469172-469192 (the instance's slot +192; the
+    //  lists at slot − 1 and slot), the last argument of each group action]
+    const split = this.index.targetGroup(a.group, a.noParents === true, a.noLinked === true);
+    if (split) {
+      this.stepAreaMembers(a, split.plain, null, cx, cy, offsets, groups);
+      this.stepAreaMembers(a, split.leaders, split, cx, cy, offsets, groups);
+      return;
+    }
     const members = this.index.groups.get(a.group);
     if (!members) return;
+    this.stepAreaMembers(a, members, null, cx, cy, offsets, groups);
+  }
+
+  /**
+   * One pass of an area over `members`. With `split` they are leaders: each
+   * is measured, and what it would get goes to every object it leads instead
+   * — the move as it is, the turn and the scale about the piece's origin
+   * object — the leader among them unless the trigger has key 539.
+   * [gdp processAreaMoveGroupAction :437650-437684; processAreaRotateGroupAction
+   *  :437472-437487 → rotateAreaObjects :437242-437337;
+   *  processAreaTransformGroupAction :437172-437186 → transformAreaObjects
+   *  :436903-437048; getTargetGroup :425821-425827, getTargetGroupOrigin
+   *  :425846-425852]
+   */
+  private stepAreaMembers(
+    a: AreaInstance,
+    members: readonly number[],
+    split: TargetGroup | null,
+    cx: number,
+    cy: number,
+    offsets: Map<number, AreaOffset>,
+    groups: Set<number>,
+  ): void {
+    const v = a.vals;
     const rand = this.areaRand as AreaRandom;
+    const movingGroups = this.index.movingGroups;
+    // The push on one object of a led piece, made if it has none yet.
+    const pushOn = (c: number): AreaOffset => {
+      let off = offsets.get(c);
+      if (!off) {
+        off = [0, 0, 0, 1, 1];
+        offsets.set(c, off);
+      }
+      for (const g of this.level.objects[c].groups) if (g === a.group || movingGroups.has(g)) groups.add(g);
+      return off;
+    };
     for (const i of members) {
       const [ox, oy] = this.objectPosition(i);
       const length = v[222] + v[223] * variance(rand, i, 223);
@@ -2643,6 +3630,8 @@ export class TriggerRuntime {
         continue;
       }
       const strength = 1 - this.areaEased(a, i, at, side);
+      const piece = split ? (split.carried.get(i) ?? [i]) : null;
+      const skip = a.skipMeasured === true ? i : -1;
       let off = offsets.get(i);
       const fresh = off === undefined;
       if (!off) off = [0, 0, 0, 1, 1];
@@ -2676,23 +3665,118 @@ export class TriggerRuntime {
           dy = dist * strength * uy;
         }
         if (dx === 0 && dy === 0) continue;
+        if (piece) {
+          for (const c of piece) {
+            if (c === skip) continue;
+            const to = pushOn(c);
+            to[0] += dx;
+            to[1] += dy;
+          }
+          continue;
+        }
         off[0] += dx;
         off[1] += dy;
       } else if (a.kind === 1) {
         // [gdp processAreaRotateGroupAction :437436-437488]
         const turn = (v[270] + v[271] * variance(rand, i, 271)) * strength;
         if (turn === 0) continue;
+        if (piece && split) {
+          this.rotateAreaObjects(split.origin.get(i) ?? i, piece, skip, turn, pushOn);
+          continue;
+        }
         off[2] += turn;
       } else {
         // [gdp processAreaTransformGroupAction :437141-437208]
         const sx = v[233] + v[234] * variance(rand, i, 234);
         const sy = v[235] + v[236] * variance(rand, i, 236);
-        if (sx === 0 && sy === 0) continue;
+        if (sx === 0 && sy === 0) {
+          // Nothing to scale by is a scale of 1 for a led piece. [:437150-437154]
+          continue;
+        }
+        if (piece && split) {
+          this.transformAreaObjects(split.origin.get(i) ?? i, piece, skip, (sx - 1) * strength + 1, (sy - 1) * strength + 1, pushOn);
+          continue;
+        }
         off[3] *= (sx - 1) * strength + 1;
         off[4] *= (sy - 1) * strength + 1;
       }
       if (fresh) offsets.set(i, off);
       groups.add(a.group);
+    }
+  }
+
+  /**
+   * rotateAreaObjects: an Area Rotate's turn for a led piece. Each object is
+   * swung by `turn` degrees, clockwise, about where the piece's origin object
+   * stands now, and turns by as much itself if it may turn at all.
+   * [gdp GJBaseGameLayer::rotateAreaObjects :437242-437337 (the swing through
+   *  moveAreaObject :437318, the turn behind +728 :437319-437330)]
+   */
+  private rotateAreaObjects(origin: number, piece: readonly number[], skip: number, turn: number, pushOn: (c: number) => AreaOffset): void {
+    const [px, py] = this.objectPosition(origin);
+    const rad = (-turn * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    for (const c of piece) {
+      if (c === skip) continue;
+      const [qx, qy] = this.objectPosition(c);
+      const tx = qx - px;
+      const ty = qy - py;
+      const to = pushOn(c);
+      to[0] += px + tx * cos - ty * sin - qx;
+      to[1] += py + tx * sin + ty * cos - qy;
+      if (this.fixedAngle === null || this.fixedAngle[c] === 0) to[2] += turn;
+    }
+  }
+
+  /**
+   * transformAreaObjects: an Area Scale's factors for a led piece. Each
+   * object's place is scaled away from where the piece's origin object stands
+   * now, and its own size and angle are read back off its matrix scaled the
+   * same way: for an object that is not turned, or factors that are equal,
+   * that is its scale times the factors and no turn; a turned object under
+   * unequal factors changes size by how the factors fall along its own axes,
+   * and its angle follows its y axis (rotation X). The game keeps the two
+   * axes' angles apart, which leaves such an object skewed; here it gets the
+   * one angle.
+   * [gdp GJBaseGameLayer::transformAreaObjects :436903-437048: the child
+   *  matrix and its concatenation :436975-437002, the move :437003, the new
+   *  scales and angles :437004-437016, added as changes :437017-437043; a
+   *  node's matrix, cocos2d CCNode::nodeToParentTransform]
+   */
+  private transformAreaObjects(
+    origin: number,
+    piece: readonly number[],
+    skip: number,
+    fx: number,
+    fy: number,
+    pushOn: (c: number) => AreaOffset,
+  ): void {
+    const [px, py] = this.objectPosition(origin);
+    const m = this.areaScratch;
+    for (const c of piece) {
+      if (c === skip) continue;
+      const [qx, qy] = this.objectPosition(c);
+      this.objectTransform(c, m);
+      const angle = this.level.objects[c].rotation + m[6];
+      const to = pushOn(c);
+      to[0] += (fx - 1) * (qx - px);
+      to[1] += (fy - 1) * (qy - py);
+      if (angle === 0 || fx === fy) {
+        to[3] *= fx;
+        to[4] *= fy;
+        continue;
+      }
+      // The node's x axis is (cos, sin) of minus its angle, its y axis
+      // (−sin, cos); the parent scales x by fx and y by fy.
+      const rad = (-angle * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      to[3] *= Math.hypot(cos * fx, sin * fy);
+      to[4] *= Math.hypot(sin * fx, cos * fy);
+      const turned = -((Math.atan2(cos * fy, -sin * fx) * 180) / Math.PI - 90) - angle;
+      const change = wrapDegrees(turned);
+      if (Math.abs(change) > 1e-9 && (this.fixedAngle === null || this.fixedAngle[c] === 0)) to[2] += change;
     }
   }
 
@@ -2715,27 +3799,37 @@ export class TriggerRuntime {
     cx += v[220];
     cy += v[252];
     if (a.twoSided) v[263] = -Math.abs(v[263]);
-    const members = this.index.groups.get(a.group);
+    // A group with led pieces goes in two passes, as the moving areas do:
+    // the objects on their own, then the leaders, each measured as one
+    // object and its opacity or tint given to everything it leads.
+    // [gdp processAreaEffects :469172-469192; processAreaFadeGroupAction
+    //  :427023-427052; processAreaTintGroupAction :427209-427233,
+    //  :427327-427345 → getTargetGroup :425821-425827]
+    const split = this.index.targetGroup(a.group, a.noParents === true, a.noLinked === true);
+    const members = split ? split.plain : this.index.groups.get(a.group);
     if (!members) return;
     const rand = this.areaRand as AreaRandom;
-    for (const i of members) {
-      const [ox, oy] = this.objectPosition(i);
-      const length = v[222] + v[223] * variance(rand, i, 223);
-      const { v: at } = areaValue(
-        a.axis,
-        ox,
-        oy,
-        cx,
-        cy,
-        v[221] * variance(rand, i, 221),
-        v[253] * variance(rand, i, 253),
-        length,
-        v[263],
-        v[264],
-        v[282],
-        a.invert,
-      );
-      this.areaVisual(a, i, at, visuals, fadeAt);
+    for (let pass = 0; pass < (split ? 2 : 1); pass++) {
+      for (const i of pass === 0 ? members : split!.leaders) {
+        const [ox, oy] = this.objectPosition(i);
+        const length = v[222] + v[223] * variance(rand, i, 223);
+        const { v: at } = areaValue(
+          a.axis,
+          ox,
+          oy,
+          cx,
+          cy,
+          v[221] * variance(rand, i, 221),
+          v[253] * variance(rand, i, 253),
+          length,
+          v[263],
+          v[264],
+          v[282],
+          a.invert,
+        );
+        if (pass === 0) this.areaVisual(a, i, at, visuals, fadeAt);
+        else for (const c of split!.carried.get(i) ?? [i]) this.areaVisual(a, c, at, visuals, fadeAt);
+      }
     }
   }
 
@@ -2803,8 +3897,8 @@ export class TriggerRuntime {
   private runArea(spec: TriggerSpec, kind: 0 | 1 | 2 | 3 | 4): void {
     if (!this.areaRand) return;
     this.fork();
-    const group = this.grp(int(spec, 226) || int(spec, 51));
-    let centreGroup = int(spec, 71);
+    const group = this.grp(int(spec, 226) || spec.target);
+    let centreGroup = spec.target2; // as written [gdp EnterEffectObject::customObjectSetup :300105-300108]
     let centreOverride = int(spec, 538);
     const alias = int(spec, 342);
     if (alias > 0) centreGroup = alias;
@@ -2818,6 +3912,11 @@ export class TriggerRuntime {
     );
     if (same) {
       same.vals = vals;
+      // The reload also drops every Edit Area tween still running and puts
+      // the tint's HSV back to the trigger's own.
+      // [gdp EnterEffectInstance::loadValuesFromObject :717871-717890]
+      same.tweens = [];
+      if (same.tint?.hsv) same.tint = { ...same.tint, hsv: parseHsv(spec.props[49]) ?? same.tint.hsv };
       return;
     }
     const effectId = int(spec, 225);
@@ -2849,6 +3948,10 @@ export class TriggerRuntime {
       tweens: [],
       counter: 0,
       sides: new Map(),
+      paused: false,
+      noParents: flag(spec, 280),
+      noLinked: flag(spec, 281),
+      skipMeasured: flag(spec, 539),
       // [gdp EnterEffectObject::customObjectSetup :300089-300092 (260),
       //  :300185-300212 (65, 66, 278 with 49)]
       tint:
@@ -2860,19 +3963,68 @@ export class TriggerRuntime {
   }
 
   /**
+   * One stored field of a running area, by level key, or one part of an Area
+   * Tint's HSV by its own id. The tint is replaced, not written in place: a
+   * checkpoint's copy of the area shares it.
+   * [gdp EnterEffectInstance::setValue :716937-717037; slots 28-30 land on
+   *  the live HSV at updateTransitions :717093-717095]
+   */
+  private setAreaValue(a: AreaInstance, key: number, value: number): void {
+    if (key >= 0) {
+      a.vals[key] = value;
+      return;
+    }
+    const tint = a.tint;
+    if (!tint?.hsv) return;
+    const part = key === AREA_HSV_H ? "h" : key === AREA_HSV_S ? "s" : "v";
+    a.tint = { ...tint, hsv: { ...tint.hsv, [part]: value } };
+  }
+
+  /**
+   * An Edit Area's change to one field. With no duration it is written now,
+   * and a tween already running on that field stays and goes on stepping;
+   * otherwise it takes the place of that tween and starts from `from`.
+   * [gdp EnterEffectInstance::animateValue :717261-717265 (written now),
+   *  :717266-717339 (the old one out), :717340-717391 (the new one in)]
+   */
+  private animateAreaValue(
+    a: AreaInstance,
+    key: number,
+    from: number,
+    to: number,
+    duration: number,
+    easing: number,
+    rate: number,
+  ): void {
+    if (duration <= 0) {
+      this.setAreaValue(a, key, to);
+      return;
+    }
+    a.tweens = a.tweens.filter((t) => t.key !== key);
+    a.tweens.push({ key, from, to, elapsed: 0, duration, easing, rate });
+  }
+
+  /**
    * Edit Area: the running areas started by the triggers in key 51's group,
    * or with key 355 the one with that Area Effect ID, tween every field this
    * trigger sets to its value over key 10 seconds.
+   * With key 278 it also takes an Area Tint's HSV to key 49's: the hue,
+   * saturation and brightness only.
    * [gdp triggerAreaEffectAnimation :426494-426620; loadTransitions
-   *  :717409-717762]
+   *  :717409-717773 (HSV :717745-717773, from customObjectSetup
+   *  :300193-300210)]
    */
   private runAreaEdit(spec: TriggerSpec): void {
     if (this.areas.length === 0) return;
     this.fork();
-    const target = this.grp(int(spec, 226) || int(spec, 51));
+    const target = this.grp(int(spec, 226) || spec.target);
     const byId = flag(spec, 355);
     const sources = byId ? null : new Set(this.index.groups.get(target) ?? []);
     const taken = new Set<number>();
+    const duration = num(spec, 10);
+    const easing = int(spec, 242);
+    const rate = areaRate(num(spec, 243));
+    const hsv = flag(spec, 278) ? (parseHsv(spec.props[49]) ?? { h: 0, s: 1, v: 1 }) : null;
     for (const a of this.areas) {
       if (byId) {
         if (a.effectId !== target || (target > 0 && taken.has(a.kind))) continue;
@@ -2883,16 +4035,15 @@ export class TriggerRuntime {
         if (raw === undefined) continue;
         const to = Number(raw);
         if (!Number.isFinite(to) || to === AREA_UNSET) continue;
-        a.tweens = a.tweens.filter((t) => t.key !== k);
-        a.tweens.push({
-          key: k,
-          from: a.vals[k],
-          to,
-          elapsed: 0,
-          duration: num(spec, 10),
-          easing: int(spec, 242),
-          rate: areaRate(num(spec, 243)),
-        });
+        this.animateAreaValue(a, k, a.vals[k], to, duration, easing, rate);
+      }
+      // The HSV last, and only on a tint that shifts by one: the area's own
+      // key 278 picks that, not the edit's. [gdp loadTransitions :717745-717773]
+      const own = a.kind === 4 ? a.tint?.hsv : null;
+      if (hsv && own) {
+        this.animateAreaValue(a, AREA_HSV_H, own.h, hsv.h, duration, easing, rate);
+        this.animateAreaValue(a, AREA_HSV_S, own.s, hsv.s, duration, easing, rate);
+        this.animateAreaValue(a, AREA_HSV_V, own.v, hsv.v, duration, easing, rate);
       }
     }
   }
@@ -2903,7 +4054,7 @@ export class TriggerRuntime {
    * [gdp dispatch :315001 → controlAreaEffectWithID :467943-468039]
    */
   private runAreaStop(spec: TriggerSpec): void {
-    const id = int(spec, 51);
+    const id = spec.target;
     if (this.areas.length === 0) return;
     const drop = new Set<AreaInstance>();
     const seen = new Set<number>();
@@ -2923,10 +4074,29 @@ export class TriggerRuntime {
       this.stepKeyframe(c, dt);
       return;
     }
+    // A rotate another command has claimed this step has had its clock run
+    // and its turn applied there. [gdp processRotationActions :439907 (+424)]
+    if (c.kind === "rotate" && this.claimedRotates.has(c)) return;
+    if (c.kind === "aim") {
+      this.stepAim(c, dt);
+      return;
+    }
     const wasFresh = c.fresh;
     stepCommand(c, dt);
+    if (c.kind === "rotate") this.steppedRotates.add(c);
     if (c.kind === "rotate" && c.angle === 0) {
-      // Its one step as the newest on its group is all a 0° rotate does.
+      // Its one step as the newest on its group is all a 0° rotate does;
+      // it still takes its pair's other rotates with it, and, about a main
+      // object, the group's moves.
+      // [gdp processRotationActions :439924-439940 (+114)]
+      if (this.multiRotation || this.newestRotate.get(c.group) === c) {
+        this.claimedRotates.add(c);
+        this.claimRotates(c.group, c.centre, c, dt);
+        const turn = this.claimedTurn[0];
+        const spin = this.claimedTurn[1];
+        if (turn !== 0 || spin !== 0) this.rotateGroup(c.group, c.centre, turn, false, spin);
+        if (this.mainObject(c.centre) >= 0) this.claimMove(c.group);
+      }
       c.finished = true;
       return;
     }
@@ -2937,7 +4107,10 @@ export class TriggerRuntime {
     // Nothing moves on the tick a command is created, so a zero-duration move
     // teleports on the tick after the trigger fires, not on it.
     // [gdp GroupCommandObject2::reset :716879 and step :716512-716516]
-    if (wasFresh) return;
+    // A move goes on: its eased axes get nothing at progress 0, and its
+    // locked axes move from the first step.
+    // [gdp GJEffectManager::prepareMoveActions :486215-486265]
+    if (wasFresh && c.kind !== "move") return;
     const f = commandProgress(c);
     switch (c.kind) {
       case "move": {
@@ -2965,7 +4138,18 @@ export class TriggerRuntime {
         const step = abs - c.appliedAngle;
         c.appliedAngle = abs;
         const listed = this.multiRotation || this.newestRotate.get(c.group) === c;
-        if (step !== 0 && listed) this.rotateGroup(c.group, c.centre, step, c.lockRotation);
+        if (step !== 0 && listed) {
+          // Every other rotate of this group about this centre turns it
+          // here too, in the one turn. [gdp processRotationActions
+          //  :439924-439936 → claimRotationAction :439701-439723]
+          this.claimedRotates.add(c);
+          this.claimRotates(c.group, c.centre, c, dt);
+          const turn = step + this.claimedTurn[0];
+          const spin = (c.lockRotation ? 0 : step) + this.claimedTurn[1];
+          this.rotateGroup(c.group, c.centre, turn, false, spin);
+          // [gdp processRotationActions :439937-439940, :439998-440003]
+          if (this.mainObject(c.centre) >= 0) this.claimMove(c.group);
+        }
         break;
       }
       case "scale": {
@@ -2976,32 +4160,62 @@ export class TriggerRuntime {
         const sy = (c.scaleY - 1) * now + 1;
         const psx = (c.scaleX - 1) * prev + 1;
         const psy = (c.scaleY - 1) * prev + 1;
-        this.scaleGroup(c.group, c.centre, safeRatio(sx, psx), safeRatio(sy, psy), 0, c.onlyMove);
-        break;
-      }
-      case "alpha": {
-        const a = c.fromAlpha + (c.toAlpha - c.fromAlpha) * f;
-        this.own(OWN_ALPHA);
-        this.groupAlpha[c.group] = a;
-        break;
-      }
-      case "aim": {
-        // Turn the group so it points at another group, and keep pointing if
-        // the trigger asked for that. Dynamic mode closes key 403's share of
-        // the remaining angle each step (at least 1). [gdp :445487-445490]
-        const want = this.aimAngle(c.centre > 0 ? c.centre : c.group, c.followGroup);
-        if (want !== null) {
-          const target = want + c.angleOffset;
-          const delta = wrapDegrees(target - this.groupSpin[c.group]);
-          if (delta !== 0) {
-            const step = c.dynamic ? delta / Math.max(1, c.easing | 0) : delta;
-            this.rotateGroup(c.group, c.centre, step, false);
-          }
+        // Relative Rotation: the scale's axes are the centre's main object's,
+        // as it is turned this step; with no such object they are the
+        // level's. [gdp processTransformActions :440247 (v20), :440326-440329,
+        //  :440371-440374, inside `if ( MainObject )`]
+        const along = c.relativeRotation && this.mainObject(c.centre) >= 0 ? this.centreAngle(c.centre) : 0;
+        // A scale whose progress moved on this step, about a main object,
+        // takes the rotates of its own group and centre: they turn the
+        // group here, after the scale and about the same point, and not
+        // again in the rotate pass. The objects turn with the whole of it,
+        // or under Only Move by the share that does not lock them.
+        // [gdp processTransformActions :440258-440260, :440322-440337 (the
+        //  claim), :440371-440374 (the turn on the scale's own node),
+        //  :440455-440458 (+288: fastRotateObject by the objects' total)]
+        const claims = now !== prev && this.mainObject(c.centre) >= 0;
+        let turn = 0;
+        let spin = 0;
+        if (claims) {
+          this.claimRotates(c.group, c.centre, null, dt);
+          turn = this.claimedTurn[0];
+          spin = c.onlyMove ? this.claimedTurn[1] : turn;
         }
-        if (!c.dynamic) c.finished = true;
+        this.scaleGroup(c.group, c.centre, safeRatio(sx, psx), safeRatio(sy, psy), along, c.onlyMove);
+        if (turn !== 0 || spin !== 0) this.rotateGroup(c.group, c.centre, turn, false, spin);
+        if (claims) this.claimMove(c.group);
         break;
       }
     }
+  }
+
+  /**
+   * A dynamic aim's step. It acts while it has time left, for ever with a
+   * duration of −1, and on its first step, which spends no time; a later one
+   * spends the step, or what is left when that is less. Acting, it turns its
+   * group about its centre by key 403's share (at least 1) of the turn it is
+   * short of, measured now. Out of time it goes without turning.
+   * [gdp GJBaseGameLayer::processDynamicObjectActions :445453-445471 (+32
+   *  the time spent, +44 the first step), :445475-445491, :445543-445549]
+   */
+  private stepAim(c: Command, dt: number): void {
+    const objects = c.aimObjects;
+    if (!objects) {
+      c.finished = true;
+      return;
+    }
+    if (c.fresh) c.fresh = false;
+    else if (c.duration !== -1) {
+      const left = Math.fround(c.duration - c.elapsed);
+      if (!(left > 0)) {
+        c.finished = true;
+        return;
+      }
+      c.elapsed = Math.fround(c.elapsed + (left > dt ? dt : left));
+    }
+    const delta = this.rotateAngleDelta(objects, c.angleOffset);
+    const step = Math.fround(delta / Math.max(1, c.easing | 0));
+    if (step !== 0) this.rotateGroup(c.group, c.centre, step, false);
   }
 
   /**
@@ -3018,6 +4232,12 @@ export class TriggerRuntime {
       c.finished = true;
       return;
     }
+    // Whether the Parent ID's object stands turned or scaled as the step
+    // begins, before this step's scales and turns.
+    // [gdp prepareMoveActions :486387-486389 (+576, +592, +596)]
+    // stepCommands reads it for every keyframe before any command of the
+    // step is applied; one made since then is read here.
+    if (!this.anchorsRead.has(c)) this.readAnchor(c);
     c.elapsed += dt;
     const due: number[] = [];
     const pose = keyframePose(
@@ -3062,27 +4282,111 @@ export class TriggerRuntime {
       }
       this.spawns = [
         ...this.spawns,
-        { group, object: -1, remaining: node.spawnDelay, spawner: c.trigger, ordered: false, baseDelay: 0, remap: c.remap },
+        {
+          group,
+          object: -1,
+          delay: Math.fround(node.spawnDelay),
+          elapsed: 0,
+          spawner: c.trigger,
+          // [gdp GJEffectManager::updateKeyframeActions :486702 (the command's +348)]
+          controlId: c.controlId ?? 0,
+          ordered: false,
+          remap: c.remap,
+        },
       ];
     }
+  }
+
+  /** The keyframes whose Parent ID object has been looked at this step. */
+  private readonly anchorsRead = new Set<Command>();
+
+  /**
+   * Whether a keyframe's Parent ID object stands turned or scaled now. The
+   * game asks as it works the step's pose out, which it does for every
+   * command before any of the step's scales, turns and moves is applied.
+   * [gdp GJEffectManager::prepareMoveActions :486387-486389 (+576, +592,
+   *  +596); the scales and turns after it, processMoveActionsStep
+   *  :469390-469401]
+   */
+  private readAnchor(c: Command): void {
+    this.anchorsRead.add(c);
+    c.dynamicMove = false;
+    if (c.anchor < 0) return;
+    const t = this.anchorTransform(c.anchor);
+    c.dynamicMove = t[0] !== 0 || t[1] !== 0 || t[2] !== 0;
   }
 
   private readonly keyframeOut: KeyframePose = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 };
 
   /** A keyframe's turn in the rotate pass, and its move in the move pass. */
-  private handOverKeyframe(c: Command, pass: number): void {
+  private handOverKeyframe(c: Command, pass: number, dt: number): void {
     if (pass === 1 && c.dueRotation !== 0) {
       // Spend the share either way; only the listed command turns anything.
       // [gdp stepTransformCommand :716560-716590; processRotationActions
       //  :439888-439901]
       const listed = this.multiRotation || this.newestRotate.get(c.group) === c;
-      if (listed) this.rotateGroup(c.group, c.centre, c.dueRotation, false);
+      const due = c.dueRotation;
       c.dueRotation = 0;
+      if (listed) {
+        // Its temporary rotate claims its pair like any other.
+        // [gdp prepareMoveActions :486620-486638; processRotationActions
+        //  :439924-439936]
+        this.claimedRotates.add(c);
+        // The rotates it takes run their clocks for the step here.
+        this.claimRotates(c.group, c.centre, c, dt);
+        this.rotateGroup(c.group, c.centre, due + this.claimedTurn[0], false, due + this.claimedTurn[1]);
+      }
     } else if (pass === 3 && (c.dueX !== 0 || c.dueY !== 0)) {
-      this.translateGroup(c.group, c.dueX, c.dueY);
+      let dx = c.dueX;
+      let dy = c.dueY;
+      if (c.dynamicMove && c.anchor >= 0) {
+        // The move, turned the way the Parent ID's object has been turned
+        // and scaled the way it has been scaled, as it stands now that this
+        // step's scales and turns are in; what that changes is added to the
+        // move. [gdp GJEffectManager::processMoveCalculations :474164-474190,
+        //  first in processMoveActions :427806]
+        const f = Math.fround;
+        const t = this.anchorTransform(c.anchor);
+        const a = f(-f(f(t[0]) * 0.017453));
+        const cos = f(Math.cos(a));
+        const sin = f(Math.sin(a));
+        const x = f(dx);
+        const y = f(dy);
+        const tx = f(f(f(x * cos) - f(y * sin)) * f(f(t[1]) + 1));
+        const ty = f(f(f(y * cos) + f(x * sin)) * f(f(t[2]) + 1));
+        dx += f(tx - x);
+        dy += f(ty - y);
+      }
+      this.translateGroup(c.group, dx, dy);
       c.dueX = 0;
       c.dueY = 0;
     }
+  }
+
+  private readonly anchorScratch = new Float64Array(9);
+  private readonly anchorOut: [number, number, number] = [0, 0, 0];
+
+  /**
+   * What triggers have done to one object so far: the degrees they have
+   * turned it, and how much they have added to its x and y scale. The scale
+   * starts at the object's own, so a group scaled by f adds own × (f − 1).
+   * [gdp GameObject +576 (rotateObject :427430, processRotationActions
+   *  :440011, transformAreaObjects :437015); +592/+596 (addToCustomScaleX
+   *  :167392-167401, fed own × (ratio − 1) at processTransformActions
+   *  :440523-440527; the scale starts at the object's own, :169976)]
+   */
+  private anchorTransform(object: number): [number, number, number] {
+    const out = this.anchorOut;
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    if (this.objectTransform(object, this.anchorScratch)) {
+      const o = this.level.objects[object];
+      out[0] = this.anchorScratch[6];
+      out[1] = o.scaleX * (this.anchorScratch[7] - 1);
+      out[2] = o.scaleY * (this.anchorScratch[8] - 1);
+    }
+    return out;
   }
 
   /** A group's main object's turn now: its own angle plus what its groups have spun. */
@@ -3132,6 +4436,21 @@ export class TriggerRuntime {
   private readonly followFrom = new Map<number, [number, number] | null>();
   /** Scratch for stepCommands: the newest live rotate on each target group, filled only without kA27. */
   private readonly newestRotate = new Map<number, Command>();
+  /** Scratch for transformAreaObjects. */
+  private readonly areaScratch = new Float64Array(9);
+  /** Each plain move's share of the step under way, and whether it has landed (stepCommands). */
+  private readonly pendingMoves = new Map<Command, PendingMove>();
+  /** Groups whose moves a scale or rotate has taken this step, and those none may take (claimMove). */
+  private readonly claimedMoves = new Set<number>();
+  /** The rotates (and keyframes' turns) claimed this step. [gdp GroupCommandObject2 +424] */
+  private readonly claimedRotates = new Set<Command>();
+  /** The rotates whose clocks have run this step. */
+  private readonly steppedRotates = new Set<Command>();
+  /** claimRotates' answer: the turn, and the objects' own share of it. */
+  private readonly claimedTurn: [number, number] = [0, 0];
+  /** The step's rotates and keyframes by (group, centre), once a claim has asked. */
+  private rotatePairs: Map<number, Command[]> | null = null;
+  private readonly unclaimable = new Set<number>();
 
   /**
    * The game's lifetime for the two follow commands, which differs from the
@@ -3290,13 +4609,13 @@ export class TriggerRuntime {
    * [gdp GJBaseGameLayer::processRotationActions :439909 (tryGetMainObject),
    *  :439939 (getUnmodifiedPosition: its current position), :439948-440032]
    */
-  private rotateGroup(group: number, centre: number, degrees: number, lockRotation: boolean): void {
+  private rotateGroup(group: number, centre: number, degrees: number, lockRotation: boolean, spin = lockRotation ? 0 : degrees): void {
     if (group <= 0 || group >= this.index.groupCount) return;
     this.fork();
     this.noteMoved(group);
-    if (!lockRotation) {
+    if (spin !== 0) {
       this.own(OWN_SPIN);
-      this.groupSpin[group] += degrees;
+      this.groupSpin[group] += spin;
     }
     const pivot = this.mainObject(centre);
     if (pivot >= 0) {
@@ -3336,21 +4655,39 @@ export class TriggerRuntime {
     if (along !== 0) {
       // R(-along) ∘ S ∘ R(along) about the centre, without touching groupSpin.
       this.rotateGroup(group, centre, -along, true);
-      this.scaleGroup(group, centre, sx, sy, 0);
+      this.scaleGroup(group, centre, sx, sy, 0, onlyMove);
       this.rotateGroup(group, centre, along, true);
       return;
     }
+    const pivot = this.mainObject(centre);
+    // Only Move with no centre object scales nothing in place and carries
+    // nothing: the game does nothing at all.
+    // [gdp processTransformActions :440496 (`else if ( !v94 && !v30 )`)]
+    if (onlyMove && pivot < 0) return;
     this.fork();
     this.noteMoved(group);
-    this.own(OWN_SCALE);
-    this.groupScale[group * 2] *= sx;
-    this.groupScale[group * 2 + 1] *= sy;
-    const pivot = this.mainObject(centre);
-    // Only Move with no centre object scales nothing in place (and carries
-    // nothing), so the sprites keep their size. groupScale, which the sim's
-    // hitboxes read, is left as it was. [gdp processTransformActions
-    //  :440482 (`else if ( !v94 && !v30 )`)]
-    if (!(onlyMove && pivot < 0)) {
+    if (onlyMove) {
+      // Only Move about a centre object: each object goes where the scale
+      // takes it and nothing is added to its own scale, so its hitbox and
+      // its sprite keep their size. The spread is kept so the draw can take
+      // it out of the sprite's shape.
+      // [gdp processTransformActions :440453-440459 (`if ( v94 )`: the
+      //  position, then fastRotateObject alone); GameObject::
+      //  addToCustomScaleX/Y :167392-167428 are in the `else`, :440482-440483]
+      this.own(OWN_CARRY);
+      if (!this.carryScale) this.carryScale = new Float64Array(this.index.groupCount * 2).fill(1);
+      this.carryScale[group * 2] *= sx;
+      this.carryScale[group * 2 + 1] *= sy;
+    } else {
+      // About a centre object the new scale is the length of the object's
+      // matrix column, so a negative factor leaves it positive; scaled where
+      // it stands, an object keeps the factor's sign.
+      // [gdp processTransformActions :440463-440468 (sqrtf), :440482-440483
+      //  → GameObject::addToCustomScaleX :167392-167402, addToCustomScaleY
+      //  :167418-167428; with no centre :440523-440527]
+      this.own(OWN_SCALE);
+      this.groupScale[group * 2] *= pivot >= 0 ? Math.abs(sx) : sx;
+      this.groupScale[group * 2 + 1] *= pivot >= 0 ? Math.abs(sy) : sy;
       this.own(OWN_POSE);
       this.poseScale[group * 2] *= sx;
       this.poseScale[group * 2 + 1] *= sy;
@@ -3499,13 +4836,15 @@ export class TriggerRuntime {
     if (this.batchId !== 0 && objectIndex >= 0 && objectIndex < this.groupSig.length) {
       sig = this.groupSig[objectIndex];
       if (sig === -1) sig = this.sigOf(objectIndex);
-      if (sig === NO_GROUPS_SIG) return false;
+      // An object in no group moves only when an Advanced Follow's leader
+      // carries it (TargetGroup.carried).
+      if (sig === NO_GROUPS_SIG && !this.advMotion && this.areaOffsets.size === 0) return false;
     } else {
       o = this.level.objects[objectIndex];
-      if (!o || o.groups.length === 0) return false;
+      if (!o || (o.groups.length === 0 && !this.advMotion && this.areaOffsets.size === 0)) return false;
     }
     const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
-    let any = o ? this.composeGroups(o.groups, turns, out) : this.composeBatched(sig, turns, out);
+    let any = o ? this.composeGroups(o.groups, turns, out) : sig === NO_GROUPS_SIG ? false : this.composeBatched(sig, turns, out);
     const lift = this.followDy === null ? 0 : this.followDy.get(objectIndex);
     if (lift !== 0) {
       out[5] += lift;
@@ -3520,7 +4859,9 @@ export class TriggerRuntime {
       if (ax !== 0 || ay !== 0 || ar !== 0) {
         out[4] += ax;
         out[5] += ay;
-        if (ar !== 0) out[6] += ar;
+        // An object that keeps its angle is moved and not turned.
+        // [gdp GJBaseGameLayer::rotateObject :427421-427438 (+728)]
+        if (ar !== 0 && turns) out[6] += ar;
         any = true;
       }
     }
@@ -3601,17 +4942,79 @@ export class TriggerRuntime {
   }
 
   /**
-   * The clockwise angle from one group to another, in the same degrees the rest
-   * of the port uses — so zero points right and ninety points down.
+   * The objects an aiming Rotate works with (Command.aimObjects): the centre
+   * is group key 71's object, or key 51's when there is no key 71; the
+   * target is key 51's; the aim object is player 1 with key 138, with key
+   * 200 player 2 while a dual is on and player 1 otherwise, and else group
+   * key 401's object (−3 here when it has none); then the objects of keys
+   * 516 to 519, which bound where the aim point may be.
+   * [gdp GJBaseGameLayer::getRotateCommandTargets :425171-425196 (+1280,
+   *  +1276, +1496, +1497, the layer's +870, +1368); triggerRotateCommand
+   *  :443881-443884 (the trigger's +1636..+1648)]
    */
-  private aimAngle(fromGroup: number, toGroup: number): number | null {
-    const from = this.positionOf(this.targetObject(fromGroup));
-    const to = this.positionOf(this.targetObject(toGroup));
-    if (!from || !to) return null;
-    const dx = to[0] - from[0];
-    const dy = to[1] - from[1];
-    if (dx === 0 && dy === 0) return null;
-    return (-Math.atan2(dy, dx) * 180) / Math.PI;
+  private rotateTargets(spec: TriggerSpec, aimMode: boolean): number[] {
+    const centre = this.targetObject(this.grp(spec.target2 || spec.target));
+    const target = this.targetObject(this.grp(spec.target));
+    let aim: number;
+    if (flag(spec, 138)) aim = -1;
+    else if (flag(spec, 200)) aim = this.areaP2 ? -2 : -1;
+    else {
+      aim = this.targetObject(this.grp(int(spec, 401)));
+      if (aim < 0) aim = -3;
+    }
+    const limit = (key: number): number => this.targetObject(this.grp(int(spec, key)));
+    return [centre, target, aim, limit(516), limit(517), limit(518), limit(519), aimMode ? 1 : 0];
+  }
+
+  /** An object's angle now: its own plus what its groups have turned it. */
+  private objectAngle(index: number): number {
+    let angle = this.level.objects[index].rotation;
+    if (this.objectTransform(index, this.blockScratch)) angle += this.blockScratch[6];
+    return angle;
+  }
+
+  /**
+   * The turn an aiming Rotate is short of, within half a turn either way.
+   * Where the target points now is its bearing from the centre, clockwise
+   * from straight up, or its own angle when it is the centre object or
+   * stands on it. Where it should point is, in aim mode, the bearing of the
+   * aim object from the centre, the aim point first held inside the limit
+   * objects (no further left than the first, lower than the second, right
+   * than the third, higher than the fourth), and 0 when it is on the centre;
+   * in follow mode the aim object's own angle; 0 when the aim object is the
+   * centre object. Key 402 is added.
+   * [gdp getRotateCommandAngleDelta :428101-428136; applyPositionLimits
+   *  :421809-421860; convertToClosestDirection]
+   */
+  private rotateAngleDelta(objects: readonly number[], offset: number): number {
+    const [centre, target, aim] = objects;
+    const from = this.objectPosition(centre);
+    let now: number;
+    if (centre === target) now = this.objectAngle(target);
+    else {
+      const at = this.objectPosition(target);
+      const dx = at[0] - from[0];
+      const dy = at[1] - from[1];
+      now = Math.hypot(dx, dy) >= 0.01 ? 90 - Math.atan2(dy, dx) * 57.296 : this.objectAngle(target);
+    }
+    let want = 0;
+    if (aim !== centre) {
+      const second = aim === -2 && this.areaP2 !== null;
+      if (objects[7] === 0) {
+        want = aim >= 0 ? this.objectAngle(aim) : second ? this.areaP2Angle : this.areaP1Angle;
+      } else {
+        const to: [number, number] =
+          aim >= 0 ? this.objectPosition(aim) : second ? [this.areaP2![0], this.areaP2![1]] : [this.areaP1x, this.areaP1y];
+        if (objects[3] >= 0) to[0] = Math.max(to[0], this.objectPosition(objects[3])[0]);
+        if (objects[4] >= 0) to[1] = Math.max(to[1], this.objectPosition(objects[4])[1]);
+        if (objects[5] >= 0) to[0] = Math.min(to[0], this.objectPosition(objects[5])[0]);
+        if (objects[6] >= 0) to[1] = Math.min(to[1], this.objectPosition(objects[6])[1]);
+        const dx = to[0] - from[0];
+        const dy = to[1] - from[1];
+        want = Math.hypot(dx, dy) < 0.01 ? 0 : 90 - Math.atan2(dy, dx) * 57.296;
+      }
+    }
+    return closestDirectionMod(want - now + offset, 180);
   }
 
   /**
@@ -3708,7 +5111,7 @@ export class TriggerRuntime {
   }
 
   /** Fires one trigger, with a depth guard so a spawn ring cannot run away. */
-  private activate(spec: TriggerSpec, player: 1 | 2, depth: number, remap: Remap = null): void {
+  private activate(spec: TriggerSpec, player: 1 | 2, depth: number, remap: Remap = null, late = 0): void {
     if (!spec.multi) {
       if (this.hasFired(spec, player)) return;
       this.markFired(spec, player);
@@ -3716,7 +5119,7 @@ export class TriggerRuntime {
     const outer = this.activeRemap;
     this.activeRemap = remap;
     try {
-      this.dispatch(spec, player, depth, remap);
+      this.dispatch(spec, player, depth, remap, late);
     } finally {
       this.activeRemap = outer;
     }
@@ -3725,9 +5128,13 @@ export class TriggerRuntime {
   /**
    * Fires a group's triggers. A disabled group cannot be spawned at all, and a
    * group can only be spawned once per tick per spawner, which is what stops an
-   * infinite chain. [gdp GJBaseGameLayer::spawnGroup :443163-443230]
+   * infinite chain. `late` is how long ago the spawn was due, in seconds: every
+   * member spawned at once is handed it, and an ordered spawn takes it off
+   * each member's stagger.
+   * [gdp GJBaseGameLayer::spawnGroup :443163-443250 (a5 to each member
+   *  :443245-443250, to spawnObjectsInOrder :443228)]
    */
-  private spawnGroup(group: number, spawner: number, ordered: boolean, baseDelay: number, depth: number, remap: Remap = null): void {
+  private spawnGroup(group: number, spawner: number, ordered: boolean, late: number, depth: number, remap: Remap = null): void {
     if (group <= 0 || depth > MAX_SPAWN_DEPTH) return;
     if (group < this.index.groupCount && this.groupEnabled[group] === 0) return;
     const members = this.index.groups.get(group);
@@ -3738,7 +5145,7 @@ export class TriggerRuntime {
     if (this.spawnGuard.has(key)) return;
     this.spawnGuard.add(key);
     if (!ordered) {
-      for (const index of members) this.spawnObject(index, depth, remap);
+      for (const index of members) this.spawnObject(index, depth, remap, late);
       return;
     }
     // Ordered spawn staggers the members by how far apart they are, converted
@@ -3750,7 +5157,8 @@ export class TriggerRuntime {
     // where the members are now, so a moved group staggers by its moved
     // spacing; only the load-time sort goes by the file's x.
     // [gdp spawnObjectsInOrder :421726-421805, getPosition :421760-421770;
-    //  isSpawnableTrigger :173769-173930]
+    //  isSpawnableTrigger :173769-173930; a member spawned at once is handed
+    //  no lateness :421778]
     let x0: number | null = null;
     for (const index of members) {
       const o = this.level.objects[index];
@@ -3761,122 +5169,355 @@ export class TriggerRuntime {
         continue;
       }
       if (!this.index.byObject.has(index)) continue; // nothing here for the port to run
-      const t = (this.objectPosition(index)[0] - x0) / SPAWN_SPEED - baseDelay;
+      const t = (this.objectPosition(index)[0] - x0) / SPAWN_SPEED - late;
       if (t <= 0) this.spawnObject(index, depth, remap);
-      else this.queueSpawnObject(index, t, remap);
+      else this.queueSpawnObject(index, t, remap, spawner);
     }
   }
 
   private readonly spawnGuard = new Set<number>();
 
-  private queueSpawnObject(index: number, delay: number, remap: Remap): void {
+  /**
+   * Queues one member of an ordered spawn. It carries the trigger that
+   * spawned the group and that trigger's control id, which is what a Stop
+   * trigger finds it by.
+   * [gdp GJBaseGameLayer::spawnObjectsInOrder :421774 (a5, a6 passed on) →
+   *  GJEffectManager::spawnObject :485850-485896 (+28, +32)]
+   */
+  private queueSpawnObject(index: number, delay: number, remap: Remap, spawner: number): void {
     this.fork();
     this.spawns = [
       ...this.spawns,
-      { group: 0, object: index, remaining: delay, spawner: index, ordered: false, baseDelay: 0, remap: flatten(remap) },
+      {
+        group: 0,
+        object: index,
+        delay: Math.fround(delay),
+        elapsed: 0,
+        spawner,
+        controlId: this.index.byObject.get(spawner)?.controlId ?? 0,
+        ordered: false,
+        remap: flatten(remap),
+      },
     ];
   }
 
-  private spawnObject(index: number, depth: number, remap: Remap = null): void {
+  /**
+   * Spawns one object. `late` is written to a Spawn trigger just before it
+   * fires, and only a Spawn trigger reads it.
+   * [gdp GJBaseGameLayer::spawnObject :456057-456060, :456072-456075 (+1664
+   *  for object 1268)]
+   */
+  private spawnObject(index: number, depth: number, remap: Remap = null, late = 0): void {
     const spec = this.index.byObject.get(index);
-    if (!spec) return;
+    if (!spec) {
+      // A State Block that opted in is spawned like a trigger: it fires, and
+      // goes off again at the end of the first step no player is in it.
+      // [gdp GJBaseGameLayer::spawnObject :456047-456062 (+550, +1476 set for
+      //  a 3640, +1285, isSpawnableTrigger); triggerObject :315029-315045]
+      const o = this.level.objects[index];
+      if (o && o.id === STATE_BLOCK_ID && o.props[62] === "1" && !this.objectDisabled(index)) {
+        // Without key 87 only while nothing has activated it, a touch
+        // included. [gdp :456047-456048 (+1476, or hasBeenActivated
+        //  :164149-164157 not set), triggerActivated :456055, :298093-298101]
+        if (o.props[87] !== "1") {
+          if (this.stateTouch.has(index * 4 + 3)) return;
+          this.fork();
+          this.stateTouch.set(index * 4 + 3, Infinity);
+        }
+        this.stateBlockOn(index, depth + 1, remap);
+      }
+      return;
+    }
     // Only a trigger that opted in can be spawned, and a disabled one cannot.
     if (!spec.spawnTriggered) return;
     if (this.objectDisabled(index)) return;
     // One once-only check, and activate makes it: testing and marking here as
     // well meant a spawned trigger without multi-trigger saw its own mark and
     // never fired. [gdp GJBaseGameLayer::spawnObject :456038-456089]
-    this.activate(spec, 1, depth + 1, remap);
+    this.activate(spec, 1, depth + 1, remap, spec.id === 1268 ? late : 0);
   }
 
   /**
-   * Tests the collision pairs the level asks about and fires what changed.
-   *
-   * A collision trigger is not fired by being passed — it answers its own block
-   * pair, every tick, for as long as the level runs. The overlap state is one
-   * byte a pair so entering can be told from leaving, and it is part of the
-   * snapshot: a branch that walked into a block and was rewound has to be able
-   * to walk into it again.
+   * Puts a player's hidden collision block where the player is: a square of
+   * 30 times the vehicle size (so `half` is 15, or 9 for a mini, whatever the
+   * mode), turned as the player is. A `half` below 0 takes the block away.
+   * [gdp GJBaseGameLayer::updatePlayerCollisionBlocks :426019-426033 (the
+   *  position, the rotation into +828/+832, the scale +764/+768 that
+   *  togglePlayerScale writes :150441-150442, then calculateOrientedBox)]
    */
-  private checkCollisionPairs(): void {
-    for (let i = 0; i < this.collisionPairs.length; i++) {
-      const now = this.pairOverlaps(this.collisionPairs[i]) ? 1 : 0;
-      if (now === this.touching[i]) continue;
+  setPlayerBlock(player: 1 | 2, x: number, y: number, half: number, rotation: number): void {
+    const at = player === 1 ? 0 : 4;
+    const box = this.playerBlock;
+    box[at] = x;
+    box[at + 1] = y;
+    box[at + 2] = half;
+    box[at + 3] = rotation;
+  }
+
+  /**
+   * The step's one look at the collision blocks, after the moves and before
+   * the players are stepped: the players' blocks where the last step left the
+   * players, the rest where this step's moves put them. A pair found touching
+   * that was not in the table goes in, and whatever is registered for its
+   * meeting fires at once. What has parted is dealt with at the end of the
+   * step (endStep).
+   *
+   * The table is part of the snapshot: a branch that walked into a block and
+   * was rewound has to be able to walk into it again.
+   * [gdp GJBaseGameLayer::update :469894-469895 → updateCollisionBlocks
+   *  :426057-426360 → checkCollisionBlocks :421606-421658 →
+   *  GJEffectManager::objectsCollided :482446-482510; the warm-up,
+   *  loadUpToPosition :469497]
+   */
+  scanCollisionBlocks(): boolean {
+    const pairs = this.collisionPairs;
+    if (pairs.length === 0) return false;
+    this.scanned = true;
+    let fired = false;
+    for (let i = 0; i < pairs.length; i++) {
+      const now = this.pairOverlaps(pairs[i]);
+      this.pairSeen[i] = now ? 1 : 0;
+      if (!now || this.touching[i] === 1) continue;
+      // Whatever is registered hears of it before the pair is in the table.
+      // [:482489-482506]
+      if (this.collisionChanged(i, true)) fired = true;
       this.fork();
       this.own(OWN_TOUCHING);
-      this.touching[i] = now;
-      for (let ti = 0; ti < this.collisionTriggers.length; ti++) {
-        if (this.collisionControl[ti] !== 0) continue;
-        const entry = this.collisionTriggers[ti];
-        if (entry.pair !== i) continue;
-        const spec = entry.spec;
-        if (this.objectDisabled(spec.index)) continue;
-        if (spec.id === 3609) {
-          // Instant Collision answers every change, one group for yes and
-          // another for no.
-          this.spawnGroup(this.grp(now === 1 ? spec.target : spec.target2), spec.index, false, 0, 0);
-          continue;
-        }
-        const onExit = flag(spec, 93);
-        if (now === 1 ? onExit : !onExit) continue;
-        // [gdp GJEffectManager::handleObjectCollision :482313-482351 → the
-        //  delegate's toggleGroupTriggered]
-        this.toggleGroupTriggered(this.grp(spec.target), spec.activateGroup, spec.index, 0, null);
-      }
+      this.touching[i] = 1;
+    }
+    return fired;
+  }
+
+  /** Whether any Collision trigger of the level asks about a pair of blocks. */
+  get hasCollisionPairs(): boolean {
+    return this.collisionPairs.length !== 0;
+  }
+
+  /**
+   * postCollisionCheck: a pair in the table that this step's scan did not
+   * find has parted. Whatever is registered for that fires, and the pair
+   * leaves the table. Nothing is tested again here.
+   * [gdp GJEffectManager::postCollisionCheck :482367-482428, from
+   *  GJBaseGameLayer::update :469984]
+   */
+  private checkCollisionExits(): void {
+    if (!this.scanned) return;
+    this.scanned = false;
+    for (let i = 0; i < this.touching.length; i++) {
+      if (this.touching[i] === 0 || this.pairSeen[i] === 1) continue;
+      this.collisionChanged(i, false);
+      this.fork();
+      this.own(OWN_TOUCHING);
+      this.touching[i] = 0;
     }
   }
 
-  private pairOverlaps(pair: CollisionPair): boolean {
-    const a = this.blocksById.get(pair.a);
-    if (!a || a.length === 0) return false;
-    if (pair.player !== 0) {
-      const at = pair.player === 1 ? 0 : 3;
-      const half = this.playerBox[at + 2];
-      if (half <= 0) return false;
-      const x = this.playerBox[at];
-      const y = this.playerBox[at + 1];
-      for (const i of a) {
-        const box = this.blockBox(i, false);
-        if (Math.abs(box[0] - x) <= box[2] + half && Math.abs(box[1] - y) <= box[3] + half) return true;
-      }
-      return false;
+  /**
+   * A pair has met (`enter`) or parted: every registered action for that
+   * pair that is not paused and wants this kind of change toggles its group,
+   * oldest first, with the remap it was registered under. Nothing about the
+   * trigger object itself is looked at.
+   * [gdp GJEffectManager::handleObjectCollision :482313-482351 → the
+   *  delegate's toggleGroupTriggered]
+   */
+  private collisionChanged(pair: number, enter: boolean): boolean {
+    let fired = false;
+    // The list is read as it stands at each turn, so what fires here can
+    // register, pause or stop an action this same pass.
+    // [gdp :482322-482326, the vector re-read every turn]
+    for (let k = 0; k < this.collisionRegs.length; k++) {
+      const r = this.collisionRegs[k];
+      if (r.pair !== pair || r.paused || r.onExit === enter) continue;
+      this.toggleGroupTriggered(r.group, r.activate, r.spawner, 0, unflatten(r.remap));
+      fired = true;
     }
-    const b = this.blocksById.get(pair.b);
-    if (!b || b.length === 0) return false;
-    for (const i of a) {
-      const box = this.blockBox(i, false);
-      for (const j of b) {
-        const other = this.blockBox(j, true);
-        if (Math.abs(box[0] - other[0]) <= box[2] + other[2] && Math.abs(box[1] - other[1]) <= box[3] + other[3]) {
-          return true;
+    return fired;
+  }
+
+  /**
+   * Whether two block ids are in the table of touching pairs right now, as
+   * the last scan and the last end of step left it.
+   * [gdp GJBaseGameLayer::checkCollision :421675-421688 →
+   *  GJEffectManager::checkCollision :473972-474030]
+   */
+  private pairTouching(a: number, b: number): boolean {
+    if (a > MAX_BLOCK_ID) return false;
+    const at = this.pairAt(a, b);
+    return at >= 0 && this.touching[at] === 1;
+  }
+
+  /**
+   * Collision (1815) answers nothing when activated: it registers what to do
+   * when its pair meets or parts, once for each pair it names, and again
+   * each time it is activated.
+   * [gdp EffectGameObject::triggerObject :315295-315388 →
+   *  GJEffectManager::registerCollisionTrigger :485517-485588]
+   */
+  private registerCollision(spec: TriggerSpec, remap: Remap): void {
+    const added: CollisionReg[] = [];
+    for (const [a, b] of this.pairIdsOf(spec)) {
+      added.push({
+        pair: this.pairAt(a, b),
+        group: this.grp(spec.target),
+        activate: spec.activateGroup,
+        onExit: flag(spec, 93),
+        spawner: spec.index,
+        controlId: spec.controlId,
+        paused: false,
+        remap: flatten(remap),
+      });
+    }
+    this.collisionRegs = [...this.collisionRegs, ...added];
+  }
+
+  /**
+   * Instant Collision (3609) asks once, when activated, whether its pair is
+   * touching, and spawns one group for yes and another for no, under no
+   * remap. With P1 and P2 both set player 2 is asked only when player 1's
+   * answer is no.
+   * [gdp EffectGameObject::triggerObject :315060-315100]
+   */
+  private runInstantCollision(spec: TriggerSpec, depth: number): void {
+    let hit = false;
+    for (const [a, b] of this.pairIdsOf(spec)) {
+      hit = this.pairTouching(a, b);
+      if (hit) break;
+    }
+    // The two groups are read through the remap the trigger was spawned
+    // under, which the game writes onto the object before triggering it; the
+    // spawn itself is handed an empty one.
+    // [gdp GJBaseGameLayer::spawnObject :456070-456084 → applyRemap
+    //  :455318-455356 (+1276, +1280); triggerObject :315091-315098]
+    this.spawnGroup(this.grp(hit ? spec.target : spec.target2), spec.index, false, 0, depth);
+  }
+
+  /**
+   * Whether any block of one id overlaps any block of the other, as the
+   * game's scan would find it: one of the two has to be a block that scans
+   * (a player's, or a dynamic one), neither may be disabled, a block does not
+   * meet itself, and when either is turned the two oriented boxes have to
+   * overlap as well as the upright boxes round them. Edges touching count.
+   * [gdp GJBaseGameLayer::checkCollisionBlocks :421633-421650;
+   *  updateCollisionBlocks :426125-426140 (the scanning array, +550);
+   *  GJEffectManager::objectsCollided :482467 (ids up to 10001 only)]
+   */
+  private pairOverlaps(pair: CollisionPair): boolean {
+    if (pair.hi > MAX_BLOCK_ID) return false;
+    const a = this.blocksById.get(pair.hi);
+    const b = this.blocksById.get(pair.lo);
+    const na = a ? a.length : 0;
+    const nb = b ? b.length : 0;
+    // The player's own block answers to its id beside any block given it.
+    const pa = pair.hi === PLAYER_BLOCK_1 ? 0 : pair.hi === PLAYER_BLOCK_2 ? 1 : -1;
+    const pb = pair.lo === PLAYER_BLOCK_1 ? 0 : pair.lo === PLAYER_BLOCK_2 ? 1 : -1;
+    if ((na === 0 && pa < 0) || (nb === 0 && pb < 0)) return false;
+    const ui = this.uiAnchors.size > 0;
+    const A = this.boxA;
+    const B = this.boxB;
+    for (let i = pa < 0 ? 0 : -1; i < na; i++) {
+      const ia = i < 0 ? -1 - pa : a![i];
+      if (i < 0) {
+        if (!this.playerBlockBox(pa, A)) continue;
+      } else {
+        if (this.objectDisabled(ia)) continue;
+        this.blockBox(ia, A);
+      }
+      const scansA = i < 0 || this.dynamicBlocks.has(ia);
+      const uiA = ui && i >= 0 && this.uiAnchors.has(ia);
+      for (let j = pb < 0 ? 0 : -1; j < nb; j++) {
+        const ib = j < 0 ? -1 - pb : b![j];
+        if (ib === ia) continue;
+        if (!scansA && j >= 0 && !this.dynamicBlocks.has(ib)) continue;
+        // A UI block is in no section: it is tested against the UI blocks
+        // alone, and a block of the level, or a player's, never against one.
+        // [gdp updateCollisionBlocks :426144-426153, :426257-426262;
+        //  addUIObject :444342-444345]
+        if (ui && uiA !== (j >= 0 && this.uiAnchors.has(ib))) continue;
+        if (j < 0) {
+          if (!this.playerBlockBox(pb, B)) continue;
+        } else {
+          if (this.objectDisabled(ib)) continue;
+          this.blockBox(ib, B);
         }
+        if (Math.abs(A[0] - B[0]) > A[7] + B[7] || Math.abs(A[1] - B[1]) > A[8] + B[8]) continue;
+        if (A[6] === 0 && B[6] === 0) return true;
+        if (obbsTouch(A[0], A[1], A[2], A[3], A[4], A[5], B[0], B[1], B[2], B[3], B[4], B[5])) return true;
       }
     }
     return false;
   }
 
-  /** A collision block's rectangle, carried by whatever group moves it. */
-  private blockBox(index: number, second: boolean): number[] {
-    const out = second ? this.boxB : this.boxA;
+  /**
+   * A collision block's box, carried by whatever group moves it. One that
+   * stands at a right angle and has not been turned is an upright rectangle;
+   * any other is an oriented box, with the upright box round its corners
+   * for the first test.
+   * [gdp GameObject::updateOrientedBox :170886-170889; getObjectRect for a
+   *  box with +636]
+   */
+  private blockBox(index: number, out: Float64Array): void {
     const o = this.level.objects[index];
     const m = this.blockScratch;
-    this.objectTransform(index, m);
+    const moved = this.objectTransform(index, m);
     out[0] = m[0] * o.x + m[2] * o.y + m[4];
     out[1] = m[1] * o.x + m[3] * o.y + m[5];
-    out[2] = COLLISION_BLOCK_HALF * Math.abs(o.scaleX || 1) * Math.abs(m[7]);
-    out[3] = COLLISION_BLOCK_HALF * Math.abs(o.scaleY || 1) * Math.abs(m[8]);
-    return out;
+    let hw = COLLISION_BLOCK_HALF * Math.abs(o.scaleX || 1) * Math.abs(m[7]);
+    let hh = COLLISION_BLOCK_HALF * Math.abs(o.scaleY || 1) * Math.abs(m[8]);
+    const own = wrapDegrees(o.rotation || 0);
+    const spin = moved ? m[6] : 0;
+    if (spin === 0 && own % 90 === 0) {
+      if (own % 180 !== 0) {
+        const t = hw;
+        hw = hh;
+        hh = t;
+      }
+      out[2] = hw;
+      out[3] = hh;
+      out[4] = 1;
+      out[5] = 0;
+      out[6] = 0;
+      out[7] = hw;
+      out[8] = hh;
+      return;
+    }
+    this.orientedBox(out, hw, hh, own + spin);
   }
 
-  /** Clears the per-tick spawn guard, as the game does twice per sub-step. */
+  /** A player's block: always an oriented box. [gdp :426022-426031, calculateOrientedBox :170660-170664] */
+  private playerBlockBox(slot: number, out: Float64Array): boolean {
+    const at = slot * 4;
+    const half = this.playerBlock[at + 2];
+    if (half <= 0) return false;
+    out[0] = this.playerBlock[at];
+    out[1] = this.playerBlock[at + 1];
+    this.orientedBox(out, half, half, this.playerBlock[at + 3]);
+    return true;
+  }
+
+  private orientedBox(out: Float64Array, hw: number, hh: number, degrees: number): void {
+    const cos = Math.cos(degrees * (Math.PI / 180));
+    const sin = Math.sin(degrees * (Math.PI / 180));
+    out[2] = hw;
+    out[3] = hh;
+    out[4] = cos;
+    out[5] = sin;
+    out[6] = 1;
+    out[7] = Math.abs(hw * cos) + Math.abs(hh * sin);
+    out[8] = Math.abs(hw * sin) + Math.abs(hh * cos);
+  }
+
+  /**
+   * The end of the step: the collision pairs that have parted, then the
+   * per-tick spawn guard is cleared, as the game does twice per sub-step.
+   */
   endStep(): void {
-    this.checkCollisionPairs();
+    this.checkCollisionExits();
     this.spawnGuard.clear();
   }
 
   // --- dispatch --------------------------------------------------------------
 
-  private dispatch(spec: TriggerSpec, player: 1 | 2, depth: number, remap: Remap = null): void {
+  private dispatch(spec: TriggerSpec, player: 1 | 2, depth: number, remap: Remap = null, late = 0): void {
     const id = spec.id;
     if (COLOR_TRIGGERS.has(id)) {
       this.runColor(spec);
@@ -3886,10 +5527,15 @@ export class TriggerRuntime {
       this.runEnterEffect(spec);
       return;
     }
+    // [gdp EffectGameObject::triggerObject :314976-314977]
+    if (id === 3023) {
+      this.runEnterStop(spec);
+      return;
+    }
     switch (id) {
       // --- scheduling ---
       case 1268:
-        this.runSpawn(spec, depth, remap);
+        this.runSpawn(spec, depth, remap, late);
         return;
       case 1049:
         this.toggleGroup(this.grp(spec.target), spec.activateGroup);
@@ -3901,43 +5547,82 @@ export class TriggerRuntime {
         // chance percent of the time the first group wins. One draw, always.
         const chance = num(spec, 10);
         const target = this.grp(this.rng.next01() * 100 > chance ? spec.target2 : spec.target);
-        this.spawnGroup(target, spec.index, false, 0, depth);
+        // The remap it was spawned with goes on to the group it picks.
+        // [gdp EffectGameObject::triggerObject :315399-315409]
+        this.spawnGroup(target, spec.index, false, 0, depth, remap);
         return;
       }
       case 2068: {
         const entries = idList(spec, 152);
         let total = 0;
         for (let i = 1; i < entries.length; i += 2) total += entries[i];
-        const r = Math.round(this.rng.next01() * total);
+        // One draw, as a float, times the total as a float, rounded.
+        // [gdp RandTriggerGameObject::getRandomGroupID :311487-311503
+        //  (lroundf); GameToolbox::fast_rand_0_1 :43888 returns a float]
+        const r = Math.round(Math.fround(Math.fround(this.rng.next01()) * Math.fround(total)));
         let acc = 0;
         for (let i = 0; i + 1 < entries.length; i += 2) {
           acc += entries[i + 1];
           if (acc >= r) {
-            this.spawnGroup(this.grp(entries[i]), spec.index, false, 0, depth);
+            // [gdp RandTriggerGameObject::triggerObject :315704-315709: the
+            //  remap it was spawned with goes on]
+            this.spawnGroup(this.grp(entries[i]), spec.index, false, 0, depth, remap);
             return;
           }
         }
         return;
       }
       case 3607:
-        this.runSequence(spec, depth);
+        this.runSequence(spec, depth, remap);
         return;
       case 3618: {
-        // Re-arms every trigger in the group so it can fire again.
+        // Reset: of the group, only a checkpoint (2063), a pickup (object
+        // type 30) and a breakable block (type 21) are given back. The
+        // checkpoint forgets both players' use of it, the other two the mark
+        // no player owns; then each is restored, which the sim does (see
+        // Sim.takeRestores). Every other object, a trigger included, is left
+        // as it is.
+        // [gdp GJBaseGameLayer::activateResetTrigger :429060-429119 (2063
+        //  :429098, :429108-429114; types 30 and 21 :429100-429104;
+        //  restoreObject :429106)]
         this.fork();
         for (const index of this.index.groups.get(this.grp(spec.target)) ?? []) {
-          const slot = this.firedSlot[index];
-          if (slot >= 0) {
-            this.own(OWN_FIRED);
-            this.fired[slot] = 0;
+          const id = this.level.objects[index].id;
+          const checkpoint = id === 2063;
+          if (!checkpoint) {
+            const type = GAME_OBJECT_TYPES.get(id)?.t;
+            if (type !== GOT.Collectible && type !== GOT.Breakable) continue;
           }
+          const slot = this.firedSlot[index];
+          if (slot >= 0 && this.fired[slot] !== 0) {
+            this.own(OWN_FIRED);
+            this.fired[slot] &= checkpoint ? ~3 : ~1;
+          }
+          // A checkpoint goes back to its unlit art.
+          // [gdp CheckpointGameObject::restoreObject :312432-312442 →
+          //  resetCheckpoint :312380-312384]
+          if (checkpoint) this.litCheckpoints.delete(index);
+          this.pendingRestore.push(index);
         }
         return;
       }
       case 1812:
-        // On Death is armed here and fired by the sim when the player dies.
+        // On Death is armed here and fired by the sim when the player dies:
+        // one entry for each activation, with the remap in force.
+        // [gdp EffectGameObject::triggerObject :315257-315273 →
+        //  GJEffectManager::runDeathTrigger :487029-487068]
         this.fork();
-        if (!this.onDeath.includes(this.grp(spec.target))) this.onDeath = [...this.onDeath, this.grp(spec.target)];
+        this.onDeath = [
+          ...this.onDeath,
+          {
+            group: this.grp(spec.target),
+            activate: spec.activateGroup,
+            spawner: spec.index,
+            controlId: spec.controlId,
+            paused: false,
+            remap: flatten(remap),
+          },
+        ];
         return;
 
       // --- movement ---
@@ -4019,15 +5704,38 @@ export class TriggerRuntime {
       case 2903:
         this.runGradient(spec);
         return;
+      // The three art triggers read key 533 alone, and an absent key is 0:
+      // the first background, the first ground, no middleground.
+      // [gdp ArtTriggerGameObject::customObjectSetup :301322-301331;
+      //  triggerObject :302586-302598; GJBaseGameLayer::swapBackground
+      //  :418822-418847, swapGround :418154-418170, swapMiddleground
+      //  :418904-418937]
       case 3029:
-        this.visual.background = int(spec, 533, this.visual.background) || int(spec, 51, this.visual.background);
+        this.visual.background = int(spec, 533);
         return;
-      case 3030:
-        this.visual.ground = int(spec, 533, this.visual.ground) || int(spec, 51, this.visual.ground);
+      case 3030: {
+        // Nothing is loaded, and the line is left alone, when the ground
+        // asked for is the one shown. [gdp GameManager::loadGroundAsync
+        //  :112046-112057; GJBaseGameLayer::asyncGLoaded :418864-418868]
+        const shown = groundArtId(this.visual.ground);
+        this.visual.ground = int(spec, 533);
+        if (groundArtId(this.visual.ground) !== shown) this.visual.groundSwapped = true;
         return;
-      case 3031:
-        this.visual.middleground = int(spec, 533, this.visual.middleground);
+      }
+      case 3031: {
+        // A middleground that is built again comes back shown, whatever an
+        // Options trigger had made of the old one. It is loaded and built
+        // by its id held to 1..3, so an id past 3 over the third builds
+        // nothing.
+        // [gdp GJBaseGameLayer::swapMiddleground :418904-418937 ->
+        //  GameManager::loadMiddlegroundAsync :111782-111794 (the held id
+        //  against the loaded one, +712) -> createMiddleground
+        //  :418214-418236 (GJMGLayer::create, shown)]
+        const built = middlegroundLayerId(this.visual.middleground);
+        this.visual.middleground = int(spec, 533);
+        if (built !== middlegroundLayerId(this.visual.middleground)) this.visual.options.hideMiddleground = false;
         return;
+      }
       case 2999:
         this.runMiddlegroundMove(spec);
         return;
@@ -4040,11 +5748,18 @@ export class TriggerRuntime {
         return;
       case 1612:
       case 1613:
-        this.visual.hidePlayer = id === 1612;
+        // Player 1 always; player 2 only while the dual is on (+870).
+        // [gdp GJBaseGameLayer::togglePlayerVisibility(bool) :429715-429719;
+        //  1612 passes false :315234-315238, 1613 true :315276-315281]
+        this.visual.hidden1 = id === 1612;
+        if (this.dualOn) this.visual.hidden2 = id === 1612;
         return;
       case 3662:
-        // Link Visible copies one group's on/off state onto another.
-        this.toggleGroup(this.grp(spec.target), this.groupEnabled[Math.min(this.grp(spec.target2), this.index.groupCount - 1)] === 1);
+        // Link Visible does nothing when it is reached or spawned: it is a
+        // settings object read once at load, for the draw list's cull
+        // (render/linkVisible.ts).
+        // [gdp EffectGameObject::triggerObject :315024-315027, which has no
+        //  3662 branch; GameObject::isSettingsObject :174427-174432]
         return;
 
       // --- camera ---
@@ -4113,9 +5828,10 @@ export class TriggerRuntime {
         this.runItemCompare(spec, depth, remap);
         return;
       case 1815:
+        this.registerCollision(spec, remap);
+        return;
       case 3609:
-        // Collision triggers are not fired by being passed: they answer their
-        // own block pair every tick, from checkCollisionPairs.
+        this.runInstantCollision(spec, depth);
         return;
 
       // --- gameplay ---
@@ -4200,6 +5916,9 @@ export class TriggerRuntime {
         // as a touched one. [gdp CheckpointGameObject::triggerObject
         //  :297595-297599 → PlayLayer::checkpointActivated :86960-86965]
         if (this.level.header.platformer) this.pendingCheckpoint = spec.index;
+        // And it lights up, in any level. [gdp GJBaseGameLayer::spawnObject
+        //  :456057 → CheckpointGameObject::triggerActivated :312199-312214]
+        this.litCheckpoints.add(spec.index);
         return;
       case 1931:
         // The old End trigger reaches PlayLayer::activateEndTrigger, which is
@@ -4233,12 +5952,27 @@ export class TriggerRuntime {
         return;
       case 3641: {
         this.fork();
+        // The maps are read as they stand at each use: zeroing an item can
+        // fire a Count trigger, and what that runs can fork them.
+        // [gdp GJBaseGameLayer::activatePersistentItemTrigger :459244-459387]
+        const rt = this;
         applyPersistentTrigger(
           persistentSpecOf(spec.props),
-          this.items,
-          this.timers,
-          this.persistentItems,
-          this.persistentTimers,
+          {
+            get items() {
+              return rt.items;
+            },
+            get timers() {
+              return rt.timers;
+            },
+            get persistentItems() {
+              return rt.persistentItems;
+            },
+            get persistentTimers() {
+              return rt.persistentTimers;
+            },
+            setCount: (id, value) => this.setCount(id, value, depth),
+          },
           clampItemId,
         );
         return;
@@ -4254,10 +5988,9 @@ export class TriggerRuntime {
         this.visual.bgEffectHidden = true;
         return;
       case 3613:
-        // Re-pin the target group (positionUIObjects at load; a mid-level
-        // fire refreshes the same anchors). Objects stay in the world draw
-        // list with a screen offset rather than a separate UI layer.
-        this.layoutUITrigger(spec);
+        // The game lays the UI objects out once, as the level is set up, and
+        // has no case for a UI trigger that fires in play.
+        // [gdp positionUIObjects from updateSpecialGroupData :467060 only]
         this.events.push({ tick: this.tick, kind: "ui", id: spec.index });
         return;
 
@@ -4286,7 +6019,7 @@ export class TriggerRuntime {
       case 3608: {
         // The particles are drawn by the scene, at where the key 71 group's
         // object is. [gdp GJBaseGameLayer::spawnParticleTrigger :431433-431494]
-        const anchorGroup = this.grp(int(spec, 71));
+        const anchorGroup = this.grp(spec.target2); // [gdp EffectGameObject::setTargetID2 :308772-308782]
         const anchor = anchorGroup > 0 ? this.targetObject(anchorGroup) : -1;
         this.events.push({ tick: this.tick, kind: "particle", id: spec.index, group: this.grp(spec.target), anchor });
         return;
@@ -4299,14 +6032,28 @@ export class TriggerRuntime {
     }
   }
 
-  /** Groups a still-armed On Death trigger will spawn. */
-  private onDeath: readonly number[] = [];
+  /**
+   * The On Death triggers activated so far, oldest first. Never changed in
+   * place, so a snapshot can hold the array as it is.
+   */
+  private onDeath: readonly DeathReg[] = [];
 
-  /** Called by the sim when the player dies. */
+  /**
+   * Called by the sim when the player dies: every armed On Death entry that
+   * is not paused switches its group on and spawns it, or switches it off,
+   * by key 56, under the remap it was armed with.
+   * [gdp GJEffectManager::playerDied :482265-482296 → the delegate's
+   *  toggleGroupTriggered :423103-423110]
+   */
   playerDied(): void {
     this.dying = true;
     try {
-      for (const g of this.onDeath) this.spawnGroup(g, 0, false, 0, 0);
+      // Read as it stands at each turn, as the game re-reads the vector.
+      for (let k = 0; k < this.onDeath.length; k++) {
+        const r = this.onDeath[k];
+        if (r.paused) continue;
+        this.toggleGroupTriggered(r.group, r.activate, r.spawner, 0, unflatten(r.remap));
+      }
     } finally {
       this.dying = false;
     }
@@ -4371,6 +6118,9 @@ export class TriggerRuntime {
       copyId: int(spec, 50),
       copyHsv: hsvOf(spec, 49),
       copyOpacity: flag(spec, 60),
+      // Key 210: the copied colour's shift comes in over the fade.
+      // [gdp customObjectSetup :299371-299373 (+1448); updateColor :415963-415965]
+      animateHsv: flag(spec, 210),
       trigger: spec.index,
       controlId: spec.controlId,
     };
@@ -4429,13 +6179,15 @@ export class TriggerRuntime {
     for (const index of this.index.groups.get(group) ?? []) {
       const object = this.level.objects[index];
       if (animateSwitchesClip(object.id)) {
+        // An id the beast has no clip for changes nothing, the id it holds
+        // (+1292) included. [gdp AnimatedGameObject::playAnimation :307658-307662]
+        if (animationForID(object.id, animId) === null) continue;
         skeletons ??= new Map(this.visual.skeletonAnims);
-        const prev = skeletons.get(index);
-        skeletons.set(index, { id: animId, gen: (prev?.gen ?? 0) + 1 });
+        skeletons.set(index, { id: animId, gen: nextSkeletonGen() });
         continue;
       }
       if (!objectFlag(object, OBJECT_KEY.animateOnTrigger)) continue;
-      if (objectFlag(object, OBJECT_KEY.animateActiveOnly) && !this.objectActive(index)) continue;
+      if (objectFlag(object, OBJECT_KEY.animateActiveOnly) && !(this.objectActive(index) && !this.objectDisabled(index))) continue;
       next ??= new Map(this.visual.animations);
       starts ??= new Map(this.visual.animationStarts);
       next.set(index, (next.get(index) ?? 0) + 1);
@@ -4469,7 +6221,9 @@ export class TriggerRuntime {
    * The end of a step: player 1's world position and direction for the
    * active range, and the animation clocks of the objects an Animate trigger
    * has rewound that are active now, which start from this step's level
-   * time. Not while a start position's level loads: the game's visibility
+   * time; and an object whose animation had started and that is not active
+   * any more goes back to waiting for an Animate trigger. Not while a start
+   * position's level loads: the game's visibility
    * pass does not run until play begins. [PlayLayer::updateVisibility :95979-95983 →
    *  updateSyncedAnimation :620687-620690; loadUpToPosition :469428-469517]
    */
@@ -4477,13 +6231,27 @@ export class TriggerRuntime {
     this.viewX = playerX;
     this.viewY = playerY;
     this.viewReversed = reversed;
-    if (this.pendingStarts === 0 || loading) return;
+    if (loading || this.visual.animationStarts.size === 0) return;
     let starts: Map<number, number> | null = null;
     for (const [index, at] of this.visual.animationStarts) {
-      if (!Number.isNaN(at) || !this.objectActive(index)) continue;
-      starts ??= new Map(this.visual.animationStarts);
-      starts.set(index, this.levelTime);
-      this.pendingStarts--;
+      // Active here is the game's +657: in the active range and not switched
+      // off by a group, which the visibility pass does not add back.
+      // [gdp GJBaseGameLayer::preUpdateVisibility :452902 (+550)]
+      const active = this.objectActive(index) && !this.objectDisabled(index);
+      if (Number.isNaN(at)) {
+        if (!active) continue;
+        starts ??= new Map(this.visual.animationStarts);
+        starts.set(index, this.levelTime);
+        this.pendingStarts--;
+      } else if (!active) {
+        // A started object that stops being active forgets its play: it is
+        // rewound and waits, hidden, for the next Animate trigger.
+        // [gdp EnhancedGameObject::deactivateObject :165167-165182;
+        //  waitForAnimationTrigger :620462-620475;
+        //  GJBaseGameLayer::preUpdateVisibility :452902, :452927-452928]
+        starts ??= new Map(this.visual.animationStarts);
+        starts.delete(index);
+      }
     }
     if (starts) this.visual.animationStarts = starts;
   }
@@ -4592,6 +6360,48 @@ export class TriggerRuntime {
     }
   }
 
+  /**
+   * Enter Stop (3023): takes custom enter effects off its channel (key 344),
+   * on the coming-in side, the going-out side or both (key 217: 0 both, 1
+   * in, 2 out). With no effect id (key 225) the side's whole list goes;
+   * with one, only the first effect that carries it. A side whose list is
+   * emptied goes back to the plain fade; one that had no custom effects, or
+   * none with that id, is left as it is.
+   * [gdp GJBaseGameLayer::stopCustomEnterEffect :467642-467700 (one side),
+   *  :467721-467729 (the sides by +1636); removeCustomEnterEffects
+   *  :453356-453387; EnterEffectObject::customObjectSetup :299968-299972
+   *  (the channel clamped to 0-100)]
+   */
+  private runEnterStop(spec: TriggerSpec): void {
+    if (!this.visuals) return;
+    const channel = Math.max(0, Math.min(100, int(spec, 344)));
+    const mode = int(spec, 217);
+    const effectId = int(spec, 225);
+    for (const entering of [true, false]) {
+      if (entering ? mode !== 0 && mode !== 1 : mode !== 0 && mode !== 2) continue;
+      const map = entering ? this.visual.customEnterIn : this.visual.customEnterOut;
+      const list = map.get(channel);
+      if (!list || list.length === 0) continue;
+      let left: CustomEnterEffect[] = [];
+      if (effectId !== 0) {
+        const at = list.findIndex((e) => e.effectId === effectId);
+        if (at < 0) continue;
+        left = list.filter((_, i) => i !== at);
+      }
+      const next = new Map(map);
+      if (left.length > 0) next.set(channel, left);
+      else next.delete(channel);
+      const kept = next.size > 0 ? next : NO_CUSTOM_ENTER;
+      if (entering) this.visual.customEnterIn = kept;
+      else this.visual.customEnterOut = kept;
+      if (left.length > 0) continue;
+      const tables = this.visual.enter;
+      const table = Uint8Array.from(entering ? tables.in : tables.out);
+      table[channel] = ENTER.fade;
+      this.visual.enter = entering ? { in: table, out: tables.out } : { in: tables.in, out: table };
+    }
+  }
+
   /** One custom enter trigger's fields, as applyCustomEnterEffect reads them. */
   private customEnterOf(spec: TriggerSpec): CustomEnterEffect {
     return {
@@ -4605,6 +6415,12 @@ export class TriggerRuntime {
       deadzone: num(spec, 282),
       easing: int(spec, 242),
       rate: areaRate(num(spec, 243)),
+      rotation: num(spec, 270),
+      rotationPm: num(spec, 271),
+      scaleX: num(spec, 233),
+      scaleXPm: num(spec, 234),
+      scaleY: num(spec, 235),
+      scaleYPm: num(spec, 236),
       percent: num(spec, 265),
       tint:
         spec.id === 3021
@@ -4647,12 +6463,22 @@ export class TriggerRuntime {
     return this.areaRand ? variance(this.areaRand, objectIndex, key) : 0;
   }
 
-  /** Alpha fades a whole group's opacity rather than a colour channel's. */
+  /**
+   * Alpha fades a whole group's opacity rather than a colour channel's. A
+   * group has one fade at a time: a new one takes the place of the one
+   * running, paused or not, and starts from the opacity the group has now.
+   * [gdp GJEffectManager::runOpacityActionOnGroup :481493-481546 (the old
+   *  action erased :481500-481507; from = opacityModForGroup, done at once
+   *  with the target when the duration is not above 0 :481509-481534)]
+   */
   private runAlpha(spec: TriggerSpec): void {
     const group = this.grp(spec.target);
     if (group <= 0 || group >= this.index.groupCount) return;
     this.fork();
-    const to = flag(spec, 36) ? num(spec, 35, 1) : num(spec, 35, 1);
+    const to = num(spec, 35, 1);
+    if (this.commands.some((c) => c.kind === "alpha" && c.group === group)) {
+      this.commands = this.commands.filter((c) => !(c.kind === "alpha" && c.group === group));
+    }
     if (spec.duration <= 0) {
       this.own(OWN_ALPHA);
       this.groupAlpha[group] = to;
@@ -4664,17 +6490,70 @@ export class TriggerRuntime {
     c.trigger = spec.index;
     c.fromAlpha = this.groupAlpha[group];
     c.toAlpha = to;
+    // Its clock runs from the frame it starts in. [gdp OpacityEffectAction::step :472613-472619]
+    c.fresh = false;
     this.commands = [...this.commands, c];
   }
 
-  private runSpawn(spec: TriggerSpec, depth: number, remap: Remap): void {
-    let delay = num(spec, 63);
-    const jitter = num(spec, 556);
-    if (jitter !== 0) delay = Math.max(0, delay + this.rng.nextSigned() * jitter);
+  /**
+   * The groups' opacity fades, once a frame with the frame's delta: each
+   * adds the delta to its clock and takes its place on the straight line
+   * from its start to its target, done once the clock reaches the duration.
+   * One that is stopped or paused holds.
+   * [gdp GJEffectManager::updateOpacityEffects :481366-481388;
+   *  OpacityEffectAction::step :472613-472635 (+12 done, +13 paused, no
+   *  first step held back); a group with no fade reads as it was left,
+   *  where the game drops a done one at 1 or more, opacityModForGroup
+   *  :477340-477362]
+   */
+  private stepOpacity(dt: number): void {
+    let any = false;
+    for (const c of this.commands) {
+      if (c.kind === "alpha" && !c.finished && !c.paused) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) return;
+    this.fork();
+    this.own(OWN_ALPHA);
+    let finished = false;
+    for (const c of this.commands) {
+      if (c.kind !== "alpha" || c.finished || c.paused) continue;
+      c.elapsed = Math.fround(c.elapsed + Math.fround(dt));
+      const duration = Math.fround(c.duration);
+      const t = c.elapsed >= duration ? 1 : c.elapsed <= 0 ? 0 : Math.fround(c.elapsed / duration);
+      this.groupAlpha[c.group] = Math.fround(c.fromAlpha + Math.fround(Math.fround(c.toAlpha - c.fromAlpha) * t));
+      if (c.elapsed >= duration) finished = c.finished = true;
+    }
+    if (finished) this.commands = this.commands.filter((c) => !c.finished);
+  }
+
+  /**
+   * A Spawn trigger: its delay, with the random spread and never below 0,
+   * less how late the spawn that fired it was. What is left above 0 is
+   * queued; otherwise the group is spawned at once, and what was overdrawn
+   * is passed on as time already spent, so a ring of delayed spawns keeps
+   * its average pace instead of rounding every lap up to a whole step.
+   * [gdp SpawnTriggerGameObject::triggerObject :302548-302565 (the float
+   *  +1672, the spread +1676, minus the double +1664, which is then zeroed);
+   *  GJBaseGameLayer::spawnGroupTriggered :421704-421710, and in 2.209 the
+   *  at-once branch's (double)-delay]
+   */
+  private runSpawn(spec: TriggerSpec, depth: number, remap: Remap, late = 0): void {
+    let delay = Math.fround(num(spec, 63));
+    const jitter = Math.fround(num(spec, 556));
+    if (jitter !== 0) delay = Math.max(0, Math.fround(delay + Math.fround(this.rng.nextSigned() * jitter)));
+    delay = Math.fround(delay - late);
     const ordered = flag(spec, 441);
     // The trigger's own pairs layer over the ones it inherited, unless key 581
     // says to start the chain fresh here.
-    const outgoing = mergeRemap(flag(spec, 581) ? null : remap, ownRemap(spec));
+    const inherited = flag(spec, 581) ? null : remap;
+    const own = ownRemap(spec);
+    let outgoing = mergeRemap(inherited, own);
+    // A chain that starts here is marked with this trigger.
+    // [gdp SpawnTriggerGameObject::updateRemapKeys :325567-325590]
+    if (own && !inherited) outgoing = new Map(own).set(REMAP_ROOT, spec.index + 1);
     if (delay > 0) {
       this.fork();
       this.spawns = [
@@ -4682,38 +6561,88 @@ export class TriggerRuntime {
         {
           group: this.grp(spec.target),
           object: -1,
-          remaining: delay,
+          delay,
+          elapsed: 0,
           spawner: spec.index,
+          // [gdp SpawnTriggerGameObject::triggerObject :302562-302563 (+772, +1484)]
+          controlId: spec.controlId,
           ordered,
-          baseDelay: 0,
           remap: flatten(outgoing),
         },
       ];
       return;
     }
-    this.spawnGroup(this.grp(spec.target), spec.index, ordered, 0, depth, outgoing);
+    this.spawnGroup(this.grp(spec.target), spec.index, ordered, -delay, depth, outgoing);
   }
 
-  private runSequence(spec: TriggerSpec, depth: number): void {
-    // A sequence walks its list one step per activation; the position is a
-    // counter keyed on the trigger itself. Key 436 is the wrap mode once the
-    // list is spent: 0 stop, 1 loop from the start, 2 stay on the last.
-    // [gdp SequenceTriggerGameObject::triggerObject :315973-316114
-    //  (+1708 mode at :316076-316086); customObjectSetup key 436 :314380-314383]
-    const entries = idList(spec, 435);
-    if (entries.length === 0) return;
-    const steps = Math.ceil(entries.length / 2);
-    const key = -spec.index - 1;
-    let next = (this.items.get(key) ?? 0) + 1;
-    if (next > steps) {
+  /**
+   * A Sequence trigger (3607). Key 435 is a list of (group, count) pairs:
+   * each activation is one step on, and a pair holds its group for `count`
+   * steps, so the list is as long as the sum of its counts. Past the end,
+   * key 436 says what happens: 0 nothing, 1 back to the first step, 2 the
+   * last step again; any other value leaves the step past the end, where no
+   * group is found. The step is kept even when its group is 0.
+   *
+   * Key 437 is the least time between two activations: one that comes sooner
+   * does nothing. Key 438 is a reset time: after a longer pause the step goes
+   * back to the start, or, with key 439, back by one for each whole reset
+   * time that passed. With key 505 the step and the time are kept apart for
+   * each remap the trigger is spawned with. The remap goes on to the group.
+   * [gdp SequenceTriggerGameObject::triggerObject :315973-316114 (the
+   *  instance key :315998-316006, min interval :316041-316043, reset
+   *  :316045-316062, total and mode :316069-316086, the group by running
+   *  count :316088-316102, the spawn :316106-316110); customObjectSetup
+   *  :314354-314415 (keys 437, 436, 439, 438, 505, 435);
+   *  updateSequenceTotalCount :311521-311535; the remap rewrites each
+   *  entry's group, ChanceTriggerGameObject::remapChanceObjects
+   *  :311311-311326]
+   */
+  private runSequence(spec: TriggerSpec, depth: number, remap: Remap): void {
+    const entries = sequenceEntries(spec.props[435]);
+    let total = 0;
+    for (let i = 1; i < entries.length; i += 2) total += entries[i];
+    // With key 505 the step is kept for each Spawn trigger a chain started
+    // at: the chain's last entry. [gdp :315998-316006]
+    const instance = remap && flag(spec, 505) ? (remap.get(REMAP_ROOT) ?? 0) : 0;
+    const key = -spec.index - 1 - instance * SEQUENCE_KEY_SPAN;
+    let count = this.items.get(key) ?? 0;
+    const minInterval = Math.fround(num(spec, 437));
+    const resetTime = Math.fround(num(spec, 438));
+    if (minInterval > 0 || resetTime > 0) {
+      const last = this.sequenceTimes.get(key) ?? -1;
+      const since = Math.fround(this.runTime - last);
+      if (minInterval > 0 && last >= 0 && since < minInterval) return;
+      if (count > 0 && resetTime > 0 && last >= 0 && since > resetTime) {
+        if (int(spec, 439) !== 0) {
+          const left = Math.fround(count - Math.floor(Math.fround(since / resetTime)));
+          count = left <= 0 ? 0 : Math.trunc(left);
+        } else {
+          count = 0;
+        }
+      }
+      // The time is noted even when the step below ends in nothing.
+      this.fork();
+      this.sequenceTimes.set(key, Math.fround(this.runTime));
+    }
+    let next = count + 1;
+    if (next > total) {
       const mode = int(spec, 436);
       if (mode === 0) return;
-      if (mode === 2) next = steps;
-      else next = 1;
+      if (mode === 1) next = 1;
+      else if (mode === 2) next = total;
+    }
+    let group = 0;
+    let acc = 0;
+    for (let i = 0; i < entries.length; i += 2) {
+      acc += entries[i + 1];
+      if (acc >= next) {
+        group = entries[i];
+        break;
+      }
     }
     this.fork();
     this.items.set(key, next);
-    this.spawnGroup(this.grp(entries[(next - 1) * 2]), spec.index, false, 0, depth);
+    this.spawnGroup(this.grp(group), spec.index, false, 0, depth, remap);
   }
 
   /**
@@ -4730,7 +6659,17 @@ export class TriggerRuntime {
     this.fork();
     const mode = int(spec, 580);
     const byControl = flag(spec, 535);
-    const members = new Set(byControl ? [] : (this.index.groups.get(this.grp(spec.target)) ?? []));
+    // By group, only the members that are stoppable triggers are looked at;
+    // by control id there is no such test.
+    // [gdp controlTriggersInGroup :468270-468281 (+1084, GameObject::
+    //  isStoppableTrigger :173947-174033); controlTriggersWithControlID
+    //  :468055]
+    const members = new Set<number>();
+    if (!byControl) {
+      for (const i of this.index.groups.get(this.grp(spec.target)) ?? []) {
+        if (isStoppableTrigger(this.level.objects[i].id)) members.add(i);
+      }
+    }
     for (const c of this.commands) {
       const hit = byControl ? c.controlId === spec.target : members.has(c.trigger);
       if (!hit) continue;
@@ -4739,22 +6678,219 @@ export class TriggerRuntime {
       else c.finished = true;
     }
     if (mode === 0) this.commands = this.commands.filter((c) => !c.finished);
-    if (!byControl && this.spawns.some((s) => members.has(s.spawner))) {
-      if (mode === 0) this.spawns = this.spawns.filter((s) => !members.has(s.spawner));
-      else for (const s of this.spawns) if (members.has(s.spawner)) s.paused = mode === 1;
+    // A pending spawn is found by its control id as well as by its trigger:
+    // Stop takes it away, Pause and Resume hold and release its clock.
+    // [gdp GJEffectManager::controlActionsForControlID :484431-484456
+    //  (SpawnTriggerAction +32; +1 paused); controlActionsForTrigger
+    //  :485018-485048 (+28)]
+    const spawnHit = (s: SpawnAction): boolean => (byControl ? s.controlId === spec.target : members.has(s.spawner));
+    if (this.spawns.some(spawnHit)) {
+      if (mode === 0) this.spawns = this.spawns.filter((s) => !spawnHit(s));
+      else if (mode === 1 || mode === 2) for (const s of this.spawns) if (spawnHit(s)) s.paused = mode === 1;
     }
     if (this.visuals) {
       const colourHit = (id: number | undefined, control: number | undefined): boolean =>
         byControl ? control === spec.target : members.has(id ?? -1);
       this.colors.controlPulses((p) => colourHit(p.trigger, p.controlId), mode);
-      this.colors.controlFades((f) => colourHit(f.trigger, f.controlId), mode);
+      // A colour fade is only ever found by its trigger: a control id does
+      // not reach it. [gdp controlActionsForControlID :484228-484590 and
+      //  controlTriggersWithControlID :468055-468170 touch no ColorAction;
+      //  controlActionsForTrigger :484919-484937 does]
+      if (!byControl) this.colors.controlFades((f) => members.has(f.trigger ?? -1), mode);
+      this.stopGradients(spec, mode, byControl, members);
     }
-    this.stopCameraTweens(spec, mode, byControl);
-    this.stopTouches(spec, mode, byControl);
+    this.stopCameraTweens(spec, mode, byControl, members);
+    this.stopTouches(spec, mode, byControl, members);
     this.stopAdvancedFollow(spec, mode, byControl, members);
+    this.stopAreas(spec, mode, byControl, members);
     this.stopCounts(spec, mode, byControl, members);
     this.stopCollisions(spec, mode, byControl, members);
+    this.stopDeaths(spec, mode, byControl, members);
     this.stopTimers(spec, mode, byControl, members);
+    this.stopEvents(spec, mode, byControl, members);
+    this.stopLabels(spec, mode, byControl, members);
+    // An SFX trigger in the group has every sound it started cut off, by
+    // Stop, Pause and Resume alike; a control id does not reach it.
+    // [gdp controlTriggersInGroup :468401-468404 → GJBaseGameLayer::
+    //  stopSFXTrigger :446779-446817 (no look at the mode)]
+    for (const m of members) {
+      if (this.level.objects[m].id !== 3602) continue;
+      this.events.push({ tick: this.tick, kind: "sfxStop", id: 0, object: m, at: this.musicClock });
+    }
+  }
+
+  /**
+   * Stop, Pause and Resume on Item Counter labels (1615): Stop and Pause lock
+   * a label, which then keeps the text it shows, and Resume unlocks it. By
+   * group it is every label of the group; by control id only the labels
+   * listed under an item id, not the time counters.
+   * [gdp controlTriggersInGroup :468341-468343 (+1672 = mode != 2);
+   *  controlTriggersWithControlID :468087-468097 (the +639 map, by +1484);
+   *  LabelGameObject::updateLabel :310985, queueUpdateLabel :311043 (both
+   *  do nothing while +1672)]
+   */
+  private stopLabels(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
+    if (this.labels.size === 0) return;
+    let locks: Map<number, string> | null = null;
+    for (const [o, label] of this.labels) {
+      const hit = byControl ? !label.timer && label.controlId === spec.target : members.has(o);
+      if (!hit) continue;
+      const locked = this.labelLocks.has(o);
+      if (mode === 2 ? !locked : locked) continue;
+      // The map is shared with snapshots: a new one is made.
+      locks ??= new Map(this.labelLocks);
+      if (mode === 2) locks.delete(o);
+      else locks.set(o, this.liveLabelText(o, label));
+    }
+    if (locks) this.labelLocks = locks;
+  }
+
+  /**
+   * The text an Item Counter label (1615) shows now, by object index; null
+   * for any other object. A label starts at "0" and a locked one keeps what
+   * it showed when it was locked.
+   * [gdp GJBaseGameLayer::updateQueuedLabels :429556-429587 →
+   *  LabelGameObject::updateLabelIfDirty :311202-311216; setupCustomSprites
+   *  :311183-311193 ("0")]
+   */
+  labelText(o: number): string | null {
+    const label = this.labels.get(o);
+    if (!label) return null;
+    return this.labelLocks.get(o) ?? this.liveLabelText(o, label);
+  }
+
+  /** Whether the level has any Item Counter labels. */
+  get hasLabels(): boolean {
+    return this.labels.size > 0;
+  }
+
+  /**
+   * An unlocked label's text. A time counter (key 466) shows its timer as
+   * [-]S.CC, or as whole seconds without a sign with key 389. Otherwise key
+   * 390 below zero picks a special value, kept up only in a platformer: -1
+   * the level time as S.CC (whole seconds with key 389), -2 the points with
+   * a comma every three digits, -3 the attempt number. Anything else shows
+   * what was last written to it: its item's count as the attempt began,
+   * then each change of the item, at most 999999999. A special label in a
+   * classic level is in that same list and nothing else writes it, so it
+   * keeps item 0's count from the start of the attempt.
+   * [gdp GJBaseGameLayer::addObjectCounter :446026-446060 (which list a
+   *  label is in); updateCounters :458962-458984; updateTimerLabels
+   *  :458586-458640; updatePlatformerTime :446144-446184;
+   *  updateSpecialLabels :446203-446267 (from update only with +10734,
+   *  :469997-469998); GameToolbox::pointsToString :46129-46180]
+   */
+  private liveLabelText(o: number, label: LabelSpec): string {
+    if (label.timer) {
+      // [gdp GJEffectManager::timeForItem :477546-477567 (the id clamped)]
+      const t = this.timers.get(clampItemId(label.key)) ?? 0;
+      const abs = Math.fround(Math.abs(t));
+      let seconds = Math.floor(abs);
+      let hundredths = roundHalfAway(Math.fround(Math.fround(abs - seconds) * 100));
+      if (hundredths === 100) {
+        seconds++;
+        hundredths = 0;
+      }
+      if (label.secondsOnly) return String(seconds);
+      return `${t < 0 ? "-" : ""}${seconds}.${hundredths < 10 ? "0" : ""}${hundredths}`;
+    }
+    // The level's own values are written every frame of a platformer, over
+    // what the start of the attempt left. [gdp GJBaseGameLayer::update
+    //  :469997-469998; resetLevelVariables :462931 writes them too, but
+    //  PlayLayer::resetLevel :105993 then writes the whole list again]
+    if (label.key < 0 && label.key >= -3 && this.camera.platformer) {
+      if (label.key === -1) {
+        // [gdp getPlayTimerMilli :430263-430266]
+        const ms = Math.trunc(this.levelTime * 1000);
+        const seconds = Math.trunc(Math.fround(ms / 1000));
+        if (label.secondsOnly) return String(seconds);
+        const hundredths = Math.trunc(Math.fround((ms - 1000 * seconds) / 10));
+        return `${seconds}.${hundredths < 10 ? "0" : ""}${hundredths}`;
+      }
+      if (label.key === -2) return pointsToString(this.points);
+      return String(this.attempt);
+    }
+    return this.labelShown.get(o) ?? "0";
+  }
+
+  /**
+   * The start of an attempt, and a checkpoint loaded back: every label of
+   * the count list that is not locked takes its item's count as it stands,
+   * whatever its size. The list holds the labels of the level's own values
+   * too, under -1, -2 and -3, and an id below zero reads item 0.
+   * [gdp GJBaseGameLayer::refreshCounterLabels :458666-458710 (every node
+   *  of the map at +2548, countForItem unclamped, updateLabel directly),
+   *  from PlayLayer::resetLevel :105993; GJEffectManager::countForItem
+   *  :474905-474925 (the id clamped to 0..9999); LabelGameObject::updateLabel
+   *  :310978-310993 (nothing while +1672)]
+   */
+  private refreshCounterLabels(): void {
+    if (this.labels.size === 0) return;
+    const shown = new Map(this.labelShown);
+    for (const [o, label] of this.labels) {
+      if (label.timer || this.labelLocks.has(o)) continue;
+      shown.set(o, String(this.itemCount(label.key)));
+    }
+    this.labelShown = shown;
+  }
+
+  /**
+   * An item's count was set: the labels listed under that id take it, at
+   * most 999999999, unless locked. The list is looked up by the id as the
+   * trigger gave it, before any clamp.
+   * [gdp GJBaseGameLayer::updateCounters :458946-458986, from
+   *  collectedObject :459025, addPickupTrigger :459086,
+   *  activateItemEditTrigger :459225, activatePersistentItemTrigger :459369,
+   *  :459385; LabelGameObject::queueUpdateLabel :311038-311048 (nothing
+   *  while +1672)]
+   */
+  private updateCounters(id: number, count: number): void {
+    if (this.labels.size === 0) return;
+    let shown: Map<number, string> | null = null;
+    for (const [o, label] of this.labels) {
+      if (label.timer || label.key !== id || this.labelLocks.has(o)) continue;
+      // The map is shared with snapshots: a new one is made.
+      shown ??= new Map(this.labelShown);
+      shown.set(o, String(Math.min(999999999, count)));
+    }
+    if (shown) this.labelShown = shown;
+  }
+
+  /**
+   * Stop, Pause and Resume on armed Event triggers: the listeners an Event
+   * trigger of the target group armed, or the ones with the target as their
+   * control id. A stopped one goes; a paused one stays armed and spawns
+   * nothing until resumed.
+   * [gdp GJBaseGameLayer::controlEventLink :441233-441279 (by the trigger's
+   *  uid +4 when the control id is -1, else by +8; 0 erases, 1 sets +12, 2
+   *  clears it); from controlTriggersInGroup :468409 (a 3604 of the group)
+   *  and controlTriggersWithControlID :468083]
+   */
+  private stopEvents(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
+    if (this.eventListeners.length === 0) return;
+    const hit = (l: EventListener): boolean => (byControl ? l.controlId === spec.target : members.has(l.spawner));
+    if (!this.eventListeners.some(hit)) return;
+    // The list and its listeners are shared with snapshots: new ones are made.
+    if (mode === 0) this.eventListeners = this.eventListeners.filter((l) => !hit(l));
+    else if (mode === 1 || mode === 2) {
+      this.eventListeners = this.eventListeners.map((l) => (hit(l) ? { ...l, paused: mode === 1 } : l));
+    }
+  }
+
+  /**
+   * Stop, Pause and Resume on running areas: every one the triggers of the
+   * group started, or every one with the control id. A stopped area goes; a
+   * paused one stays in its list and does nothing until resumed.
+   * [gdp controlTriggersInGroup :468345-468399 → controlAreaEffect
+   *  :468191-468225 (by the instance's trigger, +164); controlTriggersWithControlID
+   *  :468081 → controlAreaEffectWithID :467985-468015 (by +208)]
+   */
+  private stopAreas(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
+    if (this.areas.length === 0) return;
+    const hit = (a: AreaInstance): boolean => (byControl ? a.controlId === spec.target : members.has(a.source));
+    if (!this.areas.some(hit)) return;
+    if (mode === 0) this.areas = this.areas.filter((a) => !hit(a));
+    else if (mode === 1 || mode === 2) for (const a of this.areas) if (hit(a)) a.paused = mode === 1;
   }
 
   /**
@@ -4770,28 +6906,48 @@ export class TriggerRuntime {
   }
 
   /**
-   * Stop, Pause and Resume on Collision / Instant Collision triggers.
+   * Stop, Pause and Resume on registered Collision triggers: Stop takes the
+   * registration away, so the trigger has to be activated again to answer;
+   * Pause and Resume hold and release the ones that are there.
    * [gdp controlActionsForTrigger :484873-484899 (CollisionTriggerAction)]
    */
   private stopCollisions(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
-    if (this.collisionTriggers.length === 0) return;
-    for (let i = 0; i < this.collisionTriggers.length; i++) {
-      const t = this.collisionTriggers[i].spec;
-      const hit = byControl ? t.controlId === spec.target : members.has(t.index);
-      if (!hit) continue;
-      this.own(OWN_CONTROL);
-      if (mode === 0) this.collisionControl[i] = 2;
-      else if (mode === 1) {
-        if (this.collisionControl[i] !== 2) this.collisionControl[i] = 1;
-      } else if (mode === 2 && this.collisionControl[i] === 1) this.collisionControl[i] = 0;
+    if (this.collisionRegs.length === 0) return;
+    const hit = (r: CollisionReg): boolean => (byControl ? r.controlId === spec.target : members.has(r.spawner));
+    if (!this.collisionRegs.some(hit)) return;
+    if (mode === 0) this.collisionRegs = this.collisionRegs.filter((r) => !hit(r));
+    else if (mode === 1 || mode === 2) {
+      this.collisionRegs = this.collisionRegs.map((r) => (hit(r) && r.paused !== (mode === 1) ? { ...r, paused: mode === 1 } : r));
+    }
+  }
+
+  /**
+   * Stop, Pause and Resume on armed On Death triggers: the ones an On Death
+   * trigger of the target group armed, or the ones with the target as their
+   * control id. A stopped one goes; a paused one stays and does nothing on
+   * a death until resumed.
+   * [gdp GJEffectManager::controlActionsForControlID :484405-484430
+   *  (ToggleTriggerAction +16); controlActionsForTrigger :484700-484727
+   *  (1812, by +12)]
+   */
+  private stopDeaths(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
+    if (this.onDeath.length === 0) return;
+    const hit = (r: DeathReg): boolean => (byControl ? r.controlId === spec.target : members.has(r.spawner));
+    if (!this.onDeath.some(hit)) return;
+    if (mode === 0) this.onDeath = this.onDeath.filter((r) => !hit(r));
+    else if (mode === 1 || mode === 2) {
+      this.onDeath = this.onDeath.map((r) => (hit(r) && r.paused !== (mode === 1) ? { ...r, paused: mode === 1 } : r));
     }
   }
 
   /**
    * Stop, Pause and Resume on timers a Time trigger started, and on Time Event
-   * watches from triggers in the target group.
+   * watches: the ones a trigger of the target group armed, or the ones with
+   * the target as their control id. A stopped watch goes; a paused one stays
+   * and fires nothing until resumed.
    * [gdp controlActionsForTrigger :484801-484871 (3614 TimerItem, 3615
-   *  TimerTriggerAction)]
+   *  TimerTriggerAction by +16); controlActionsForControlID :484519-484588
+   *  (TimerItem, then TimerTriggerAction by +20)]
    */
   private stopTimers(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
     for (const [id, run] of [...this.timerRuns]) {
@@ -4802,11 +6958,11 @@ export class TriggerRuntime {
         this.timerRuns.delete(id);
       } else this.timerRuns.set(id, { ...run, paused: mode === 1 });
     }
-    if (byControl || this.timerWatches.length === 0) return;
-    const watchHit = (w: TimerWatch): boolean => members.has(w.spawner);
-    if (mode === 0 && this.timerWatches.some(watchHit)) {
-      this.timerWatches = this.timerWatches.filter((w) => !watchHit(w));
-    }
+    if (this.timerWatches.length === 0) return;
+    const watchHit = (w: TimerWatch): boolean => (byControl ? w.controlId === spec.target : members.has(w.spawner));
+    if (!this.timerWatches.some(watchHit)) return;
+    if (mode === 0) this.timerWatches = this.timerWatches.filter((w) => !watchHit(w));
+    else if (mode === 1 || mode === 2) for (const w of this.timerWatches) if (watchHit(w)) w.paused = mode === 1;
   }
 
   /**
@@ -4817,10 +6973,9 @@ export class TriggerRuntime {
    *  controlActionsForTrigger :484661-484691 (by the trigger's +772);
    *  controlTriggersWithControlID :468055 (by +1484)]
    */
-  private stopTouches(spec: TriggerSpec, mode: number, byControl: boolean): void {
+  private stopTouches(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
     if (this.touchActions.length === 0) return;
-    const members = byControl ? null : new Set(this.index.groups.get(this.grp(spec.target)) ?? []);
-    const hit = (a: TouchAction): boolean => (byControl ? a.controlId === spec.target : members!.has(a.trigger));
+    const hit = (a: TouchAction): boolean => (byControl ? a.controlId === spec.target : members.has(a.trigger));
     if (!this.touchActions.some(hit)) return;
     this.fork();
     if (mode === 0) this.touchActions = this.touchActions.filter((a) => !hit(a));
@@ -4832,17 +6987,17 @@ export class TriggerRuntime {
    * offset and the turn a Zoom, Camera Offset or Camera Rotate in the target
    * group started, or one with the target as its control id. A stopped one
    * goes and leaves the value where it was; a paused one holds until it is
-   * resumed. [gdp controlTriggersInGroup :468311-468322 (1913, 1916, 2015 →
+   * resumed. The middle ground's slide from an MG trigger is one of them.
+   * [gdp controlTriggersInGroup :468311-468322 (1913, 1916, 2015 and 2999 →
    *  controlTweenAction with the trigger's +772); controlTriggersWithControlID
    *  :468086 (with the control id); GJGameState::controlTweenAction
-   *  :451598-451640]
+   *  :451598-451640; the MG trigger's tween, updateMGOffsetY :314954-314961]
    */
-  private stopCameraTweens(spec: TriggerSpec, mode: number, byControl: boolean): void {
+  private stopCameraTweens(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
     const cam = this.camera;
-    const members = byControl ? null : (this.index.groups.get(this.grp(spec.target)) ?? []);
     const control = (t: CameraTween | null): CameraTween | null => {
       if (!t || t.uid < 0) return t;
-      if (byControl ? t.controlId !== spec.target : !members?.includes(t.uid)) return t;
+      if (byControl ? t.controlId !== spec.target : !members.has(t.uid)) return t;
       if (mode === 0) return null;
       if (mode === 1) t.paused = true;
       else if (mode === 2) t.paused = false;
@@ -4852,6 +7007,7 @@ export class TriggerRuntime {
     cam.offsetXTween = control(cam.offsetXTween);
     cam.offsetYTween = control(cam.offsetYTween);
     cam.rotationTween = control(cam.rotationTween);
+    cam.mgOffsetTween = control(cam.mgOffsetTween);
   }
 
   private runMove(spec: TriggerSpec): void {
@@ -4919,6 +7075,16 @@ export class TriggerRuntime {
     }
     const locked = c.lockPlayerX || c.lockPlayerY || c.lockCameraX || c.lockCameraY;
     if (c.dx === 0 && c.dy === 0 && !locked && !c.dynamic) return;
+    // An axis is eased only with an offset and no lock. With neither axis
+    // eased the move lasts its duration from the first step, following the
+    // player or the camera on each; with one, it runs like any eased move
+    // and the other axis follows on every step of it, the first included.
+    // [gdp GroupCommandObject2::runMoveCommand :716127-716176 (+119, +120,
+    //  +400, +404); step :716507-716536]
+    if (!c.dynamic) {
+      c.eased = (c.dx !== 0 && !c.lockPlayerX && !c.lockCameraX) || (c.dy !== 0 && !c.lockPlayerY && !c.lockCameraY);
+      if (!c.eased) c.fresh = false;
+    }
     // Silent mode skips the whole command machinery and moves the group now.
     if (flag(spec, 544)) {
       this.translateGroup(c.group, c.dx, c.dy, true);
@@ -4938,27 +7104,44 @@ export class TriggerRuntime {
     c.controlId = spec.controlId;
     c.trigger = spec.index;
     c.angle = num(spec, 68) + num(spec, 69) * 360;
+    // [gdp GroupCommandObject2::runRotateCommand :716218-716219 (+400 = 3)]
+    c.eased = true;
     c.lockRotation = flag(spec, 70);
-    // Aim mode replaces the angle outright: the group is turned to face another
-    // group rather than by a fixed amount, and in dynamic mode it keeps facing.
+    // Aim mode (key 100) and follow mode (key 394) replace the angle with
+    // the turn that points the target at the aim object, or gives it that
+    // object's angle. Without either the trigger is a plain rotate, whatever
+    // key 401 holds. One of them with Dynamic (key 397) and a duration
+    // re-aims every step; otherwise the turn is worked out once, now, and
+    // runs as an ordinary rotate over the trigger's duration and easing, or
+    // by keys 68 and 69 when one of the three objects is missing.
     // Key 403 (editor "Easing:", Geode m_dynamicModeEasing) is the per-step
     // divisor of the remaining angle while dynamic — not the cocos curve on
-    // keys 30/85. Absent or below 1 means 1. [gdp processDynamicObjectActions
-    //  :445487-445490; SetupRotateCommandPopup::init :554154-554173]
-    const aimAt = this.grp(int(spec, 401));
-    if (aimAt > 0) {
-      const aim = newCommand("aim", c.group);
-      aim.centre = c.centre;
-      aim.followGroup = aimAt;
-      aim.angleOffset = num(spec, 402);
-      aim.dynamic = flag(spec, 397);
-      aim.duration = aim.dynamic ? (spec.duration > 0 ? spec.duration : -1) : 0;
-      aim.easing = int(spec, 403);
-      aim.controlId = spec.controlId;
-      aim.trigger = spec.index;
-      this.fork();
-      this.commands = [...this.commands, aim];
-      return;
+    // keys 30/85. Absent or below 1 means 1.
+    // [gdp GJBaseGameLayer::triggerRotateCommand :443866-443919 (+1348 key
+    //  397, +1264 the duration, +1320 key 100, +1337 key 394);
+    //  triggerDynamicRotateCommand :443698-443704, :443807-443830;
+    //  processDynamicObjectActions :445487-445490;
+    //  SetupRotateCommandPopup::init :554154-554173]
+    const aimMode = flag(spec, 100);
+    if (aimMode || flag(spec, 394)) {
+      const objects = this.rotateTargets(spec, aimMode);
+      const found = objects[0] >= 0 && objects[1] >= 0 && objects[2] !== -3;
+      if (flag(spec, 397) && spec.duration !== 0) {
+        if (!found) return;
+        const aim = newCommand("aim", c.group);
+        aim.centre = c.centre;
+        aim.aimObjects = objects;
+        aim.angleOffset = num(spec, 402);
+        aim.dynamic = true;
+        aim.duration = spec.duration;
+        aim.easing = int(spec, 403);
+        aim.controlId = spec.controlId;
+        aim.trigger = spec.index;
+        this.fork();
+        this.commands = [...this.commands, aim];
+        return;
+      }
+      if (found) c.angle = this.rotateAngleDelta(objects, num(spec, 402));
     }
     // A 0° rotate still counts without kA27, as the newest on its group for
     // one step (see stepCommands). With kA27 it would turn nothing.
@@ -4967,6 +7150,18 @@ export class TriggerRuntime {
     this.commands = [...this.commands, c];
   }
 
+  /**
+   * Scale (2067): scale X and Y (keys 150 and 151, 0 for 1), each turned
+   * over by Div By X / Y (keys 153 and 154). With Relative Scale (key 577)
+   * each factor is then measured against the centre's main object as it is
+   * now: (s − 1) / r + 1, r that object's scale over the scale it loaded
+   * with, so a centre already grown to twice its size takes half the change.
+   * Only Move (key 133) and Relative Rotation (key 452) go with the command.
+   * [gdp GJBaseGameLayer::triggerTransformCommand, gd-ida-decomp.cpp
+   *  :423422-423468 (+1656 at :423439-423451, the object's +1000/+836 and
+   *  +1004/+840; +1655 passed at :423466); TransformTriggerGameObject::
+   *  customObjectSetup :303268-303279]
+   */
   private runScale(spec: TriggerSpec): void {
     if (spec.target <= 0) return;
     const c = newCommand("scale", this.grp(spec.target));
@@ -4980,9 +7175,30 @@ export class TriggerRuntime {
     let sy = num(spec, 151, 1) || 1;
     if (flag(spec, 153)) sx = 1 / sx;
     if (flag(spec, 154)) sy = 1 / sy;
+    if (flag(spec, 577)) {
+      const pivot = this.mainObject(c.centre);
+      if (pivot >= 0) {
+        // The object's own scale is what its groups' Scale triggers have
+        // made of it; an Area effect's scale is not part of it.
+        let rx = 1;
+        let ry = 1;
+        for (const g of this.level.objects[pivot].groups) {
+          if (g <= 0 || g >= this.index.groupCount) continue;
+          rx *= this.groupScale[g * 2];
+          ry *= this.groupScale[g * 2 + 1];
+        }
+        rx = Math.fround(rx);
+        ry = Math.fround(ry);
+        if (rx !== 0) sx = (sx - 1) / rx + 1;
+        if (ry !== 0) sy = (sy - 1) / ry + 1;
+      }
+    }
     c.scaleX = sx;
     c.scaleY = sy;
     c.onlyMove = flag(spec, 133);
+    c.relativeRotation = flag(spec, 452);
+    // [gdp GroupCommandObject2::runTransformCommand :716243-716251 (+400 = 4)]
+    c.eased = true;
     if (sx === 1 && sy === 1) return;
     this.fork();
     this.commands = [...this.commands, c];
@@ -5054,8 +7270,14 @@ export class TriggerRuntime {
 
   private stopAdvancedFollow(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
     if (!this.advFollow) return;
-    if (byControl) this.advFollow.control(-1, spec.target, mode);
-    else {
+    if (byControl) {
+      // By control id the game passes no trigger, and an id of -1 makes it
+      // compare triggers: nothing matches.
+      // [gdp controlTriggersWithControlID :468082;
+      //  controlAdvancedFollowCommand :422160-422161]
+      if (spec.target === -1) return;
+      this.advFollow.control(-1, spec.target, mode);
+    } else {
       for (const index of members) {
         const t = this.index.byObject.get(index);
         if (t?.id === 3016) this.advFollow.control(index, -1, mode);
@@ -5063,10 +7285,23 @@ export class TriggerRuntime {
     }
   }
 
+  /**
+   * The Advanced Follows' step, which also keeps the delayed positions: on
+   * every step, whether or not one is running.
+   * [gdp GJBaseGameLayer::update :469966 → updateSavePositionObjects]
+   */
   private stepAdvFollow(dt: number, playerY: number): void {
-    if (!this.advFollow?.active || !this.areaRand) return;
+    if (!this.advFollow || !this.areaRand) return;
     this.fork();
-    this.advFollow.step(Math.fround(dt * 240), this.tick, this.advHost(), this.areaRand, this.rng);
+    this.advFollow.step(
+      Math.fround(dt * 240),
+      this.tick,
+      this.advHost(),
+      this.areaRand,
+      this.rng,
+      this.timeWarp,
+      this.loadingStep,
+    );
   }
 
   private stepAdvFollowOnly(dt: number, playerY: number): void {
@@ -5082,16 +7317,51 @@ export class TriggerRuntime {
       mainObject: (g) => self.mainObject(g),
       targetObject: (g) => self.targetObject(g),
       objectPosition: (i) => self.objectPosition(i),
+      objectLastPosition: (i) => self.objectLastPosition(i),
+      objectAreaOffset: (i) => {
+        const a = self.areaOffsets.get(i);
+        return a ? [a[0], a[1]] : [0, 0];
+      },
       objectRotation: (i) => self.level.objects[i]?.rotation ?? 0,
       objectId: (i) => self.level.objects[i]?.id ?? 0,
       objectGroups: (i) => self.level.objects[i]?.groups ?? [],
       specOf: (i) => self.index.byObject.get(i),
       player1: () => [self.areaP1x, self.areaP1y],
       player2: () => self.areaP2,
+      // The camera's corner as the last step left it. [gdp the layer's +852,
+      //  updateCamera :450786, and its copy +1028 :450814]
+      followPoint: () => {
+        const box = self.areaViewBox();
+        return [box.left, box.bottom];
+      },
+      // The slot is the special key itself: it names the group and the
+      // trigger's two flags. [gdp getSpecialKey :425771-425774;
+      //  parseSpecialKey :425789-425803]
+      enterCopySlot: (key) => (self.targetGroupOf(key) ? key : 0),
+      copyGroupMembers: (slot, pass) => {
+        const t = self.targetGroupOf(slot);
+        return t ? (pass === 0 ? t.plain : t.leaders) : [];
+      },
+      carriedBy: (slot, leader) => self.targetGroupOf(slot)?.carried.get(leader) ?? [leader],
       noteMoved: (g) => self.noteMoved(g),
       markDirty: (g) => self.markDirty(g),
       setMotion: (i, dx, dy, drot) => self.applyAdvMotion(i, dx, dy, drot),
     };
+  }
+
+  /**
+   * The followed group a special key names, split into the members steered
+   * on their own and the leaders, or null when it has no leader.
+   * [gdp processAdvancedFollowAction :453780-453790 (the layer's +2460 map)]
+   */
+  private targetGroupOf(specialKey: number): TargetGroup | null {
+    const rest = specialKey - 100000000;
+    if (rest <= 0) return null;
+    const noParents = Math.floor(rest / 10000000) % 10 === 1;
+    const noLinked = Math.floor(rest / 1000000) % 10 === 1;
+    const group = rest - (noParents ? 10000000 : 0) - (noLinked ? 1000000 : 0);
+    if (group <= 0) return null;
+    return this.index.targetGroup(group, noParents, noLinked);
   }
 
   private applyAdvMotion(objectIndex: number, dx: number, dy: number, drot: number): void {
@@ -5103,6 +7373,13 @@ export class TriggerRuntime {
     mot[at + 1] += dy;
     mot[at + 2] += drot;
     this.motion = true;
+    if (this.index.carriedObjects.has(objectIndex)) {
+      this.dirtyCarried.add(objectIndex);
+      if (!this.movedCarried.has(objectIndex)) {
+        this.movedCarried.add(objectIndex);
+        this.activeMovingStale = true;
+      }
+    }
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.noteMoved(g);
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.markDirty(g);
   }
@@ -5128,7 +7405,7 @@ export class TriggerRuntime {
     const flat = flatten(remap);
     this.eventListeners = [
       ...this.eventListeners,
-      ...events.map((event) => ({ event, key, group, spawner: spec.index, remap: flat })),
+      ...events.map((event) => ({ event, key, group, spawner: spec.index, remap: flat, controlId: spec.controlId, paused: false })),
     ];
   }
 
@@ -5210,12 +7487,15 @@ export class TriggerRuntime {
         mods,
       );
       if (!path) continue;
-      const target = spec.target > 0 ? spec.target : Math.trunc(Number(o.props[51] ?? 0));
+      const target = spec.target > 0 ? spec.target : clampGroupId(Math.trunc(Number(o.props[51] ?? 0)));
       const c = newCommand("keyframe", this.grp(target));
-      // Parent ID (key 71) is the rotation/scale centre; without one the
-      // animated group is its own centre. [gdp createKeyframeCommand
-      //  :489921-489935; Setup help: Parent ID]
-      c.centre = spec.target2 > 0 ? this.grp(spec.target2) : c.group;
+      // The animated group is its own rotation and scale centre. The Parent
+      // ID (key 71) only gives the object whose turn and scale the path's
+      // moves take on. [gdp createKeyframeCommand :489921-489922 (+40 and
+      //  +44 both the group), :489929 (+456); playKeyframeAnimation :451974
+      //  (tryGetMainObject of +1280)]
+      c.centre = c.group;
+      c.anchor = spec.target2 > 0 ? this.mainObject(this.grp(spec.target2)) : -1;
       c.controlId = spec.controlId;
       c.duration = path.duration;
       c.path = path;
@@ -5241,6 +7521,9 @@ export class TriggerRuntime {
       this.fork();
       this.eventStamps.set(stamp, this.tick);
       for (const l of this.eventListeners) {
+        // A paused listener stays where it is and spawns nothing; the stamp
+        // above is written all the same. [gdp gameEventTriggered :462239-462249]
+        if (l.paused) continue;
         if (l.event === event && l.key === key) this.spawnGroup(l.group, l.spawner, false, 0, 0, unflatten(l.remap));
       }
     }
@@ -5299,7 +7582,12 @@ export class TriggerRuntime {
     const mode = int(spec, 88);
     if (mode === 1 || mode === 2) {
       const by = Math.fround(num(spec, 449));
-      if (mode === 2 && by === 0) return;
+      if (mode === 2 && by === 0) {
+        // Nothing is divided, but the labels are still written the count.
+        // [gdp GJBaseGameLayer::addPickupTrigger :459074-459086]
+        this.updateCounters(item, this.itemCount(item));
+        return;
+      }
       const have = Math.fround(this.itemCount(item));
       this.setCount(item, roundHalfAway(Math.fround(mode === 1 ? have * by : have / by)), depth);
       return;
@@ -5321,7 +7609,7 @@ export class TriggerRuntime {
    */
   private runItemEdit(spec: TriggerSpec, depth: number): void {
     let targetType = int(spec, 478);
-    const target = int(spec, 51);
+    const target = spec.target;
     if (targetType <= 0) {
       if (target <= 0) return;
       targetType = 1;
@@ -5354,6 +7642,7 @@ export class TriggerRuntime {
     else if (targetType === 2) this.setTimer(target, v);
     else if (targetType === 3) {
       this.fork();
+      this.pointsTouched = true;
       this.points = toInt(v);
     }
   }
@@ -5594,6 +7883,31 @@ export class TriggerRuntime {
   }
 
   /**
+   * The end portal takes the camera: the offsets stop where they are
+   * (updateCameraOffsetX/Y to their own values at once) and the static y
+   * goes to the portal's over `duration`, eased in and out at `rate`.
+   * [gdp PlayLayer::playEndAnimationToPos :89709-89714; the static camera's
+   *  arguments in the 2.209 listing (y alone, 1.2 s, type 1, rate 1.8) →
+   *  updateStaticCameraPos :450937-451023]
+   */
+  endPortalCamera(y: number, duration: number, rate: number): void {
+    const cam = this.camera;
+    cam.offsetXTween = null;
+    cam.offsetYTween = null;
+    const st = cam.staticY;
+    st.on = true;
+    st.seq++;
+    st.target = y;
+    st.follow = 0;
+    st.smoothVelocity = false;
+    st.modifier = 0;
+    st.smoothing = 1;
+    st.duration = duration;
+    st.tween = { from: 0, to: 1, duration, elapsed: 0, easing: 1, rate, uid: -1, controlId: -1, paused: false };
+    st.progress = 0;
+  }
+
+  /**
    * resetStaticCamera on y alone, as the corridor going out lets go of the
    * static y it held: off at once, with nothing to hand back.
    * [gdp animateOutGroundNew :448965-448973 → resetStaticCamera :448861-448887]
@@ -5664,7 +7978,21 @@ export class TriggerRuntime {
       const v = int(spec, key);
       if (v === 0) continue;
       (o[field] as boolean) = v === 1;
+      // The lock is the player's own, and unlocking presses again whatever
+      // is held, so each write of it goes to the sim, player 1's first.
+      // [gdp processOptionsTrigger :429837-429842 → toggleLockPlayer
+      //  :429763-429783 → PlayerObject::enablePlayerControls :160557-160579]
+      if (key === 165 || key === 199) this.pendingPlayer.push({ kind: "controls", player: key === 165 ? 1 : 2, off: v === 1 });
     }
+    // Keys 162/163 hide (1) or show (anything else but 0) one player through
+    // the player's own flag, the one Hide/Show Player writes; player 2's only
+    // while a dual is on.
+    // [gdp processOptionsTrigger :429832-429837 → togglePlayerVisibility
+    //  :429684-429699]
+    const hide1 = int(spec, 162);
+    if (hide1 !== 0) this.visual.hidden1 = hide1 === 1;
+    const hide2 = int(spec, 163);
+    if (hide2 !== 0 && this.dualOn) this.visual.hidden2 = hide2 === 1;
     // Key 573 turns the edit on (1) or clears the delay to 0 (−1); key 574 is
     // the seconds, clamped 1..10. [gdp processOptionsTrigger :429863-429882]
     const edit = int(spec, 573);
@@ -5710,11 +8038,55 @@ export class TriggerRuntime {
       blend: Math.trunc(num(spec, 174)),
       vertexMode: flag(spec, 207),
       groups: [int(spec, 203), int(spec, 204), int(spec, 205), int(spec, 206)],
-      start: int(spec, 21),
-      end: int(spec, 22),
+      // The channels the trigger object itself wears: its key 21 and 22, or
+      // with none (or 0) its defaults, the Object colour and colour 1. A
+      // key 19 goes on the second colour.
+      // [gdp GJBaseGameLayer::triggerGradientCommand :436367-436368;
+      //  GameObject::getMainColorMode :171170-171178; GJSpriteColor::
+      //  getColorMode :165461-165471; defaults commonSetup :166710-166712,
+      //  createSpriteColor :166661-166665; key 19 objectFromVector
+      //  :184334-184347]
+      start: object?.baseColor ?? 1004,
+      end: object?.legacyColor ?? object?.detailColor ?? 1,
     };
     if (at >= 0) list[at] = state;
     else list.push(state);
+  }
+
+  /**
+   * Stop, Pause and Resume on Gradient triggers (2903). Resume runs the
+   * trigger again; Stop and Pause both take away the layer its key 209
+   * names, whichever trigger set it. By group it is every Gradient trigger
+   * of the group; by control id the triggers that own a layer now and carry
+   * the id, gathered before any of them is acted on.
+   * [gdp GJBaseGameLayer::controlGradientTrigger :436514-436525; from
+   *  controlTriggersInGroup :468279-468289 (+1084, id 2903) and
+   *  controlTriggersWithControlID :468103-468171 (the layers' owners +476
+   *  whose +1484 is the id)]
+   */
+  private stopGradients(spec: TriggerSpec, mode: number, byControl: boolean, members: Set<number>): void {
+    const targets: TriggerSpec[] = [];
+    if (byControl) {
+      for (const g of this.visual.gradients) {
+        const owner = this.index.byObject.get(g.object);
+        if (owner && int(owner, 534) === spec.target) targets.push(owner);
+      }
+    } else {
+      for (const m of members) {
+        const s = this.index.byObject.get(m);
+        if (s && this.level.objects[m].id === 2903) targets.push(s);
+      }
+    }
+    for (const t of targets) {
+      if (mode === 2) {
+        this.runGradient(t);
+        continue;
+      }
+      const list = this.visual.gradients;
+      const id = Math.min(int(t, 209), 999);
+      const at = list.findIndex((g) => g.id === id);
+      if (at >= 0) list.splice(at, 1);
+    }
   }
 
   /**
@@ -5762,18 +8134,108 @@ export class TriggerRuntime {
   }
 
   /**
-   * Values to hand the next attempt of this visit. [gdp transferPersistentItems]
+   * What the next attempt of this visit takes from this one's middleground
+   * (keepMiddleground).
+   */
+  middlegroundCarry(): MiddlegroundCarry {
+    return { hidden: this.visual.options.hideMiddleground, id: this.visual.middleground };
+  }
+
+  /**
+   * After a reset, a checkpoint or a start position: the middleground stays
+   * shown or hidden as the last attempt left it, which neither the reset nor
+   * a checkpoint touches. Only the Options trigger writes it. A reset that
+   * has to build the layer again, because the one the last attempt left is
+   * not the one this attempt starts with, builds it shown. `carry` is
+   * middlegroundCarry() as read before the load.
+   * [gdp PlayLayer::toggleMGVisibility :87583-87591 -> GJMGLayer::
+   *  toggleVisible02 :382733-382743, from processOptionsTrigger
+   *  :429829-429831 alone; resetLevelVariables :463035-463036 and
+   *  PlayLayer::loadFromCheckpoint :105587 (the ground only);
+   *  GJBaseGameLayer::syncBGTextures :430727-430735 ->
+   *  createMiddleground :418214-418236]
+   */
+  keepMiddleground(carry: MiddlegroundCarry): void {
+    this.visual.options.hideMiddleground = carry.hidden && middlegroundLayerId(carry.id) === this.visual.middleground;
+  }
+
+  /**
+   * Whether an Options trigger has the attempt label hidden, for the next
+   * attempt of this visit to take (keepHideAttempts).
+   */
+  hideAttemptsCarry(): boolean {
+    return this.visual.options.hideAttempts;
+  }
+
+  /**
+   * After a reset, a checkpoint or a start position: the attempt label stays
+   * hidden or shown as the last attempt's Options trigger left it. The flag
+   * is the layer's, written by the trigger's key 532 alone; no reset clears
+   * it and no checkpoint holds it. `hidden` is hideAttemptsCarry() as read
+   * before the load.
+   * [gdp PlayLayer::toggleHideAttempts :87699-87726 (+11643), from
+   *  processOptionsTrigger :429844-429846 alone; PlayLayer::updateAttempts
+   *  :92488-92505 reads it at each attempt]
+   */
+  keepHideAttempts(hidden: boolean): void {
+    this.visual.options.hideAttempts = hidden;
+  }
+
+  /**
+   * What the next attempt of this visit takes from this one: the marked
+   * items' counts, the marked timer ids, and each marked timer that exists
+   * as it stands, with how it runs. A marked id with no timer hands on no
+   * timer, and the Time Event watches are not handed on.
+   * [gdp GJEffectManager::transferPersistentItems :479697-479725;
+   *  resetEffects :488233 (the watches cleared), :488255-488272 (timers in
+   *  the set at +556 left as they are, the rest erased)]
    */
   persistentCarry(): PersistentCarry {
-    for (const id of this.persistentItems.keys()) this.persistentItems.set(id, this.items.get(id) ?? 0);
-    for (const id of this.persistentTimers.keys()) this.persistentTimers.set(id, this.timers.get(id) ?? 0);
-    return { items: new Map(this.persistentItems), timers: new Map(this.persistentTimers) };
+    // Read into a map of its own: the live one may be shared with a snapshot.
+    const items = new Map<number, number>();
+    for (const id of this.persistentItems.keys()) items.set(id, this.items.get(id) ?? 0);
+    const timers = new Map<number, number>();
+    const timerRuns = new Map<number, TimerRun>();
+    for (const id of this.persistentTimers) {
+      const value = this.timers.get(id);
+      if (value === undefined) continue;
+      timers.set(id, value);
+      const run = this.timerRuns.get(id);
+      if (run) timerRuns.set(id, run);
+    }
+    return { items, timerIds: new Set(this.persistentTimers), timers, timerRuns };
+  }
+
+  /**
+   * After a checkpoint or a start position has been loaded back: the marked
+   * items and timers are not part of what was saved, so they stay as the
+   * attempt left them. `carry` is persistentCarry() as read before the load.
+   * A marked item takes its live count (none at 0); a marked timer is left
+   * as it was, running or not, and one that was not there is not brought
+   * back from the saved state; the marks themselves are the live ones.
+   * [gdp GJEffectManager::loadFromState :491308 (reset → resetEffects
+   *  :488249, :488255-488272), :491366-491369 (the saved items, then
+   *  transferPersistentItems :479697-479725), :491370-491402 (live timers
+   *  outside the set at +556 erased, saved timers copied only for ids
+   *  outside it); saveToState :491189-491268 saves neither +528 nor +556]
+   */
+  keepPersistent(carry: PersistentCarry): void {
+    this.fork();
+    for (const id of carry.timerIds) {
+      if (carry.timers.has(id)) continue;
+      this.timers.delete(id);
+      this.timerRuns.delete(id);
+    }
+    this.applyPersistentCarry(carry);
+    for (const id of carry.timerIds) if (carry.timers.has(id) && !carry.timerRuns.has(id)) this.timerRuns.delete(id);
+    // [gdp PlayLayer::resetLevel :105993, after the checkpoint is loaded]
+    this.refreshCounterLabels();
   }
 
   private applyPersistentCarry(carry: PersistentCarry): void {
     this.persistentItems = new Map(carry.items);
-    this.persistentTimers = new Map(carry.timers);
-    transferPersistent(this.items, this.timers, carry);
+    this.persistentTimers = new Set(carry.timerIds);
+    transferPersistent(this.items, this.timers, this.timerRuns, carry);
   }
 
   /**
@@ -5786,25 +8248,57 @@ export class TriggerRuntime {
   }
 
   /**
-   * positionUIObjects does once at load, and again when a UI trigger fires.
-   * [gdp :444377-444607, :467060]
+   * Whether a UI trigger has taken the object out of the level and onto the
+   * screen: it is then in no section, so no player meets it, and a collision
+   * block among them is only tested against the other UI blocks.
+   * [gdp GJBaseGameLayer::addUIObject :444336-444358 (removeObjectFromSection,
+   *  section index −1, the +1157 flag, the 1816 list at +11384);
+   *  updateCollisionBlocks :426144-426153]
+   */
+  isUIObject(objectIndex: number): boolean {
+    return this.uiAnchors.has(objectIndex);
+  }
+
+  /** Whether the level has any UI object, so collision has to check. */
+  get hasUIObjects(): boolean {
+    return this.uiAnchors.size > 0;
+  }
+
+  /**
+   * positionUIObjects, once at load, over the UI triggers in the order the
+   * level lists its objects.
+   * [gdp :444377-444607 (the walk of +552 :444437-444458), :467060]
    */
   private layoutUIObjects(): void {
-    for (const spec of this.index.byObject.values()) {
-      if (spec.id !== 3613) continue;
-      this.layoutUITrigger(spec);
+    for (const o of this.level.objects) {
+      if (o.id !== 3613) continue;
+      const spec = this.index.byObject.get(o.index);
+      if (spec) this.layoutUITrigger(spec);
     }
   }
 
-  /** Pin one UI trigger's target group about its guide. */
+  /**
+   * Pin one UI trigger's target group about its guide. A trigger whose
+   * centre group has no main object takes nothing. An object an earlier UI
+   * trigger took keeps that trigger's place. When the group has a parent,
+   * only the parent is placed, and the rest of the group goes with it by as
+   * much as it moved.
+   * [gdp positionUIObjects :444460-444479 (the guide, the parent in place of
+   *  the group), :444500 `while ( v19[1157] )`, :444571-444597 (the parent's
+   *  group); addUIObject :444336]
+   */
   private layoutUITrigger(spec: TriggerSpec): void {
     const keys = uiKeysOf(spec.props);
     if (keys.group <= 0) return;
     const guide = keys.target > 0 ? this.mainObject(this.grp(keys.target)) : -1;
-    const guideX = guide >= 0 ? this.level.objects[guide].x : 0;
-    const guideY = guide >= 0 ? this.level.objects[guide].y : 0;
-    for (const i of this.index.groups.get(keys.group) ?? []) {
-      const o = this.level.objects[i];
+    if (guide < 0) return;
+    const guideX = this.level.objects[guide].x;
+    const guideY = this.level.objects[guide].y;
+    const members = this.index.groups.get(keys.group) ?? [];
+    const parent = this.index.parents.get(keys.group);
+    const pin = (i: number, like: number): void => {
+      const o = this.level.objects[like];
+      const own = this.level.objects[i];
       this.uiAnchors.set(i, {
         objX: o.x,
         objY: o.y,
@@ -5814,8 +8308,17 @@ export class TriggerRuntime {
         yref: keys.yref,
         scaleX: keys.scaleX,
         scaleY: keys.scaleY,
+        plusX: own.x - o.x,
+        plusY: own.y - o.y,
       });
+    };
+    if (parent !== undefined) {
+      if (this.uiAnchors.has(parent)) return;
+      pin(parent, parent);
+      for (const i of members) if (!this.uiAnchors.has(i)) pin(i, parent);
+      return;
     }
+    for (const i of members) if (!this.uiAnchors.has(i)) pin(i, i);
   }
 
   /** A timer's value in seconds, 0 for one that does not exist. */
@@ -5839,6 +8342,7 @@ export class TriggerRuntime {
     if (value === 0) this.items.delete(item);
     else this.items.set(item, value);
     if (this.persistentItems.has(item)) this.persistentItems.set(item, value);
+    this.updateCounters(id, value);
     if (this.countListeners.length === 0) return;
     const up = was <= value;
     const on = this.countListeners.filter((l) => l.item === item);
@@ -5870,7 +8374,6 @@ export class TriggerRuntime {
     const tid = clampItemId(id);
     const v = Math.min(MAX_TIMER_VALUE, Math.max(-MAX_TIMER_VALUE, value));
     this.timers.set(tid, v);
-    if (this.persistentTimers.has(tid)) this.persistentTimers.set(tid, v);
   }
 
   /**
@@ -5910,6 +8413,8 @@ export class TriggerRuntime {
         multi: flag(spec, 475),
         last: 0,
         spawner: spec.index,
+        controlId: spec.controlId,
+        paused: false,
         remap: flatten(remap),
       },
     ];
@@ -5952,6 +8457,12 @@ export class TriggerRuntime {
     for (const w of this.timerWatches.slice()) {
       if (w.timer !== id) continue;
       const now = this.timers.get(id) ?? 0;
+      // A paused watch fires nothing, but still takes the timer's value as
+      // the one it last saw. [gdp updateTimers :482785, :482816-482818]
+      if (w.paused) {
+        w.last = now;
+        continue;
+      }
       const crossed = (w.last < w.target && now >= w.target && speed > 0) || (w.last > w.target && now <= w.target && speed < 0);
       if (crossed && !w.multi) (spent ??= new Set()).add(w);
       else w.last = now;
@@ -5980,8 +8491,17 @@ export class TriggerRuntime {
     const points = key(383);
     if (points !== 0) {
       this.fork();
+      this.pointsTouched = true;
       this.points += points;
     }
+  }
+
+  /**
+   * The points as a finish reads them, and whether anything touched them.
+   * [gdp PlayLayer::levelComplete :92792-92797 (+1520, +1516)]
+   */
+  pointsScore(): { points: number; touched: boolean } {
+    return { points: this.points, touched: this.pointsTouched };
   }
 
   /**
@@ -5993,7 +8513,7 @@ export class TriggerRuntime {
    *  :315158-315160 → LABEL_125 :315442-315457]
    */
   coinCollected(objectIndex: number): void {
-    const group = Math.trunc(Number(this.level.objects[objectIndex].props[51] ?? 0)) || 0;
+    const group = clampGroupId(Math.trunc(Number(this.level.objects[objectIndex].props[51] ?? 0)) || 0);
     if (group > 0) this.spawnGroup(group, objectIndex, false, 0, 0);
   }
 
@@ -6029,14 +8549,39 @@ export class TriggerRuntime {
     this.levelTime = levelTime;
     this.levelTimeStopped = false;
     // The reset puts every object that waits for an Animate trigger back to
-    // waiting, and beasts back on their default clip; the checkpoint has no
-    // animation state to give back.
+    // waiting, and beasts back on their default clip.
     // [PlayLayer::resetLevel :105839-105843 → EnhancedGameObject::resetObject
     //  :170043-170067 → waitForAnimationTrigger; AnimatedGameObject::
     //  resetObject :307238-307249]
     if (this.visual.animationStarts.size > 0) this.visual.animationStarts = new Map();
-    if (this.visual.skeletonAnims.size > 0) this.visual.skeletonAnims = new Map();
+    // Then the checkpoint plays each beast's saved clip again, from its first
+    // frame: the clip id an Animate trigger last gave it, when that is not 0.
+    // A new command number makes the draw list switch to it once more.
+    // [gdp PlayLayer::scanActiveSaveObjects :92095-92098 (type 2 with +1288:
+    //  918, 1584, 2012 :307378-307414); saveActiveSaveObjects :101645-101650
+    //  (+1292 when not 0); loadActiveSaveObjects :92166-92176 →
+    //  AnimatedGameObject::playAnimation :307660-307677, from
+    //  PlayLayer::loadFromCheckpoint :105586]
+    if (this.visual.skeletonAnims.size > 0) {
+      const replayed = new Map<number, { id: number; gen: number }>();
+      for (const [index, cmd] of this.visual.skeletonAnims) if (cmd.id !== 0) replayed.set(index, { id: cmd.id, gen: nextSkeletonGen() });
+      this.visual.skeletonAnims = replayed;
+    }
     this.pendingStarts = 0;
+    this.stopShake();
+  }
+
+  /**
+   * stopCameraShake: a reset ends the Shake trigger's shake, which a
+   * checkpoint or a start position's warm-up can bring into the new attempt.
+   * What the reset fires after it can shake again.
+   * [gdp PlayLayer::resetLevel :105953 -> GJBaseGameLayer::stopCameraShake
+   *  :430790-430797 (+1048 the time left, +1045 the frame's flag)]
+   */
+  stopShake(): void {
+    this.visual.shakeRemaining = 0;
+    this.visual.shakeStrength = 0;
+    this.visual.shakeInterval = 0;
   }
 
   /**
@@ -6062,8 +8607,11 @@ export class TriggerRuntime {
    * tick. The camera is stepped per tick instead (stepCamera).
    */
   updateVisuals(dt: number): void {
+    // Colours and pulses, then the groups' opacity, with the one delta.
+    // [gdp GJEffectManager::updateEffects :481405-481410]
+    if (this.visuals) this.colors.update(dt);
+    this.stepOpacity(dt);
     if (!this.visuals) return;
-    this.colors.update(dt);
     this.colors.process();
     // The screen effects' tweens, once a frame with the frame's delta, after
     // the colour fades as the game orders them. [gdp GJBaseGameLayer::update
@@ -6107,7 +8655,7 @@ export class TriggerRuntime {
       cam.rotation = stepCameraTween(cam.rotationTween, dt);
       if (cameraTweenDone(cam.rotationTween)) cam.rotationTween = null;
     }
-    if (cam.mgOffsetTween) {
+    if (cam.mgOffsetTween && !cam.mgOffsetTween.paused) {
       cam.mgOffsetY = stepCameraTween(cam.mgOffsetTween, dt);
       if (cameraTweenDone(cam.mgOffsetTween)) cam.mgOffsetTween = null;
     }
@@ -6154,12 +8702,15 @@ export class TriggerRuntime {
       this.timers.size === 0 &&
       this.timerWatches.length === 0 &&
       this.onDeath.length === 0 &&
+      this.collisionRegs.length === 0 &&
       this.countListeners.length === 0 &&
       this.eventListeners.length === 0 &&
+      this.stateOn.size === 0 &&
       this.touchActions.length === 0 &&
       this.points === 0 &&
       !this.levelTimeStopped &&
       this.yHistory === null &&
+      this.lastPos === null &&
       this.activeChannel === 0 &&
       this.index.channels.length <= 1
     ) {
@@ -6171,7 +8722,11 @@ export class TriggerRuntime {
     h = Math.imul(h ^ this.spawns.length, 0x01000193);
     h = Math.imul(h ^ this.onDeath.length, 0x01000193);
     h = Math.imul(h ^ this.countListeners.length, 0x01000193);
-    for (const l of this.eventListeners) h = Math.imul(h ^ l.event ^ (l.key << 7) ^ (l.group << 14), 0x01000193);
+    for (const index of this.stateOn.keys()) h = Math.imul(h ^ index ^ 0x3640, 0x01000193);
+    for (const l of this.eventListeners) {
+      h = Math.imul(h ^ l.event ^ (l.key << 7) ^ (l.group << 14), 0x01000193);
+      h = Math.imul(h ^ (l.paused ? 1 : 0) ^ (l.controlId << 1), 0x01000193);
+    }
     for (const a of this.touchActions) h = Math.imul(h ^ a.trigger ^ (a.paused ? 0x40000000 : 0), 0x01000193);
     h = Math.imul(h ^ this.points, 0x01000193);
     // Past the end the level time stands still, which an Item Compare can see.
@@ -6203,16 +8758,27 @@ export class TriggerRuntime {
       }
     }
     for (const [id, n] of this.items) h = Math.imul(h ^ id ^ (n * 16), 0x01000193);
+    // A Sequence trigger with a min interval or a reset time reads these.
+    for (const [id, t] of this.sequenceTimes) h = Math.imul(h ^ id ^ (t * 1000), 0x01000193);
     // An Item Compare reads timers and an Item Edit writes them.
     for (const [id, t] of this.timers) h = Math.imul(h ^ id ^ (t * 1000), 0x01000193);
     for (const [id, r] of this.timerRuns) h = Math.imul(h ^ id ^ (r.running ? 0x10000 : 0), 0x01000193);
-    for (const w of this.timerWatches) h = Math.imul(h ^ w.timer ^ (w.last * 1000), 0x01000193);
+    for (const w of this.timerWatches) h = Math.imul(h ^ w.timer ^ (w.last * 1000) ^ (w.paused ? 0x40000000 : 0), 0x01000193);
+    for (const r of this.onDeath) h = Math.imul(h ^ r.group ^ (r.paused ? 0x40000000 : 0) ^ (r.activate ? 0x20000000 : 0), 0x01000193);
+    // What is registered decides what a meeting or a parting does later.
+    // [gdp GJEffectManager::handleObjectCollision :482313-482351]
+    for (const r of this.collisionRegs) {
+      h = Math.imul(h ^ r.spawner ^ (r.pair << 16) ^ (r.paused ? 0x40000000 : 0) ^ (r.activate ? 0x20000000 : 0), 0x01000193);
+      h = Math.imul(h ^ r.group ^ (r.onExit ? 0x10000000 : 0), 0x01000193);
+    }
     // Follow Player Y with a delay reads player 1's y from up to two seconds
     // back, so two runs standing in the same place can still part later.
     if (this.yHistory) {
       h = Math.imul(h ^ this.yHistoryAt, 0x01000193);
       for (let i = 0; i < Y_HISTORY_SLOTS; i++) h = Math.imul(h ^ (this.yHistory[i] * 4), 0x01000193);
     }
+    // An Advanced Follow's start velocity reads its reference's last move.
+    if (this.lastPos) for (let i = 0; i < this.lastPos.length; i++) h = Math.imul(h ^ (this.lastPos[i] * 4), 0x01000193);
     // Follow Player Y's own lifts, member by member, in index order.
     if (this.followDy) {
       const dy = this.followDy;
@@ -6236,7 +8802,7 @@ export class TriggerRuntime {
     }
     // The running areas, and where they have pushed things this step.
     for (const a of this.areas) {
-      h = Math.imul(h ^ a.source ^ (a.counter << 12), 0x01000193);
+      h = Math.imul(h ^ a.source ^ (a.counter << 12) ^ (a.paused ? 0x40000000 : 0), 0x01000193);
       for (const t of a.tweens) h = Math.imul(h ^ t.key ^ (t.elapsed * 1000), 0x01000193);
     }
     for (const [i, o] of this.areaOffsets) {
@@ -6304,6 +8870,57 @@ function clampItemId(id: number): number {
   return id > MAX_ITEM_ID - 1 ? MAX_ITEM_ID : id < 0 ? 0 : id;
 }
 
+/**
+ * An Item Counter label (1615) as its object sets it up.
+ * [gdp LabelGameObject::customObjectSetup :310923-310970]
+ */
+interface LabelSpec {
+  /** Key 80, or key 390 when that is below zero: the list the label is in. */
+  key: number;
+  /** Key 466: a time counter, which reads the timer of that id. */
+  timer: boolean;
+  /** Key 389: whole seconds. */
+  secondsOnly: boolean;
+  /** Key 534, for Stop by control id. */
+  controlId: number;
+}
+
+/** C's atoi on an object's property. */
+function propInt(o: LevelObject, key: number): number {
+  const v = parseInt(o.props[key] ?? "", 10);
+  return Number.isFinite(v) ? v | 0 : 0;
+}
+
+function labelSpecs(level: Level): Map<number, LabelSpec> {
+  const out = new Map<number, LabelSpec>();
+  for (const o of level.objects) {
+    if (o.id !== 1615) continue;
+    const special = propInt(o, 390);
+    out.set(o.index, {
+      key: special < 0 ? special : propInt(o, 80),
+      timer: propInt(o, 466) !== 0,
+      secondsOnly: propInt(o, 389) !== 0,
+      controlId: propInt(o, 534),
+    });
+  }
+  return out;
+}
+
+/**
+ * A number with a comma every three digits once it is past 999 either way.
+ * [gdp GameToolbox::pointsToString :46129-46180]
+ */
+export function pointsToString(v: number): string {
+  if (v >= -999 && v <= 999) return String(v);
+  const digits = String(Math.abs(v));
+  let out = "";
+  for (let i = 0; i < digits.length; i++) {
+    if (i > 0 && (digits.length - i) % 3 === 0) out += ",";
+    out += digits[i];
+  }
+  return v < 0 ? `-${out}` : out;
+}
+
 /** C's round and lroundf: halves go away from zero. */
 function roundHalfAway(v: number): number {
   return v < 0 ? -Math.round(-v) : Math.round(v);
@@ -6358,6 +8975,13 @@ function safeRatio(now: number, prev: number): number {
 
 /** How many passes stepCommands makes before the two follows. */
 const COMMAND_PASSES = 4;
+
+/** One plain move's share of a step: see TriggerRuntime.stepCommands. */
+interface PendingMove {
+  x: number;
+  y: number;
+  done: boolean;
+}
 
 /**
  * The pass a command steps in: scales, then rotates and aims, then dynamic

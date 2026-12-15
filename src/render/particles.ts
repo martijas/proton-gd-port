@@ -27,10 +27,12 @@ import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS } from "../engine/gl/spriteBatch
 import type { AtlasSet } from "../assets/atlas";
 import type { HsvShift, Level, LevelObject } from "../level/types";
 import { OBJECT_KEY, objectFlag } from "../level/decode";
+import { colourGroups, opacityGroups } from "./colourGroups";
+import { loadAngles } from "../physics/objects";
 import { frameQuad } from "./frameQuad";
-import { objectChannels, type ViewBox } from "./drawList";
+import { isColourObject, objectChannels, type ViewBox } from "./drawList";
 import { CHANNEL, applyHsv, channelOpacityMod, colorForPulse, pulseAppliesTo, type ColorSource, type Rgb } from "./colors";
-import { effectiveZLayer, effectiveZOrder, LAYER_Z } from "../triggers/shaderState";
+import { effectiveZOrder, LAYER_Z, objectZLayer } from "../triggers/shaderState";
 import { containerZ, slotOfZ } from "./batchNodes";
 import type { BuiltInParticle, ObjectRecord } from "../assets/objectTypes";
 
@@ -44,8 +46,16 @@ const MAX_RUNS = 256;
  * to zero, so a short definition is normal rather than broken.
  */
 const MIN_FIELDS = 63;
-/** Particles alive at once across the whole level, so a busy screen stays bounded. */
-const MAX_LIVE = 3000;
+/** How many particles the field's buffer holds to begin with; it grows as they come. */
+const FIRST_ROOM = 3000;
+/**
+ * Once the systems in use add up to more particles than this, counted by
+ * what each may hold, no Custom Particles object and no Spawn Particle
+ * trigger is given another.
+ * [gdp GJBaseGameLayer::claimCustomParticle :453154-453155, :453195;
+ *  updateParticles :457013-457033 (counted again every frame)]
+ */
+export const CLAIM_LIMIT = 99999;
 /** How far outside the view an emitter still runs, in units. */
 const EMITTER_MARGIN = 240;
 /** A particle's lifetime never drops below this. [initParticle :844776-844787] */
@@ -278,6 +288,12 @@ export interface EmitterOptions {
    * out waits for it instead of starting again on its own.
    */
   animateOnTrigger?: boolean;
+  /**
+   * Key 211, Quick Start: the emitter comes on screen already running for a
+   * particle's life instead of empty.
+   * [gdp ParticleGameObject::customObjectSetup :306009-306013 (+1544)]
+   */
+  quickStart?: boolean;
 }
 
 /** An emitter's object's colours, and which of keys 146 and 147 asked for them. */
@@ -492,6 +508,48 @@ export class ParticleEmitter {
       this.synced = true;
       this.stop();
     }
+  }
+
+  /**
+   * A fresh system for the same object, as the layer's pool hands one out
+   * while this one, handed back with particles still out, waits to empty:
+   * all the object has told this one, and nothing it has out.
+   * [gdp GJBaseGameLayer::unclaimCustomParticle :416051-416055 (one with
+   *  particles out goes to the waiting list +10764, not back to the pool);
+   *  claimCustomParticle :453155-453168 (the pool's last, or a new one);
+   *  updateParticles :457035-457075 (back to the pool once empty)]
+   */
+  successor(): ParticleEmitter {
+    const next = new ParticleEmitter(this.def, this.x, this.y, 0, this.options);
+    next.seed = this.seed;
+    next.startColor.splice(0, 4, ...this.startColor);
+    next.endColor.splice(0, 4, ...this.endColor);
+    next.uniform.set(this.uniform);
+    next.node.set(this.node);
+    next.emitAngle = this.emitAngle;
+    next.scale = this.scale;
+    next.blendHeard = this.blendHeard;
+    next.blendNow = this.blendNow;
+    next.opacity = this.opacity;
+    return next;
+  }
+
+  /**
+   * Quick Start (key 211), right after the object takes its system: one that
+   * has not run yet is stepped ten times, a tenth of a particle's life each
+   * and never more than a fifth of a second, so it shows a full stream at
+   * once. One that runs out was just stopped with its clock at its duration,
+   * so only a duration of 0 or of -1 gets here, and a stopped one emits
+   * nothing.
+   * [gdp ParticleGameObject::particleWasActivated :302724-302754 (+1544,
+   *  getTimeElapsed <= 0, min(life / 10, 0.2), ten updates), called by
+   *  GameObject::setVisible :164686 after the claim]
+   */
+  prewarm(budget: number): number {
+    if (!this.options.quickStart || this.elapsed > 0) return budget;
+    const dt = Math.min(this.def.life / 10, 0.2);
+    for (let i = 0; i < 10; i++) budget = this.step(dt, budget);
+    return budget;
   }
 
   /**
@@ -1006,13 +1064,31 @@ interface Placed {
   layer: number;
   order: number;
   claimed: boolean;
+  /**
+   * A Custom Particles object's systems handed back with particles still
+   * out: no longer the object's, left where they were, stepped and drawn
+   * until they are empty. The object takes another when it is shown again.
+   * [gdp GJBaseGameLayer::unclaimCustomParticle :416039-416066 (the waiting
+   *  list +10764); updateParticles :457035-457075]
+   */
+  trails?: ParticleEmitter[];
+  /** The object's rotation X as loaded (loadAngles), which never changes. */
+  turn?: number;
   /** How many Animate triggers had reached it the last time it looked. */
   animations: number;
   /** A free or relative emitter's object scale when last seen on screen, x then y, to tell a scale trigger. */
   seenScaleX: number;
   seenScaleY: number;
-  /** A system the object's type hangs on it, with its record, or null for a Custom Particles object. */
-  builtIn: { p: BuiltInParticle; record: ObjectRecord } | null;
+  /**
+   * A system the object's type hangs on it, with its record and its pool
+   * (builtInPool), or null for a Custom Particles object.
+   */
+  builtIn: { p: BuiltInParticle; record: ObjectRecord; pool: BuiltInPool } | null;
+  /**
+   * A built-in system's object that found its pool empty as it came on
+   * screen: it goes without until it is next hidden and shown again.
+   */
+  denied?: boolean;
   /** A one-shot system a Spawn Particle trigger made: it stays where it was put and goes once it is empty. */
   spawned?: boolean;
   /**
@@ -1060,6 +1136,36 @@ export interface ParticleScene {
   objectFade?(objectIndex: number): number;
   /** A group's opacity from the Alpha triggers (TriggerRuntime.groupAlphaOf). Absent, every group's is 1. */
   groupAlphaOf?(group: number): number;
+  /**
+   * The game's Low Detail Mode (GameManager +669, "performanceMode"): the
+   * objects' own systems are never made. Absent, off.
+   * [gdp GJBaseGameLayer::createParticle :458879-458880]
+   */
+  lowDetail?: boolean;
+}
+
+/**
+ * Most systems one pool key holds: the objects that share a key share at
+ * most this many systems, made as the level loads. (10 on the low-end
+ * devices the game singles out, which a browser is not.)
+ * [gdp GJBaseGameLayer::init :462102-462105 (+10752)]
+ */
+export const BUILT_IN_POOL_MAX = 40;
+
+/** The systems one pool key has, and how many are not claimed. */
+export interface BuiltInPool {
+  readonly key: string;
+  size: number;
+  free: number;
+}
+
+/**
+ * The pool key of an object's own system: its kind, its effect file, its z
+ * and its position type, written one after the other.
+ * [gdp GJBaseGameLayer::getParticleKey :458837-458840]
+ */
+export function builtInParticleKey(p: BuiltInParticle): string {
+  return `${p.k}${p.e}.plist${p.z ?? 0}${p.pos}`;
 }
 
 /**
@@ -1083,7 +1189,8 @@ export function mainOpacityMod(object: LevelObject, channel: number, scene: Pick
   const groupAlpha = scene.groupAlphaOf;
   if (groupAlpha && object.groups.length > 0) {
     let groups = 1;
-    for (const g of object.groups) {
+    // Each group once. [gdp GameObject::addToOpacityGroup :169834-169841]
+    for (const g of opacityGroups(object)) {
       groups *= groupAlpha(g);
       if (groups <= 0) return 0;
     }
@@ -1099,8 +1206,13 @@ export function mainOpacityMod(object: LevelObject, channel: number, scene: Pick
  * them, a screen shows a handful, and an emitter that is off screen has nothing
  * worth simulating. Coming on screen is what the game calls claiming a
  * particle system, and going off hands it back, so an emitter is started
- * afresh each time. The live budget is shared, so one enormous emitter cannot
- * starve the rest.
+ * afresh each time. Nothing bounds the particles alive at once but each
+ * system's own size, and the game's limit on the systems in use: once what
+ * they may hold adds up past 99999, a Custom Particles object coming on
+ * screen gets no system (it asks again every frame) and a Spawn Particle
+ * trigger spawns nothing. An object's own system is never refused.
+ * [gdp GJBaseGameLayer::claimCustomParticle :453134-453196; claimParticle
+ *  :431656-431700 (no such test); updateParticles :457013-457033]
  *
  * Each system draws among the blocks, not over the whole level, at a z of
  * its own between the object layer's batches: a Custom Particles object's in
@@ -1116,9 +1228,11 @@ export function mainOpacityMod(object: LevelObject, channel: number, scene: Pick
  */
 export class ParticleField {
   private readonly placed: Placed[] = [];
-  private data = new Float32Array(MAX_LIVE * INSTANCE_FLOATS);
+  private data = new Float32Array(FIRST_ROOM * INSTANCE_FLOATS);
   private bytes = new Uint8Array(this.data.buffer);
   private lastCount = 0;
+  /** What the systems in use may hold between them, as the game counts it at +10744. */
+  private claimedTotal = 0;
   /**
    * The last `update`'s instances by z, as DrawList.runZ/runStart/runCount:
    * one run per z drawn at, in order, and each draw layer's first run and
@@ -1153,7 +1267,7 @@ export class ParticleField {
   constructor(
     level: Level,
     private readonly atlas: AtlasSet,
-    private readonly zLayerOf: (object: LevelObject) => number = (o) => effectiveZLayer(o.zLayer, 0),
+    private readonly zLayerOf: (object: LevelObject) => number = (o) => objectZLayer(o, 0),
     private readonly zOrderOf: (object: LevelObject) => number = (o) => effectiveZOrder(o.zOrder, 0),
   ) {
     let missing = 0;
@@ -1173,6 +1287,7 @@ export class ParticleField {
       const quad = frameQuad(found.atlas, found.frame, atlas.pxPerUnit);
       const emitter = new ParticleEmitter(def, object.x, object.y, index++, {
         animateOnTrigger: objectFlag(object, OBJECT_KEY.animateOnTrigger),
+        quickStart: objectFlag(object, OBJECT_KEY.particleQuickStart),
       });
       const z = containerZ(zLayerOf(object));
       this.placed.push({
@@ -1236,24 +1351,41 @@ export class ParticleField {
     records: (id: number) => ObjectRecord | undefined,
     effect: (name: string) => { def: ParticleDef; texture: string } | null,
     quadFor: (texture: string) => BakedQuad | null,
+    /**
+     * Objects, by index, whose system is never made: a coin the player
+     * already has. [gdp EnhancedGameObject::updateUserCoin :181643-181649]
+     */
+    without?: ReadonlySet<number>,
   ): void {
     if (this.builtInAdded) return;
     this.builtInAdded = true;
     let index = this.placed.length;
+    const pools = new Map<string, BuiltInPool>();
     for (const object of level.objects) {
       const record = records(object.id);
       const p = record?.pt;
-      // Key 135 never claims; keys 116 and 507 skip the system's create.
+      // Keys 116 and 507 skip the system's create.
       // [createAndAddParticle :167750 (+901); +900 is no effects]
       if (
         !record ||
         !p ||
-        objectFlag(object, OBJECT_KEY.hide) ||
+        without?.has(object.index) === true ||
         objectFlag(object, OBJECT_KEY.noEffects) ||
         objectFlag(object, OBJECT_KEY.noParticles)
       ) {
         continue;
       }
+      // Every object that gets this far makes one system for its key's
+      // pool, up to BUILT_IN_POOL_MAX, a hidden one (key 135) included,
+      // though it never claims one.
+      // [gdp GameObject::createAndAddParticle :167750-167763 (checks only
+      //  +901); GJBaseGameLayer::createParticle :458881-458916]
+      const key = builtInParticleKey(p);
+      let pool = pools.get(key);
+      if (!pool) pools.set(key, (pool = { key, size: 0, free: 0 }));
+      pool.size = Math.min(pool.size + 1, BUILT_IN_POOL_MAX);
+      pool.free = pool.size;
+      if (objectFlag(object, OBJECT_KEY.hide)) continue;
       const found = effect(p.e);
       if (!found) continue;
       const base = found.def;
@@ -1276,7 +1408,7 @@ export class ParticleField {
         animations: 0,
         seenScaleX: 1,
         seenScaleY: 1,
-        builtIn: { p, record },
+        builtIn: { p, record, pool },
       });
     }
     this.placed.sort(byPlace);
@@ -1364,6 +1496,10 @@ export class ParticleField {
       this.spawnDefs.set(r.object.index, found);
     }
     if (!found) return;
+    // [gdp GJBaseGameLayer::claimCustomParticle :453154-453155 (none past
+    //  the limit), :453195 (its size counted)]
+    if (this.claimedTotal > CLAIM_LIMIT) return;
+    this.claimedTotal += found.def.maxParticles;
     const emitter = new ParticleEmitter(found.def, r.x, r.y, 0x10000 + this.spawnSeed++);
     const colours = objectColours(r.object, scene.colors);
     if (colours) emitter.objectBlend(colours.blending);
@@ -1396,12 +1532,46 @@ export class ParticleField {
     return this.lastCount;
   }
 
+  /** What the systems in use may hold between them, after the last `update`. */
+  get claimedParticles(): number {
+    return this.claimedTotal;
+  }
+
+  /** Whether a Custom Particles object has a system now, by object index. */
+  hasSystem(object: number): boolean {
+    return this.placed.some((e) => e.object.index === object && !e.builtIn && e.claimed);
+  }
+
+  /** Whether an object's own (built-in) system is claimed now, by object index. */
+  hasBuiltInSystem(object: number): boolean {
+    return this.placed.some((e) => e.object.index === object && e.builtIn !== null && e.claimed);
+  }
+
+  /** The pool an object's own system draws from, by object index, or null. */
+  builtInPoolOf(object: number): Readonly<BuiltInPool> | null {
+    return this.placed.find((e) => e.object.index === object && e.builtIn !== null)?.builtIn?.pool ?? null;
+  }
+
+  /** Makes room in the buffer for `count` particles, keeping what is baked. */
+  private room(count: number): void {
+    if (count * INSTANCE_FLOATS <= this.data.length) return;
+    let size = this.data.length * 2;
+    while (size < count * INSTANCE_FLOATS) size *= 2;
+    const grown = new Float32Array(size);
+    grown.set(this.data);
+    this.data = grown;
+    this.bytes = new Uint8Array(grown.buffer);
+  }
+
   reset(): void {
     this.lastTime = 0;
     for (const e of this.placed) {
       e.emitter.reset();
       e.claimed = false;
+      e.denied = false;
+      e.trails = undefined;
       e.animations = 0;
+      if (e.builtIn) e.builtIn.pool.free = e.builtIn.pool.size;
     }
     this.pending = [];
     if (this.spawned.length > 0) {
@@ -1412,7 +1582,8 @@ export class ParticleField {
 
   /** Steps the emitters the camera can see and bakes them into one buffer, in z order. */
   update(dt: number, view: ViewBox, scene: ParticleScene): { data: Float32Array; count: number } {
-    let budget = MAX_LIVE;
+    // Nothing is shared between the systems: each emits up to its own size.
+    const budget = Infinity;
     let at = 0;
     this.layerRunFirst.fill(0);
     this.layerRuns.fill(0);
@@ -1433,6 +1604,14 @@ export class ParticleField {
       for (const e of this.placed) e.animations = scene.animationsOf(e.object.index);
     }
     this.lastTime = scene.levelTime;
+    // The systems in use, counted afresh every frame by what each may hold.
+    // [gdp GJBaseGameLayer::updateParticles :457013-457033 (+10744 zeroed,
+    //  then vfunc 740 of every system in the array at +10800, which holds
+    //  an object's own claimed system as well: claimParticle :431697)]
+    let claimedTotal = 0;
+    for (const e of this.placed) claimedTotal += ((e.claimed ? 1 : 0) + (e.trails?.length ?? 0)) * e.emitter.def.maxParticles;
+    for (const e of this.spawned) if (!e.effect) claimedTotal += e.emitter.def.maxParticles;
+    this.claimedTotal = claimedTotal;
     if (this.pending.length > 0) {
       for (const r of this.pending) this.startSpawned(r, scene);
       this.pending = [];
@@ -1443,56 +1622,109 @@ export class ParticleField {
       const emitter = e.emitter;
       if (e.spawned) {
         if (!e.effect) customOpacity(e.object, emitter, scene);
-        budget = emitter.step(dt, budget);
+        emitter.step(dt, budget);
         if (!emitter.running && emitter.count === 0) {
           spent = true;
           continue;
         }
-        if (at + emitter.count > MAX_LIVE) break;
+        this.room(at + emitter.count);
         const from = at;
         at = emitter.bake(this.data, this.bytes, at, e.quad);
         if (at > from) this.counted(e, from, at);
         continue;
       }
+      // The systems it handed back finish where they were left.
+      if (e.trails) {
+        for (const trail of e.trails) {
+          trail.step(dt, budget);
+          if (trail.count === 0) continue;
+          this.room(at + trail.count);
+          const from = at;
+          at = trail.bake(this.data, this.bytes, at, e.quad);
+          if (at > from) this.counted(e, from, at);
+        }
+        if (e.trails.some((t) => t.count === 0)) {
+          e.trails = e.trails.filter((t) => t.count > 0);
+          if (e.trails.length === 0) e.trails = undefined;
+        }
+      }
       const scale = this.follow(e, scene);
-      // Switched off by a group toggle: the object is not shown and hands its
-      // system back. Off screen, the game lets particles already out finish
-      // (stop emitting, keep stepping); only a toggle clears them.
-      // [GJBaseGameLayer::preUpdateVisibility :452902; GameObject::setVisible
-      //  :164674-164690 unclaims on hide]
+      // Hidden — switched off by a group toggle, or off screen — the object
+      // hands its system back. A built-in system (a portal's, a pad's, an
+      // orb's) goes back to the layer's pool, hidden and taken off its parent
+      // at once: its particles are gone that frame, and the object starts an
+      // empty one when it is shown again. A Custom Particles object's system
+      // is handed back at once too, but stopped and still shown and updated:
+      // nothing new comes out and the particles already out finish where the
+      // system was left. The object no longer has it, and while it has
+      // particles out the pool does not either, so when the object is shown
+      // again it claims another, empty, with its restart clock started again.
+      // [gdp GameObject::setVisible :164674-164677 (hide → vfunc 696, before
+      //  +660 is read, so its stopSystem :164688 is not reached);
+      //  GameObject::unclaimParticle :164724-164738; GJBaseGameLayer::
+      //  unclaimParticle :431743-431746 (back in the pool, setVisible(0),
+      //  removeFromParent); GameObject::deactivateObject :164776-164794;
+      //  preUpdateVisibility :452902. Custom: ParticleGameObject::
+      //  unclaimParticle :302840-302857 → GJBaseGameLayer::
+      //  unclaimCustomParticle :416039-416068 (the waiting list +10764 while
+      //  particles are out, stopSystem, +593 so it stays scheduled; no
+      //  setVisible(0)); updateParticles :457035-457075;
+      //  ParticleGameObject::deactivateObject :302695-302708 (+1548 = -1);
+      //  claimParticle :306373-306379; claimCustomParticle :453165-453190
+      //  (resetSystem)]
       const off = scene.objectDisabled ? scene.objectDisabled(e.object.index) : false;
       const offScreen = emitter.x < x0 || emitter.x > x1 || emitter.y < y0 || emitter.y > y1;
-      if (off) {
+      // In Low Detail Mode the objects' own systems were never made.
+      // [gdp GJBaseGameLayer::createParticle :458879-458880]
+      if ((off || offScreen || scene.lowDetail === true) && e.builtIn) {
+        e.denied = false;
         if (e.claimed) {
           emitter.reset();
           e.claimed = false;
+          // Back in its key's pool. [gdp GJBaseGameLayer::unclaimParticle
+          //  :431737-431741]
+          e.builtIn.pool.free++;
         }
         continue;
       }
-      if (offScreen) {
+      if (off || offScreen) {
         if (e.claimed) {
-          // Stop new particles; the ones out finish where they are.
+          e.claimed = false;
+          // Stop new particles; the ones out finish where they are, in a
+          // system the object no longer has.
           emitter.setEmitting(false);
-          budget = emitter.step(dt, budget);
-          if (emitter.count === 0) {
-            e.claimed = false;
-            continue;
+          emitter.step(dt, budget);
+          if (emitter.count > 0) {
+            this.room(at + emitter.count);
+            const from = at;
+            at = emitter.bake(this.data, this.bytes, at, e.quad);
+            if (at > from) this.counted(e, from, at);
+            (e.trails ??= []).push(emitter);
+            e.emitter = emitter.successor();
           }
-          if (at + emitter.count > MAX_LIVE) break;
-          const from = at;
-          at = emitter.bake(this.data, this.bytes, at, e.quad);
-          if (at > from) this.counted(e, from, at);
         }
         continue;
       }
       // A built-in system takes its object's colour as the game sets it when
       // the object claims one, and again each frame the object is coloured.
       if (e.builtIn) {
-        if (scene.colors) builtInColours(e.emitter, e.object, e.builtIn.p, e.builtIn.record, scene.colors);
         if (!e.claimed) {
+          // An object takes a system from its key's pool as it is shown; an
+          // empty pool leaves it without one until it is shown again.
+          // [gdp GameObject::claimParticle :169109-169112 (by the key at
+          //  +664); GJBaseGameLayer::claimParticle :431671-431672 (none
+          //  free: 0); setVisible :164667-164690]
+          if (e.denied) continue;
+          const pool = e.builtIn.pool;
+          if (pool.free <= 0) {
+            e.denied = true;
+            continue;
+          }
+          pool.free--;
           emitter.claim(null);
           e.claimed = true;
         }
+        if (scene.colors) builtInColours(e.emitter, e.object, e.builtIn.p, e.builtIn.record, scene.colors);
         // The object's opacity, set on it every frame it is shown, starts and
         // stops its system; the particles out keep their own colours and
         // finish. At opacity 0 the system's node is not drawn (setVisible on
@@ -1503,9 +1735,9 @@ export class ParticleField {
         //  updateParticleOpacity :165124-165150; setVisible :164681]
         const opacity = builtInOpacity(e.object, e.builtIn.record, scene);
         emitter.setEmitting(opacity > PARTICLE_OPACITY_CUTOFF);
-        budget = emitter.step(dt, budget);
+        emitter.step(dt, budget);
         if (opacity === 0) continue;
-        if (at + emitter.count > MAX_LIVE) break;
+        this.room(at + emitter.count);
         const from = at;
         at = emitter.bake(this.data, this.bytes, at, e.quad);
         if (at > from) this.counted(e, from, at);
@@ -1517,8 +1749,15 @@ export class ParticleField {
       const colours = objectColours(e.object, scene.colors);
       if (colours) emitter.objectBlend(colours.blending);
       if (!e.claimed) {
+        // Past the limit it gets no system, and asks again next frame.
+        // [gdp GJBaseGameLayer::claimCustomParticle :453154-453155, :453195]
+        if (this.claimedTotal > CLAIM_LIMIT) continue;
+        this.claimedTotal += emitter.def.maxParticles;
         emitter.claim(colours);
         e.claimed = true;
+        // Quick Start. [gdp ParticleGameObject::particleWasActivated
+        //  :302724-302754]
+        emitter.prewarm(budget);
         e.seenScaleX = scale[0];
         e.seenScaleY = scale[1];
       } else {
@@ -1543,8 +1782,8 @@ export class ParticleField {
       customOpacity(e.object, emitter, scene);
       // A frozen frame does not run the object's synced animation either.
       if (dt > 0) emitter.sync(scene.levelTime);
-      budget = emitter.step(dt, budget);
-      if (at + emitter.count > MAX_LIVE) break;
+      emitter.step(dt, budget);
+      this.room(at + emitter.count);
       const from = at;
       at = emitter.bake(this.data, this.bytes, at, e.quad);
       if (at > from) this.counted(e, from, at);
@@ -1577,8 +1816,13 @@ export class ParticleField {
 
   /**
    * Puts an emitter where its object is now, turned and scaled as it is:
-   * its own key 6, scales and flips, carried by its groups. Returns the
-   * object's signed scale, x and y.
+   * the rotation it was loaded with, scales and flips, carried by its
+   * groups. Returns the object's signed scale, x and y. The turn is the
+   * object's rotation X: key 6, or key 131 on a warped object.
+   * [gdp ParticleGameObject::setRotationX/Y :306430-306469 and
+   *  applyParticleSettings :306228-306238 (updateParticleAngle with vfunc
+   *  176, getRotation :786417-786420, the X rotation); GameObject::
+   *  objectFromVector :184229-184235 (keys 131 and 132)]
    */
   private follow(e: Placed, scene: ParticleScene): [number, number] {
     const o = e.object;
@@ -1586,7 +1830,7 @@ export class ParticleField {
     const moved = scene.objectTransform ? scene.objectTransform(o.index, m) : false;
     const x = moved ? m[0] * o.x + m[2] * o.y + m[4] : o.x;
     const y = moved ? m[1] * o.x + m[3] * o.y + m[5] : o.y;
-    const rotation = o.rotation + (moved ? m[6] : 0);
+    const rotation = (e.turn ??= loadAngles(o).x) + (moved ? m[6] : 0);
     const sx = (o.flipX ? -1 : 1) * o.scaleX * (moved ? m[7] : 1);
     const sy = (o.flipY ? -1 : 1) * o.scaleY * (moved ? m[8] : 1);
     const b = e.builtIn?.p;
@@ -1674,7 +1918,9 @@ function builtInColours(emitter: ParticleEmitter, object: LevelObject, p: BuiltI
   const channels = objectChannels(object, record);
   const mainChannel = channels.base;
   const detailChannel = object.detailColor !== null || record.dc !== undefined || object.legacyColor !== null ? channels.detail : undefined;
-  const main = objectColour(object, colors, mainChannel, object.baseHsv, true);
+  // A colour object's main colour is the detail one to a pulse.
+  // [gdp GameObject::colorForMode :173051-173063; isColorObject :172527-172536]
+  const main = objectColour(object, colors, mainChannel, object.baseHsv, !isColourObject(object, record));
   const detail = detailChannel !== undefined ? objectColour(object, colors, detailChannel, object.detailHsv, false) : main;
   const rgb = (c: Rgb, a: number): number[] => [c.r / 255, c.g / 255, c.b / 255, a];
   if (object.id === 1583 || object.id === 1586) {
@@ -1691,9 +1937,14 @@ function builtInColours(emitter: ParticleEmitter, object: LevelObject, p: BuiltI
  * The colours an emitter takes from its object: key 146 makes them its start
  * and end colours, key 147 the ramp a uniform-colour definition shares (146
  * first). The main colour is the object's base channel, the detail colour its
- * detail channel or, with none named, the main one; each as the object wears
- * it, see objectColour. [ParticleGameObject::customObjectSetup :306001-306008
- * (146 → +669, 147 → +1536); applyParticleSettings :306240-306299]
+ * detail channel or, with none named, white: 2065 always has a colour sprite
+ * and its default detail channel is 1011. Each as the object wears it, see
+ * objectColour. [gdp ParticleGameObject::customObjectSetup :306001-306008
+ * (146 → +669, 147 → +1536); applyParticleSettings :306240-306299 (the
+ * second colour is the colour sprite's, +748, whenever there is one);
+ * GameObject::setupCustomSprites :610247-610249
+ * (setDefaultSecondaryColorMode(1011) for 2065); setDefaultSecondaryColorMode
+ * :171294-171309]
  */
 function objectColours(object: LevelObject, colors: ColorSource | null): ObjectColours | null {
   const useForRamp = objectFlag(object, OBJECT_KEY.particleUsesObjectColour);
@@ -1701,8 +1952,7 @@ function objectColours(object: LevelObject, colors: ColorSource | null): ObjectC
   if (!colors || (!useForRamp && !useForUniform)) return null;
   const base = object.baseColor ?? CHANNEL.OBJECT;
   const main = objectColour(object, colors, base, object.baseHsv, true);
-  const detail =
-    object.detailColor !== null ? objectColour(object, colors, object.detailColor, object.detailHsv, false) : main;
+  const detail = objectColour(object, colors, object.detailColor ?? CHANNEL.WHITE, object.detailHsv, false);
   // Either half blending blends the object (+960: the main half's flag, else
   // the detail half's). P1, P2 and the light background always blend.
   // [addMainSpriteToParent :169317-169322; shouldBlendColor :166462-166495]
@@ -1728,7 +1978,9 @@ function objectColour(
 ): Rgb {
   let rgb: Rgb = colors.get(channel);
   if (colors.pulsesForGroup) {
-    for (const g of object.groups) {
+    // In ascending group id, each once. [gdp PlayLayer::optimizeColorGroups
+    //  :96556-96595; GameObject::addToColorGroup :169721-169745]
+    for (const g of colourGroups(object)) {
       const pulses = colors.pulsesForGroup(g);
       if (!pulses) continue;
       for (const p of pulses) {

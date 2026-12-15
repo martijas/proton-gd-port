@@ -54,11 +54,18 @@ export function faceWidgets(level: Pick<OnlineLevel, "face" | "featured" | "epic
   return out;
 }
 
-/** The song's name as a row prints it: an official track by title, a custom one by its own. */
+/**
+ * The song's name as a row prints it: an official track by title, a custom one by its own,
+ * and "Unknown" when there is no title or no song info.
+ * [gdp GJGameLevel::getSongName :270058-270090; LevelTools::getAudioTitle :120541-120677]
+ */
 export function songLine(level: OnlineLevel, officialTitle: (index: number) => string | undefined): string {
   const s = level.song;
-  if (s.kind === "official") return officialTitle(s.index) ?? "Stereo Madness";
-  return s.name;
+  if (s.kind === "official") {
+    if (s.index === -1) return "Practice: Stay Inside Me";
+    return officialTitle(s.index) ?? "Unknown";
+  }
+  return s.unknown ? "Unknown" : s.name;
 }
 
 /** "%i/%i" orbs collected of the level's total, or the total alone. [2209 GameStatsManager::orbInfoForLevel] */

@@ -132,7 +132,7 @@ test("an On Death group cannot end the level: the player is already dead", () =>
   // An On Death trigger arms group 4, which holds a spawn-only End trigger; a
   // spike kills the player. [activatePlatformerEndTrigger :93041 (+1968)]
   const level = emptyLevel([
-    { id: 1812, x: 30, y: 45, props: { 51: "4" } },
+    { id: 1812, x: 30, y: 45, props: { 51: "4", 56: "1" } },
     { id: 3600, x: 500, y: 45, props: { 62: "1" } },
     { id: 8, x: 200, y: 45 },
   ]);

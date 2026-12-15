@@ -8,6 +8,34 @@
 import type { SceneryFile, SceneryImage } from "./miscTypes";
 import { assetUrl, fetchAsset } from "./paths";
 
+/**
+ * The background a level's or a Change Background trigger's id shows: 0 or
+ * less is the first, 59 or more the last, so two ids with one answer are the
+ * same art. [gdp GameManager::loadBackgroundAsync :111662-111671;
+ *  getBGTexture :112216-112225; GJBaseGameLayer::createBackground
+ *  :418077-418078]
+ */
+export function backgroundArtId(id: number): number {
+  return id > 0 ? Math.min(Math.trunc(id), 59) : 1;
+}
+
+/**
+ * The ground an id shows: 0 or less is the first, 22 or more the last.
+ * [gdp GameManager::loadGroundAsync :112046-112055]
+ */
+export function groundArtId(id: number): number {
+  return id > 0 ? Math.min(Math.trunc(id), 22) : 1;
+}
+
+/**
+ * The middleground an id shows: 0 or less is none, 3 or more the third.
+ * [gdp GJBaseGameLayer::createMiddleground :418223-418236;
+ *  GameManager::getMGTexture :112251-112260]
+ */
+export function middlegroundArtId(id: number): number {
+  return id > 0 ? Math.min(Math.trunc(id), 3) : 0;
+}
+
 export class Scenery {
   private readonly images = new Map<string, Promise<HTMLImageElement>>();
 
@@ -23,15 +51,16 @@ export class Scenery {
 
   /** Level headers are 1-based and write 0 for "the default", which is the first one. */
   background(id: number): SceneryImage | undefined {
-    return this.file.backgrounds[id || 1] ?? this.file.backgrounds[1];
+    return this.file.backgrounds[backgroundArtId(id)] ?? this.file.backgrounds[1];
   }
 
   ground(id: number): { base: SceneryImage; detail?: SceneryImage } | undefined {
-    return this.file.grounds[id || 1] ?? this.file.grounds[1];
+    return this.file.grounds[groundArtId(id)] ?? this.file.grounds[1];
   }
 
   foreground(id: number): { base: SceneryImage; detail?: SceneryImage } | undefined {
-    return this.file.foregrounds[id];
+    // [gdp GJBaseGameLayer::createMiddleground :418226-418227]
+    return this.file.foregrounds[middlegroundArtId(id)];
   }
 
   image(entry: SceneryImage): Promise<HTMLImageElement> {

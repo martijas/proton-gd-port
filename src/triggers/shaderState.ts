@@ -107,6 +107,27 @@ export function effectiveZLayer(custom: number | null, fallback: number | undefi
 }
 
 /**
+ * The objects whose layer is locked (+968): every portal and speed portal.
+ * A key 24 on one is dropped as it is read, so it keeps its own layer.
+ * [gdp GameObject::setCustomZLayer :168995-169000; customSetup +968 = 1 at
+ *  :177386-180442, +972 zeroed :181240-181241]
+ */
+export const Z_LAYER_LOCKED_IDS: ReadonlySet<number> = new Set([
+  10, 11, 12, 13, 45, 46, 47, 99, 101, 111, 200, 201, 202, 203, 286, 287, 660, 745, 747, 749, 1331, 1334, 1933, 2064,
+  2902, 2926,
+]);
+
+/**
+ * A level object's layer: key 24 unless its layer is locked, else the
+ * object's own default.
+ * [gdp GameObject::setCustomZLayer :168995-169000 (from objectFromVector
+ *  :184001); getObjectZLayer :169016-169023]
+ */
+export function objectZLayer(object: { id: number; zLayer: number | null }, fallback: number | undefined): number {
+  return effectiveZLayer(Z_LAYER_LOCKED_IDS.has(object.id) ? null : object.zLayer, fallback);
+}
+
+/**
  * An object's z order inside its layer, by the same rule: key 25 when the
  * level set one, the object's own default when it did not or set zero.
  * [GameObject::getObjectZOrder :169248-169255; key 25 read into +976 by
@@ -290,6 +311,15 @@ export interface ShaderSettings {
   motionRelative: boolean;
   motionTargetX: number;
   motionTargetY: number;
+  /**
+   * How slowly each axis's blur follows its target's speed (key 191): above
+   * 1 the speed closes a share of the gap each frame, else it is the
+   * target's speed as it stands.
+   * [gdp ShaderLayer::triggerMotionBlurX :661137, triggerMotionBlurY :661180;
+   *  updateMotionBlurSpeedX/Y :658670-658716]
+   */
+  motionEaseX: number;
+  motionEaseY: number;
   bulgeRelative: boolean;
   bulgeTarget: number;
   pinchFollowX: boolean;
@@ -361,6 +391,8 @@ function defaultSettings(): ShaderSettings {
     motionRelative: false,
     motionTargetX: 0,
     motionTargetY: 0,
+    motionEaseX: 0,
+    motionEaseY: 0,
     bulgeRelative: false,
     bulgeTarget: 0,
     pinchFollowX: false,
@@ -708,8 +740,16 @@ export function applyShaderTrigger(st: ShaderState, spec: TriggerSpec): void {
         s.blurOnlyEmpty = on(spec, 515);
         s.motionDual = on(spec, 194);
         s.motionRelative = on(spec, 514);
-        if (axis === 188) s.motionTargetX = shaderTargetOf(spec);
-        else s.motionTargetY = shaderTargetOf(spec);
+        // Each axis keeps its own target and its own follow easing.
+        // [gdp ShaderLayer::triggerMotionBlurX :661136-661137,
+        //  triggerMotionBlurY :661179-661180]
+        if (axis === 188) {
+          s.motionTargetX = shaderTargetOf(spec);
+          s.motionEaseX = f(191);
+        } else {
+          s.motionTargetY = shaderTargetOf(spec);
+          s.motionEaseY = f(191);
+        }
       }
       return;
     case 2916:

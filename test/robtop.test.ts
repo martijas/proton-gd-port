@@ -30,7 +30,7 @@ test("requests carry the 2.2 client's form", () => {
 });
 
 test("a level list reply becomes levels with authors, songs and the page", () => {
-  const level = "1:128:2:1st level:3:SGVsbG8=:5:3:6:16:9:10:10:500:12:0:14:20:15:2:17:0:18:2:25:0:35:467339:37:1:38:1:42:1:45:30";
+  const level = "1:128:2:1st level:3:SGVsbG8=:5:3:6:16:8:10:9:10:10:500:12:0:14:20:15:2:17:0:18:2:25:0:35:467339:37:1:38:1:42:1:45:30";
   const reply = `${level}#16:RobTop:71#1~|~467339~|~2~|~At the Speed of Light~|~4~|~Dimrain47~|~10~|~http%3A%2F%2Faudio.ngfiles.com%2F467000%2F467339_At_the_Speed_of_Light.mp3#9999:0:10`;
   const page = parseLevelPage(reply, 0);
   assert.equal(page.total, 9999);

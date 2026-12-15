@@ -10,7 +10,7 @@
 //  setupProgressBars, addProgressBar; InfoLayer::init, setupCommentsBrowser]
 
 import type { Game } from "../../../game/game";
-import { downloadLevel, lengthName, levelComments, LIST_TYPE, OnlineError, type CommentPage, type Downloaded, type LevelComment, type OnlineLevel } from "../../../online/api";
+import { downloadLevel, lengthName, levelComments, LIST_TYPE, OnlineError, progressKey, type CommentPage, type Downloaded, type LevelComment, type OnlineLevel } from "../../../online/api";
 import { OFFLINE } from "../../../online/robtop";
 import { FRAMES } from "../../art";
 import { corners, gradient, label, listRowTint, NO_ART, popup, shade, sizeOf, spriteButton, TRANSPARENT, type ArtLookup } from "../../chrome";
@@ -38,7 +38,30 @@ import {
   TABLE_FILL,
 } from "./common";
 import { showInfo } from "./popups";
+import { runTime } from "../play";
+import { pointsToString } from "../../../triggers/runtime";
+import type { LevelProgress } from "../../../save/schema";
 import { LevelBrowserScreen } from "./browser";
+
+/**
+ * A platformer's bests on its level page, in place of the bars: "Best Time:"
+ * in the pause menu's time format at (W/2, 145), or "No Best Time" 10 lower
+ * when none is kept, and "Best Points:" 28 under it when they are not 0, each
+ * goldFont fitted to 200 at 0.6.
+ * [gdp LevelInfoLayer::setupPlatformerStats :246827-246896]
+ */
+export function platformerStats(art: ArtLookup, progress: Pick<LevelProgress, "bestTime" | "bestPoints">, cx: number): Widget[] {
+  const time = progress.bestTime ?? 0;
+  const text = time > 0 ? `Best Time: ${runTime(time)}` : "No Best Time";
+  const y = time > 0 ? 145 : 135;
+  const out: Widget[] = [label(art, text, cx, y, { font: "goldFont", scale: art.fit?.("goldFont", text, 200, 0.6) ?? 0.6 })];
+  const points = progress.bestPoints ?? 0;
+  if (points !== 0) {
+    const line = `Best Points: ${pointsToString(points)}`;
+    out.push(label(art, line, cx, y - 28, { font: "goldFont", scale: art.fit?.("goldFont", line, 200, 0.6) ?? 0.6 }));
+  }
+  return out;
+}
 
 export type LevelTarget =
   /** A level already described by a list. */
@@ -215,7 +238,7 @@ export class OnlineLevelScreen implements Screen {
   private stats(level: OnlineLevel, cx: number, cy: number): Widget[] {
     const art = this.art;
     const out: Widget[] = [];
-    const progress = this.game.save.onlineLevel(level.id);
+    const progress = this.game.save.onlineLevel(progressKey(level));
     const stars = level.stars > 0;
     const rows = statRows(cx, cy, stars);
     const fx = cx - 100;
@@ -338,7 +361,10 @@ export class OnlineLevelScreen implements Screen {
    */
   private bars(level: OnlineLevel, cx: number): Widget[] {
     const art = this.art;
-    const progress = this.game.save.onlineLevel(level.id);
+    const progress = this.game.save.onlineLevel(progressKey(level));
+    // A platformer shows its best time and points instead.
+    // [gdp LevelInfoLayer::init :249498-249501]
+    if (level.length === 5) return platformerStats(art, progress, cx);
     const out: Widget[] = [];
     const rows = [
       { y: 136, title: "Normal Mode", value: progress.best, fill: BAR_NORMAL },
@@ -414,7 +440,7 @@ export class OnlineLevelScreen implements Screen {
 
   /** The level's numbers: id, version, objects, and your play. [2209 LevelInfoLayer::onLevelInfo] */
   private levelInfoText(level: OnlineLevel): string {
-    const p = this.game.save.onlineLevel(level.id);
+    const p = this.game.save.onlineLevel(progressKey(level));
     const lines = [
       `ID: <cy>${level.id}</c>`,
       `Version: <cy>${level.version}</c>`,

@@ -18,13 +18,17 @@ import {
   F_DASH_STOP_SLIDE,
   F_EXTENDED,
   F_EXTRA_STICKY,
+  F_GRIP_SLOPE,
   F_FLIP_Y,
   F_FREE_MODE,
   F_MULTI,
   F_NON_STICK,
+  F_NO_CARRY,
+  F_SCALE_STICK,
   F_NO_SNAP,
   F_REVERSE,
   F_SHARED,
+  F_SINGLE,
   F_SOLID_ABOVE,
   F_UPHILL,
   FORCE_RANGE,
@@ -65,6 +69,7 @@ import {
   S_TRI,
   ST_ACT_P1,
   ST_ACT_P2,
+  ST_SPENT,
   ST_DESTROYED,
   ST_TOUCH_P1,
   ST_TOUCH_P2,
@@ -80,6 +85,7 @@ import {
   FORCE_DEG,
   FRAME_DT,
   GAME_GROUND_Y,
+  LEVEL_END_PADDING,
   LETTER_BLOCK_PASSES,
   maxGameplayYFor,
   MIN_GAMEPLAY_X,
@@ -104,6 +110,7 @@ import {
   SQUEEZE_WALL_MARGIN,
   TICKS_PER_SECOND,
   usesYSections,
+  SLOPE_PLATFORMER_ICE_ANGLE,
 } from "./constants";
 import {
   circleHitsCircle,
@@ -123,7 +130,7 @@ import { TimeTable } from "./timeTable";
 import { MovedGrid } from "./movedGrid";
 import { buildTriggerIndex, type TriggerIndex } from "../triggers/spec";
 import { cameraTweenDone, stepCameraTween, type CameraTween } from "../triggers/easing";
-import { Camera, groundLayers } from "../render/camera";
+import { Camera, groundLayers, LEVEL_END_MARGIN, levelEndStop } from "../render/camera";
 import { designSize } from "../ui/viewport";
 import {
   EVENT_CHECKPOINT,
@@ -163,8 +170,11 @@ import {
   type LevelEnd,
   type TriggerSnapshot,
 } from "../triggers/runtime";
-import { NO_INPUT, STREAK_ON, STREAK_SOFT_OFF, TICK_DT, type ObjectTable, type PlayerInput, type PlayerState, type Rect, type Sim, type SimCheats, type SimEvent, type SimOptions, type SimSnapshot, type SimWave, type StartState, type WaveCause, type WorldShape } from "./types";
+import { NO_INPUT, STREAK_OFF, STREAK_ON, STREAK_SOFT_OFF, TICK_DT, type ObjectTable, type PlayerInput, type PlayerState, type Rect, type Sim, type SimCheats, type SimEvent, type SimOptions, type SimScreenEffect, type SimSnapshot, type SimWave, type StartState, type WaveCause, type WorldShape } from "./types";
 import { START_POS_ID, TOGGLE_BLOCK_ID } from "./objectData";
+
+/** The mirror flip's tween, 0.4 s, in steps. [gdp GJBaseGameLayer::toggleFlipped :449157] */
+export const MIRROR_FLIP_TICKS = 96;
 
 /** teleportPlayer's target for a 747: its own exit, key 54 over it. */
 const LINKED_EXIT = -2;
@@ -177,10 +187,14 @@ const LINKED_EXIT = -2;
  *  (135); EffectGameObject::customObjectSetup :298744-298747 (440)]
  */
 const EFFECT_NONE = 1;
+/** The Teleport trigger. */
+const TELEPORT_TRIGGER_ID = 3022;
 const EFFECT_HIDDEN = 2;
 const EFFECT_OWN_PARTICLE = 4;
 /** The small coin, whose pickup effect has no circle. [GameObject::spawnDefaultPickupParticle :622151-622155] */
 const SMALL_COIN_ID = 1614;
+/** Half a player's hidden collision block before the vehicle size: object 1816's 30 × 30. */
+const PLAYER_BLOCK_HALF = 15;
 /** The exits and portals a teleport faces out of at 180 rather than 90. [gd-ida-decomp.cpp:462388-462416] */
 const TELEPORT_EXIT_FACING_IDS: ReadonlySet<number> = new Set([38, 747, 749, 2064, 2902]);
 /**
@@ -255,6 +269,10 @@ const GROUND_OUT_DUAL = 0.3;
  * copied before it is written.
  */
 type MotionLog = Float64Array;
+/** Numbers an object in the motion log: see SimImpl.motion. */
+const MOTION_STRIDE = 5;
+
+const NO_TOUCHES: readonly number[] = Object.freeze([]);
 
 interface SnapData {
   p1: Player;
@@ -265,11 +283,14 @@ interface SnapData {
   ground: GroundState;
   camera: Camera;
   dual: boolean;
+  mirrorFlipTicks: number;
   modePortal: number | null;
   dualPortal: number | null;
   corridorFree: boolean;
   corridorNoSnap: boolean;
   objState: Uint8Array;
+  /** The pairs whose touch bit is set in objState. */
+  touched: readonly number[];
   motion: MotionLog;
   motionLen: number;
   motionTick: number;
@@ -279,6 +300,7 @@ interface SnapData {
   lastPlayerY: number;
   end: LevelEnd | null;
   endFlight: EndFlight | null;
+  endPortal: { x: number; y: number } | null;
   /**
    * A platformer checkpoint object's (+340 on player 1's saved state): player
    * 1 was put at the respawn point, and a respawn from it lets go of player
@@ -290,22 +312,62 @@ interface SnapData {
 }
 
 /**
- * One-second flight an End trigger (without key 487) runs before levelComplete.
- * [gdp playPlatformerEndAnimationToPos :92922-93030]
+ * The one-second flight before levelComplete: an End trigger's (without key
+ * 487), or a classic level's into its end portal. Each player flies a cubic
+ * bezier from where it was locked, whose first control point is that place
+ * and whose second is `mid`, eased in at `moveEase`, and turns a full circle
+ * eased in at `spinEase`.
+ * [gdp playPlatformerEndAnimationToPos :92922-93030;
+ *  PlayLayer::playEndAnimationToPos :89666-89774]
  */
 interface EndFlight {
   p1FromX: number;
   p1FromY: number;
   p2FromX: number;
   p2FromY: number;
+  /** The bezier's second control point, for each player. */
+  p1MidX: number;
+  p1MidY: number;
+  p2MidX: number;
+  p2MidY: number;
   toX: number;
   toY: number;
+  /** The rotation the spin is added to. */
+  p1Spin: number;
+  p2Spin: number;
+  moveEase: number;
+  spinEase: number;
+  /** The end portal's flight, during which the camera settles on the portal. */
+  portal: boolean;
   /** Steps of the flight so far; finishes at TICKS_PER_SECOND. */
   ticks: number;
 }
 
-/** EaseIn rate on the end flight's bezier and spin. [gdp :92994, :93010 — 0x3FE66666] */
+/** EaseIn rate on the End trigger flight's bezier and spin. [gdp :92994, :93010 — 0x3FE66666] */
 const END_FLIGHT_EASE = 1.8;
+/**
+ * The end portal's flight: EaseIn 1.2 on the bezier and 1.5 on the spin; the
+ * bezier's second control point 40 on from the player and 150 over the
+ * portal, its end 50 past the portal and 20 under it.
+ * [gdp PlayLayer::playEndAnimationToPos :89734-89766 (0x3F99999A, 0x3FC00000)]
+ */
+const END_PORTAL_MOVE_EASE = Math.fround(1.2);
+const END_PORTAL_SPIN_EASE = 1.5;
+const END_PORTAL_MID_AHEAD = 40;
+const END_PORTAL_MID_RISE = 150;
+const END_PORTAL_PAST = 50;
+const END_PORTAL_DROP = 20;
+/**
+ * A classic level's end portal takes player 1 when it comes within this of
+ * the portal, over the camera's zoom.
+ * [gdp EndPortalObject::getSpawnPos :326182-326194]
+ */
+const END_PORTAL_REACH = 300;
+/** Where the end portal stands unless the camera is above it: the game's y 225. [gdp :102177] */
+const END_PORTAL_Y = 225 - GAME_GROUND_Y;
+/** The camera's static y goes to the portal over this long, eased in and out at 1.8. [2209 PlayLayer::playEndAnimationToPos] */
+const END_PORTAL_CAMERA_SECONDS = Math.fround(1.2);
+const END_PORTAL_CAMERA_RATE = Math.fround(1.8);
 
 /**
  * The corridor's two ground layers as the layer keeps them. They are placed
@@ -449,8 +511,12 @@ function startPositionFor(level: Level, asked: number | undefined): StartPositio
 
 export class SimImpl implements Sim, PlayerWorld {
   tick = 0;
+  /** Real seconds stepped this attempt. [gdp PlayLayer::updateAttemptTime :90501-90512] */
+  attemptTime = 0;
   readonly events: SimEvent[] = [];
   readonly waves: SimWave[] = [];
+  readonly ringHits: number[] = [];
+  readonly screenEffects: SimScreenEffect[] = [];
   /**
    * The rings that are powered on (RingObject +644), by object index, with
    * the step that last touched each. A ring powers on when a pass touches it
@@ -465,6 +531,19 @@ export class SimImpl implements Sim, PlayerWorld {
    *  after a ring fires); RingObject::resetObject :297985-297988]
    */
   private readonly ringPower = new Map<number, number>();
+  /**
+   * The layer's touching map: the (object, player) pairs a collision pass
+   * found touching, each good until the end of the next step. `touched` is
+   * every pair whose ST_TOUCH bit is set, as slot × 2 + (player − 1), and
+   * `touchedNow` the ones this step has stamped; at the end of the step the
+   * rest lose their bit. Between steps the two are the same list.
+   * [gdp GJBaseGameLayer::playerTouchedObject :456726-456736 (stamps the
+   *  step, +816); playerWasTouchingObject :440602-440611;
+   *  GJGameState::processStateTriggers :417693-417713 (drops every stamp
+   *  older than the step), from update :469987; cleared on reset :462990]
+   */
+  private touched: number[] = [];
+  private touchedNow: number[] = [];
   /** processStateObjects' power-off, made once: the step loop runs it every step. */
   private readonly powerOffUntouched = (touched: number, i: number, rings: Map<number, number>): void => {
     if (touched < this.tick) rings.delete(i);
@@ -495,6 +574,14 @@ export class SimImpl implements Sim, PlayerWorld {
   floorY = FLOOR_Y;
   ceilingY = OPEN_CEILING;
   dual = false;
+  /**
+   * The steps the mirror portal's flip has left to run: the layer's flip
+   * value (+864) is tweened over 0.4 s, and while it is neither 0 nor 1 the
+   * level is flipping. 0 when it is not.
+   * [gdp GJBaseGameLayer::toggleFlipped :449100-449158 (tweenValue 0.4 s);
+   *  isFlipping :433178-433184]
+   */
+  mirrorFlipTicks = 0;
   /**
    * The portal that last switched mode, which is what the corridor hangs from
    * outside a dual. The game keeps it on the layer rather than on the player.
@@ -588,9 +675,14 @@ export class SimImpl implements Sim, PlayerWorld {
   /**
    * The moves made in step `motionTick` (recordMotion), copied on write once
    * a snapshot shares them. Only a move of the step under way is ever read,
-   * so the first move of a new step starts the map again.
+   * so the first move of a new step starts the map again. Five numbers an
+   * object: its index, the move in x and y, and the scale a trigger had given
+   * it (objectTransform's m[7], m[8]) before the step's first change, which
+   * is GameObject's last scale. [gdp GJBaseGameLayer::updateAreaObjectLastValues
+   *  :426645-426677 (+844/+848 against the step stamp +1072); the Scale
+   *  trigger's own write :440408-440413]
    */
-  private motion: MotionLog = new Float64Array(48);
+  private motion: MotionLog = new Float64Array(MOTION_STRIDE * 16);
   /** Objects in `motion`. */
   private motionLen = 0;
   private motionTick = -1;
@@ -610,6 +702,8 @@ export class SimImpl implements Sim, PlayerWorld {
   private noclipTick = -1;
   /** Practice mode (see SimOptions.practice). Not part of a snapshot or the hash. */
   private practice: boolean;
+  /** Checkpoints are disabled (see SimOptions.noCheckpoints). Not part of a snapshot or the hash. */
+  private noCheckpoints: boolean;
 
   /** Practice mode, for the renderer (the death shake). */
   get practiceMode(): boolean {
@@ -617,6 +711,16 @@ export class SimImpl implements Sim, PlayerWorld {
   }
   /** The secret coins (142), by object index: see coinsTaken and respawnFrom. */
   private readonly secretCoins: Int32Array;
+  /**
+   * Where a classic level's end portal stands, the level's length (float
+   * 2736): 340 past the furthest object, which is the level's lengthUnits
+   * less 20, and at least 300 past a screen's width from the start. Infinity
+   * in a platformer, which has none.
+   * [gdp PlayLayer::createObjectsFromSetupFinished :102160-102177]
+   */
+  private readonly endX: number;
+  /** The speed portals, whose "used" mark a checkpoint does not keep. */
+  private readonly speedPortals: Int32Array;
   private readonly onEvent: ((e: SimEvent) => void) | undefined;
   /** kA39 "fix radius collision": circular hazards test against a circular player. */
   private readonly circleFix: boolean;
@@ -651,6 +755,14 @@ export class SimImpl implements Sim, PlayerWorld {
   private readonly gridHits: number[] = [];
   /** 1 for an object whose geometry was last rebuilt with no self-spin or scale (rebuildObject). */
   private readonly plainMove: Uint8Array;
+  /**
+   * The scale a trigger has each object at (objectTransform's m[7], m[8]) as
+   * rebuildObject last applied it, two numbers an object; null while nothing
+   * has been scaled, when every one is 1.
+   */
+  private appliedScale: Float64Array | null = null;
+  /** Scratch for objectScaleDelta. */
+  private readonly scaleDelta = new Float64Array(2);
   /** solidMembers, by group, made as each is first needed. */
   private readonly solidMemberLists = new Map<number, Int32Array>();
   private readonly keys = new Float64Array(CANDIDATE_CAP);
@@ -693,13 +805,28 @@ export class SimImpl implements Sim, PlayerWorld {
   end: LevelEnd | null = null;
   /** Flight to the End trigger's point, or null when not flying / already finished. */
   private endFlight: EndFlight | null = null;
+  /**
+   * Where the end portal stood when it took the players, in the port's
+   * frame: null until then, and in a platformer, which has none. The
+   * completion effects' rings grow from it unless an End trigger set the
+   * end. [gdp PlayLayer::getEndPosition :88489-88507 (the portal's own
+   *  position); EndPortalObject::updateEndPos :326211-326284]
+   */
+  endPortal: { x: number; y: number } | null = null;
   /** The platformer checkpoint the last step laid down, until the host takes it. */
   private checkpointMarked: SimSnapshot | null = null;
+  /** Where the checkpoint last noted puts the player, and its marker. [gdp PlayLayer::postUpdate :105319-105340] */
+  platformerCheckpointAt: { x: number; y: number } | null = null;
   /**
    * The speed a portal queued during this step, or -1. It never outlives the
    * step that set it, so snapshots and the state hash have nothing to carry.
    */
   private pendingSpeed: Speed | -1 = -1;
+  /**
+   * The queued speed's portal has no effects (+900), which goes with it.
+   * [gdp GJBaseGameLayer::updateTimeMod :421479-421483 (+988)]
+   */
+  private pendingSpeedQuiet = false;
   /**
    * Where this step's input left player 2's button, worked out even while
    * there is no player 2, so that a two-player dual starts with the button
@@ -735,6 +862,9 @@ export class SimImpl implements Sim, PlayerWorld {
       changes22,
       shader: opts.shader,
       persistent: opts.persistent,
+      middleground: opts.middleground,
+      hideAttempts: opts.hideAttempts,
+      litCheckpoints: opts.noCheckpoints ? undefined : opts.litCheckpoints,
       levelTop: this.maxGameplayY,
       fromStartPosition: startPos !== null || opts.start !== undefined,
     });
@@ -750,12 +880,22 @@ export class SimImpl implements Sim, PlayerWorld {
     this.motionSlotGen = new Int32Array(this.objs.n);
     this.cheats = { noclip: opts.noclip === true, jumpHack: false, hitboxScale: 1, noSolids: false };
     this.practice = opts.practice === true;
+    this.noCheckpoints = opts.noCheckpoints === true;
     const coins: number[] = [];
     for (let i = 0; i < this.baseObjs.n; i++) {
       if (this.baseObjs.kind[i] !== K_COLLECTIBLE || this.baseObjs.slot[i] < 0) continue;
       if (objects.get(level.objects[i].id).collectible === "secretCoin") coins.push(i);
     }
     this.secretCoins = Int32Array.from(coins);
+    this.endX = this.platformer
+      ? Number.POSITIVE_INFINITY
+      : Math.fround(levelEndStop(level.lengthUnits - (LEVEL_END_PADDING - LEVEL_END_MARGIN), BAND_VIEW.width));
+    const speedPortals: number[] = [];
+    for (let i = 0; i < this.baseObjs.n; i++) {
+      const param = this.baseObjs.param[i];
+      if (this.baseObjs.kind[i] === K_PORTAL && this.baseObjs.slot[i] >= 0 && param >= P_SPEED_BASE && param < P_SPEED_BASE + 5) speedPortals.push(i);
+    }
+    this.speedPortals = Int32Array.from(speedPortals);
     this.onEvent = opts.onEvent;
     this.circleFix = level.header.fixRadiusCollision;
     this.ySections = usesYSections(level);
@@ -771,6 +911,37 @@ export class SimImpl implements Sim, PlayerWorld {
 
   get state(): PlayerState {
     return this.p1;
+  }
+
+  /**
+   * Whether the mirror portal's flip is mid-tween, which both players ask
+   * before they lay a streak or throw particles.
+   * [gdp PlayerObject::levelFlipping :145142-145153;
+   *  GJBaseGameLayer::isFlipping :433178-433184]
+   */
+  get flipping(): boolean {
+    return this.mirrorFlipTicks > 0;
+  }
+
+  /**
+   * flipFinished: the flip's tween has ended. A flying player's streak starts
+   * again from where it is, the wave's band with it. Any other player's
+   * comes back only for the streaks that ignore a soft stop (+1817), which
+   * is what a soft stop is here.
+   * [gdp GJBaseGameLayer::flipFinished :433152-433162 (+870 the dual);
+   *  PlayerObject::levelFlipFinished :148275-148296]
+   */
+  private flipFinished(): void {
+    for (const q of this.dual && this.p2 ? [this.p1, this.p2] : [this.p1]) {
+      // resetStreak first: the ribbon starts empty, so a long-lived streak
+      // is not joined to what it left before the portal. Out of a flying
+      // mode the game does both only for a streak that ignores a soft stop;
+      // any other is not laying, and its points have faded by now.
+      // [gdp levelFlipFinished :148283-148293]
+      q.resetStreak();
+      if (q.isFlying) q.activateStreak();
+      else if (q.streak === STREAK_OFF) q.streak = STREAK_SOFT_OFF;
+    }
   }
 
   get corridorHeight(): number {
@@ -792,6 +963,26 @@ export class SimImpl implements Sim, PlayerWorld {
     return this.p1.collideBottom !== 0;
   }
 
+  /**
+   * Whether player 1 just landed off a jump, pad, orb or flip in a ground
+   * mode, once: reading it clears it.
+   * [gdp PlayerObject::updateCheckpointTest :150772-150776 (+1897)]
+   */
+  takeCheckpointLanding(): boolean {
+    const landed = this.p1.checkpointLanding;
+    this.p1.checkpointLanding = false;
+    return landed;
+  }
+
+  /**
+   * Practice's automatic checkpoint has looked at a landing: player 1's
+   * "off a jump, pad, orb or flip" flag goes with it.
+   * [gdp PlayerObject::tryPlaceCheckpoint :150730-150732 (+1603 = 0)]
+   */
+  spendCheckpointJump(): void {
+    this.p1.streakArmed = false;
+  }
+
   get state2(): PlayerState | null {
     return this.p2;
   }
@@ -803,6 +994,9 @@ export class SimImpl implements Sim, PlayerWorld {
   private reset(start: Partial<StartState> | undefined): void {
     const h = this.level.header;
     const sp = this.startPos;
+    // A start's mirrored view is set at once, with no tween.
+    // [gdp GJBaseGameLayer::toggleFlipped :449126-449129]
+    this.mirrorFlipTicks = 0;
     this.motionLen = 0;
     this.motionTick = -1;
     this.motionGen++;
@@ -887,6 +1081,11 @@ export class SimImpl implements Sim, PlayerWorld {
     this.ground = newGroundState();
     this.updateCorridor(p, s.mode, true);
     if (s.dual) this.enterDual(p, null);
+    // The reset turned the glitter off; a start in a flying mode turns it
+    // back on, before the warm-up or anything that sits at the start.
+    // [gdp PlayLayer::resetLevel :105838, then setupLevelStart :105912 ->
+    //  switchToFlyMode :462789-462791 -> :420245]
+    this.triggers.visual.glitter = p.isFlying;
     // The last position is set before the warm-up or the reset's pass-by
     // check, and a teleport either makes does not move it.
     // [gdp PlayLayer::resetLevel :105932-105938, then :105939-105963]
@@ -894,6 +1093,8 @@ export class SimImpl implements Sim, PlayerWorld {
     this.lastPlayerY = p.y;
     if (sp) this.warmUp(sp, s);
     else this.checkPassedAtReset();
+    // The layer is resetting: nothing it fired plays the layer's effects.
+    this.screenEffects.length = 0;
     // Nothing the reset fired lays the corridor again: the layer is still
     // resetting (+10949). [gdp GJBaseGameLayer::updateZoom :451293;
     //  resetLevelVariables :463007, PlayLayer::resetLevel :106011]
@@ -906,6 +1107,10 @@ export class SimImpl implements Sim, PlayerWorld {
     for (const q of this.p2 ? [p, this.p2] : [p]) {
       q.streak = q.isFlying ? STREAK_ON : STREAK_SOFT_OFF;
       q.streakArmed = false;
+      // resetAllParticles stops the burst. [gdp PlayerObject::resetAllParticles :142181-142198]
+      q.burstAt = -1;
+      // [gdp PlayerObject::resetObject :153634]
+      q.checkpointLanding = false;
     }
   }
 
@@ -993,6 +1198,9 @@ export class SimImpl implements Sim, PlayerWorld {
       this.takeWarmUpEffects();
       trig.setAreaPlayers(p.worldX, p.worldY, null);
       trig.stepMoves(dt, dx, dy, dx, dy, p.worldY);
+      // The collision blocks, after the moves, with player 1's own block
+      // where the walk has it. [gdp loadUpToPosition :469495-469497]
+      if (this.scanCollisionBlocks(p, this.p2)) this.takeWarmUpEffects();
       this.syncGeometry();
       trig.checkPassed(p.x, p.y, p.rotated);
       this.takeWarmUpEffects();
@@ -1031,8 +1239,18 @@ export class SimImpl implements Sim, PlayerWorld {
       p2.doReversePlayer(p.reversed);
     }
     this.updateCorridor(p, p.mode, true);
+    // Both players get their controls back, whatever an Options trigger on
+    // the way did with them. [gdp loadUpToPosition :469509-469510 →
+    //  toggleLockPlayer(false) → enablePlayerControls]
+    this.enableControls(p);
+    if (p2) this.enableControls(p2);
+    trig.visual.options.disableControlsPlayer1 = false;
+    trig.visual.options.disableControlsPlayer2 = false;
     // What the turns flipped on the way is no event of the run.
     if (this.events.length > simEventsBefore) this.events.length = simEventsBefore;
+    // The warm-up's shake stops before the last check.
+    // [gdp PlayLayer::resetLevel :105953 -> GJBaseGameLayer::stopCameraShake :430790-430797]
+    trig.stopShake();
     this.checkPassedAtReset();
   }
 
@@ -1349,6 +1567,16 @@ export class SimImpl implements Sim, PlayerWorld {
    * [gdp PlayerObject::spawnPortalCircle :143150-143190 (the gate :143163,
    *  setPosition(+2032) then followObject(+2116) :143171-143175)]
    */
+  /**
+   * PlayLayer::playGravityEffect(flipped): the lines that sweep the screen
+   * when something turns a player's gravity (render/gravityEffect.ts). The
+   * sweep is turned with player 1's gameplay, whichever player asked.
+   * [gdp PlayLayer::playGravityEffect :94065-94135 (+549 player 1, +1971)]
+   */
+  private gravityEffect(p: Player, flipped: boolean): void {
+    this.screenEffects.push({ kind: "gravity", flipped, turned: this.p1.rotated, player: p.playerNo, object: -1, speed: p.speed, x: 0, y: 0, x2: 0, y2: 0 });
+  }
+
   private portalWave(p: Player, variant: string): void {
     const k = p.playerNo - 1;
     const i = this.lastMet[k];
@@ -1384,18 +1612,30 @@ export class SimImpl implements Sim, PlayerWorld {
   step(in1: PlayerInput, in2?: PlayerInput): void {
     const p1 = this.p1;
     this.waves.length = 0;
+    this.ringHits.length = 0;
+    this.screenEffects.length = 0;
     if (p1.dead || p1.finished) return;
     // End-trigger flight: lock the players and ease them to the end point for
     // one second, then finish. [gdp playPlatformerEndAnimationToPos :92922-93017]
     if (this.endFlight) {
       this.tick++;
+      this.attemptTime += TICK_DT / Math.max(this.triggers.timeWarp, 1);
       this.triggers.tick = this.tick;
+      // The end portal's flight: the camera's tweens go on, the static y it
+      // was sent to the portal with among them.
+      if (this.endFlight.portal) {
+        this.triggers.stepCamera(TICK_DT);
+        this.stepGround(TICK_DT);
+      }
       this.advanceEndFlight();
       return;
     }
     this.tick++;
     const trig = this.triggers;
     trig.tick = this.tick;
+    // The mirror flip's tween moves on; the step it ends, the players hear.
+    // [gdp GJBaseGameLayer::update :470073-470075]
+    if (this.mirrorFlipTicks > 0 && --this.mirrorFlipTicks === 0) this.flipFinished();
     // A time warp below 1 keeps the steps coming 240 to the real second but
     // shrinks the game time each one covers to the warp's share of a 240th,
     // so everything that moves slows by the warp while the music and the
@@ -1417,6 +1657,8 @@ export class SimImpl implements Sim, PlayerWorld {
     // is already there for the press. [gdp GJBaseGameLayer::update,
     // gd-ida-decomp.cpp:469846]
     trig.beginStep(warp > 1 ? TICK_DT / warp : TICK_DT, false, gameDt);
+    // [gdp PlayLayer::updateAttemptTime :90501-90512, the same step time]
+    this.attemptTime += warp > 1 ? TICK_DT / warp : TICK_DT;
     // Whatever the spawn queue fired acts before the buttons, as it does
     // inside the game's trigger: an End trigger locks the players where they
     // are, a turn and a Teleport trigger land before this step's move.
@@ -1431,11 +1673,12 @@ export class SimImpl implements Sim, PlayerWorld {
     // before the move commands do, so a press sees the level where the last
     // step left it. A dual's player 2 answers to player 1's button unless the
     // level is two-player. An Options trigger can take the controls away from
-    // either player, which the simulation honours by feeding them nothing
-    // rather than by ignoring their state — a held button must not still be
-    // held when control returns. [gdp GJBaseGameLayer::update,
-    // gd-ida-decomp.cpp:469850; handleButton :463885-464010]
-    const options = trig.visual.options;
+    // either player: the player still hears every press and release, and only
+    // notes it (Player.controlsOff), so what is down when the controls come
+    // back is pressed again there and then (enableControls).
+    // [gdp GJBaseGameLayer::update, gd-ida-decomp.cpp:469850; handleButton
+    //  :463885-464010; PlayerObject::pushButton :160435-160443,
+    //  enablePlayerControls :160557-160579]
     const p2 = this.p2;
     // Both players' clocks move before either button is handled: the ball's
     // immediate jump stamps its flip with this step, a ring taken at the press
@@ -1448,9 +1691,8 @@ export class SimImpl implements Sim, PlayerWorld {
       p2.tick = this.tick;
       p2.clock = p1.clock;
     }
-    this.processButtons(p1, options.disableControlsPlayer1 ? NO_INPUT : in1, true);
-    const raw2 = this.level.header.twoPlayer ? (in2 ?? NO_INPUT) : in1;
-    const input2 = options.disableControlsPlayer2 ? NO_INPUT : raw2;
+    this.processButtons(p1, in1, true);
+    const input2 = this.level.header.twoPlayer ? (in2 ?? NO_INPUT) : in1;
     this.rawJump2 = input2.jump;
     if (p2) this.processButtons(p2, input2, this.level.header.twoPlayer);
     // resetTouchedRings: the press has had its look at the last two passes;
@@ -1474,8 +1716,18 @@ export class SimImpl implements Sim, PlayerWorld {
     if (Math.abs(Math.fround(dy - p1.stepY)) > MOVE_DY_SLACK_PER_FRAME * frameDt) dy = 0;
     // Then the move commands, so a moving block is where it will be when the
     // collision pass looks at it. [:469890-469893]
-    trig.setAreaPlayers(p1.worldX, p1.worldY, p2 ? [p2.worldX, p2.worldY] : null);
+    trig.setAreaPlayers(p1.worldX, p1.worldY, p2 ? [p2.worldX, p2.worldY] : null, p1.rotation, p2 ? p2.rotation : 0);
     trig.stepMoves(gameDt, dx, dy, dx, 0, p1.worldY);
+    // updateCollisionBlocks: the step's one look at the collision blocks,
+    // after the moves and before either player is stepped, so the players'
+    // own blocks are where the last step left the players. What a meeting
+    // fires acts here, as it does inside the game's scan.
+    // [gdp GJBaseGameLayer::update :469892-469895]
+    if (this.scanCollisionBlocks(p1, p2)) {
+      this.takeRotations();
+      this.takeTeleports();
+      this.takePlayer();
+    }
     this.syncGeometry();
     this.lastPlayerX = p1.x;
     this.lastPlayerY = p1.y;
@@ -1493,8 +1745,15 @@ export class SimImpl implements Sim, PlayerWorld {
     // processStateObjects: a ring no pass touched this step powers off.
     // [gdp GJBaseGameLayer::update :469986 → :421383-421410]
     if (this.ringPower.size !== 0) this.ringPower.forEach(this.powerOffUntouched);
+    // processStateTriggers: a touch no pass renewed this step is forgotten.
+    // [gdp GJBaseGameLayer::update :469987 → :417693-417713]
+    if (this.touched.length !== 0 || this.touchedNow.length !== 0) this.expireTouches();
     if (p1.dead) {
       this.pendingSpeed = -1;
+      // The State Blocks go off on this step like any other: the game runs
+      // processStateObjects whether or not a player died in it.
+      // [gdp GJBaseGameLayer::update :469986]
+      if (trig.hasStateBlocks) trig.processStateBlocks();
       trig.playerDied();
       return;
     }
@@ -1514,6 +1773,13 @@ export class SimImpl implements Sim, PlayerWorld {
     // Touch triggers fire from the collision pass, pass-by triggers after it.
     trig.checkTouch(p1.x, p1.y, p1.hitboxSize() * 0.5, 1);
     if (p2moves && this.p2 === p2moves) trig.checkTouch(p2moves.x, p2moves.y, p2moves.hitboxSize() * 0.5, 2);
+    // The State Blocks, touched in the same pass.
+    // [gdp collisionCheckObjects :463671-463673 → playerTouchedTrigger
+    //  :456781-456824]
+    if (trig.hasStateBlocks) {
+      trig.touchStateBlocks(p1.worldX, p1.worldY, p1.hitboxSize() * 0.5, 1);
+      if (p2moves && this.p2 === p2moves) trig.touchStateBlocks(p2moves.worldX, p2moves.worldY, p2moves.hitboxSize() * 0.5, 2);
+    }
     // A touched turn or Teleport trigger has acted inside the game's collision
     // pass, so the pass-by check below already sees it.
     // [gdp GJBaseGameLayer::update :469925-469942: checkCollisions, then
@@ -1522,7 +1788,17 @@ export class SimImpl implements Sim, PlayerWorld {
     this.takeTeleports();
     this.takePlayer();
     trig.checkPassed(p1.x, p1.y, p1.rotated);
+    // processStateObjects: a State Block no player was in this step goes
+    // off. After both players' touches, so one still stood in stays on, and
+    // after the pass-by check, so one a passed trigger spawned goes off in
+    // the same step. What it fires is taken below.
+    // [gdp GJBaseGameLayer::update :469942 (checkSpawnObjects), :469986 →
+    //  processStateObjects :421383-421441]
+    if (trig.hasStateBlocks) trig.processStateBlocks();
     trig.endStep();
+    // checkForEnd, once the players have moved and before the camera does.
+    // [gdp GJBaseGameLayer::update :469968 (vtable +572)]
+    this.checkForEnd();
     // The camera's tweens, where the game steps them: after the pass-by
     // check, just before the camera moves, and before the visibility pass
     // that settles the animations. [gdp GJBaseGameLayer::update :469988]
@@ -1545,12 +1821,92 @@ export class SimImpl implements Sim, PlayerWorld {
     const speed = this.pendingSpeed;
     if (speed >= 0) {
       this.pendingSpeed = -1;
-      p1.setSpeed(speed as Speed);
-      if (this.dual && this.p2) this.p2.setSpeed(speed as Speed);
+      // Each player whose speed changes throws the layer's streaks, unless
+      // the portal has no effects; two can overlap in a dual.
+      // [gdp PlayerObject::updateTimeMod :150529-150534 (the player's own
+      //  +2020 against the new speed, a3 the portal's +900) →
+      //  GJBaseGameLayer::playSpeedParticle :431548-431610]
+      for (const q of this.dual && this.p2 ? [p1, this.p2] : [p1]) {
+        if (!this.pendingSpeedQuiet && q.speed !== speed) {
+          this.screenEffects.push({ kind: "speed", player: q.playerNo, object: -1, speed: speed as Speed, x: 0, y: 0, x2: 0, y2: 0 });
+        }
+        q.setSpeed(speed as Speed);
+      }
     }
     this.syncGeometry();
     this.markPlatformerCheckpoint();
-    if (!this.platformer && !p1.finished && p1.x >= this.level.lengthUnits) this.finish(p1);
+  }
+
+  /**
+   * A classic level's end: once player 1 is within 300 units, over the
+   * camera's zoom, of the end portal, the portal takes both players. The
+   * level time stops there and then, the time warp goes back to 1, the
+   * players are locked (no input, no death) and fly into the portal for one
+   * second whatever their speed, and the level is complete when player 1's
+   * flight ends. The camera's offsets stop where they are and its static y
+   * goes to the portal's.
+   *
+   * The game fires this once an attempt and refuses a dead player 1; here a
+   * dead player 1 has already ended the step, and the flight itself is the
+   * latch. A platformer has no end portal. The portal's y is the game's 225,
+   * or the camera's centre when that is higher or player 1 is a ship; with a
+   * static camera y it is the camera's centre less the y offset. The game
+   * reads the portal's y as last placed (when it came into view, or here in
+   * a level with y sections); the port places it here always.
+   * [gdp PlayLayer::checkForEnd :87607-87640; EndPortalObject::getSpawnPos
+   *  :326182-326194, triggerObject :326145-326164, updateEndPos
+   *  :326211-326284; PlayLayer::playEndAnimationToPos :89666-89774 (the
+   *  camera's arguments from the 2.209 listing: y alone, 1.2 s, rate 1.8);
+   *  PlayLayer::updateTimeWarp :86939-86944 (vtable +704);
+   *  createObjectsFromSetupFinished :102160-102177]
+   */
+  private checkForEnd(): void {
+    const p1 = this.p1;
+    if (this.platformer || this.endFlight || p1.finished || p1.dead || this.triggers.pendingEnd) return;
+    const cam = this.triggers.camera;
+    const spawnX = Math.fround(this.endX - Math.fround(END_PORTAL_REACH / Math.fround(cam.zoom)));
+    if (!(spawnX <= Math.fround(p1.worldX))) return;
+    const centreY = this.camera.centre().y;
+    const endY = cam.staticY.on ? centreY - cam.offsetY : p1.isShip || centreY > END_PORTAL_Y ? centreY : END_PORTAL_Y;
+    this.triggers.stopLevelTime();
+    this.triggers.timeWarp = 1;
+    this.triggers.endPortalCamera(endY, END_PORTAL_CAMERA_SECONDS, END_PORTAL_CAMERA_RATE);
+    const p2 = this.p2;
+    // [gdp PlayLayer::playEndAnimationToPos :89726-89727 (lockPlayer, playingEndEffect)]
+    for (const p of p2 ? [p1, p2] : [p1]) {
+      this.lockPlayer(p);
+      p.endEffect = true;
+    }
+    this.triggers.visual.ghostTrail = true;
+    if (p2) this.triggers.visual.ghostTrail2 = true;
+    this.endPortal = { x: this.endX, y: endY };
+    this.endFlight = {
+      p1FromX: p1.worldX,
+      p1FromY: p1.worldY,
+      p2FromX: p2?.worldX ?? 0,
+      p2FromY: p2?.worldY ?? 0,
+      p1MidX: p1.worldX + END_PORTAL_MID_AHEAD,
+      p1MidY: endY + END_PORTAL_MID_RISE,
+      p2MidX: (p2?.worldX ?? 0) + END_PORTAL_MID_AHEAD,
+      p2MidY: endY + END_PORTAL_MID_RISE,
+      toX: this.endX + END_PORTAL_PAST,
+      toY: endY - END_PORTAL_DROP,
+      p1Spin: p1.rotation,
+      p2Spin: p2?.rotation ?? 0,
+      moveEase: END_PORTAL_MOVE_EASE,
+      spinEase: END_PORTAL_SPIN_EASE,
+      portal: true,
+      ticks: 0,
+    };
+  }
+
+  /** lockPlayer: the button let go, the spin and a dash ended, off the ground. [gdp PlayerObject::lockPlayer :159589-159600] */
+  private lockPlayer(p: Player): void {
+    p.releaseButton();
+    p.stopRotation();
+    p.onGround = false;
+    p.onGround2 = false;
+    if (p.dashing) p.stopDashing();
   }
 
   /**
@@ -1582,9 +1938,13 @@ export class SimImpl implements Sim, PlayerWorld {
     this.triggers.pendingCheckpoint = -1;
     const props = this.level.objects[i].props;
     const key = (k: number): number => parseInt(props[k] ?? "0", 10) || 0;
-    if (!this.p1.dead) {
+    // With checkpoints disabled nothing is laid; the object's spawn and the
+    // Checkpoint event still go out. [gdp PlayLayer::postUpdate
+    //  :105313-105316 ("0146" → LABEL_15 :105351)]
+    if (!this.p1.dead && !this.noCheckpoints) {
       let at: [number, number];
-      const main = key(71) > 0 ? this.triggers.mainObjectOf(key(71)) : -1;
+      // [gdp CheckpointGameObject::customObjectSetup :309827-309829 → EffectGameObject::setTargetID2 :308772-308782]
+      const main = key(71) > 0 ? this.triggers.mainObjectOf(Math.min(key(71), 9999)) : -1;
       if (key(138) !== 0) at = [this.p1.worldX, this.p1.worldY];
       else at = this.triggers.objectPosition(main >= 0 ? main : i);
       const snap = this.snapshot();
@@ -1595,6 +1955,8 @@ export class SimImpl implements Sim, PlayerWorld {
       d.placed = true;
       d.respawnGroup = key(448);
       this.checkpointMarked = snap;
+      // The checkpoint's marker is moved there too. [gdp PlayLayer::postUpdate :105337-105340]
+      this.platformerCheckpointAt = { x: at[0], y: at[1] };
     }
     const spawn = key(51);
     if (spawn > 0) {
@@ -1629,6 +1991,31 @@ export class SimImpl implements Sim, PlayerWorld {
     return snap;
   }
 
+  /**
+   * What a Reset trigger gave back since the last look: a pickup can be
+   * picked up again, a broken block stands again, and a checkpoint can be
+   * touched again. Each draws again at once, since what is drawn reads this
+   * state (objectDestroyed). The checkpoint the step has already noted is
+   * still laid down: the reset does not reach the layer's note of it.
+   * [gdp GJBaseGameLayer::activateResetTrigger :429104-429114 →
+   *  GameObject::restoreObject :163615-163622 (+826 and +658 cleared, opacity
+   *  255); CheckpointGameObject::restoreObject :312432-312441 →
+   *  resetCheckpoint :312380-312383; PlayLayer +12104 is not touched]
+   */
+  private takeRestores(): void {
+    const pending = this.triggers.pendingRestore;
+    for (const i of pending) {
+      const slot = this.objs.slot[i];
+      if (slot < 0) continue;
+      const s = this.objState[slot];
+      const next = s & ~(ST_ACT_P1 | ST_ACT_P2 | ST_DESTROYED);
+      if (next === s) continue;
+      this.setObjState(slot, next);
+      this.emit("restore", 1, i);
+    }
+    pending.length = 0;
+  }
+
   /** Rotate Gameplay triggers that fired since the last look, oldest first. */
   private takeRotations(): void {
     const pending = this.triggers.pendingRotations;
@@ -1650,12 +2037,10 @@ export class SimImpl implements Sim, PlayerWorld {
     if (!end) return false;
     this.triggers.pendingEnd = null;
     this.end = end;
+    // [gdp playPlatformerEndAnimationToPos :92973-92974 (lockPlayer, playingEndEffect)]
     for (const p of this.p2 ? [this.p1, this.p2] : [this.p1]) {
-      p.releaseButton();
-      p.stopRotation();
-      p.onGround = false;
-      p.onGround2 = false;
-      if (p.dashing) p.stopDashing();
+      this.lockPlayer(p);
+      p.endEffect = true;
     }
     // Ghost trail for the flight unless key 460. [gdp :92975-92976]
     if (end.effects) {
@@ -1670,40 +2055,55 @@ export class SimImpl implements Sim, PlayerWorld {
       this.finish(this.p1);
       return true;
     }
+    const p1x = this.p1.worldX;
+    const p1y = this.p1.worldY;
+    const p2x = this.p2?.worldX ?? 0;
+    const p2y = this.p2?.worldY ?? 0;
     this.endFlight = {
-      p1FromX: this.p1.worldX,
-      p1FromY: this.p1.worldY,
-      p2FromX: this.p2?.worldX ?? 0,
-      p2FromY: this.p2?.worldY ?? 0,
+      p1FromX: p1x,
+      p1FromY: p1y,
+      p2FromX: p2x,
+      p2FromY: p2y,
+      p1MidX: p1x + (end.x - p1x) * 0.5,
+      p1MidY: p1y + (end.y - p1y) * 0.5,
+      p2MidX: p2x + (end.x - p2x) * 0.5,
+      p2MidY: p2y + (end.y - p2y) * 0.5,
       toX: end.x,
       toY: end.y,
+      p1Spin: 0,
+      p2Spin: 0,
+      moveEase: END_FLIGHT_EASE,
+      spinEase: END_FLIGHT_EASE,
+      portal: false,
       ticks: 0,
     };
     return true;
   }
 
   /**
-   * One tick of the end flight: EaseIn(1.8) cubic bezier from each player's
-   * lock position to the end point (controls at start and midpoint) and a
-   * 360° spin, then levelComplete. [gdp :92979-93017]
+   * One tick of the end flight: an eased-in cubic bezier from each player's
+   * lock position to the end point (controls at the start and at the
+   * flight's own second point) and a 360° spin, then levelComplete. An End
+   * trigger's eases both at 1.8, with the second control at the midpoint; the
+   * end portal's eases the path at 1.2 and the spin, added to the rotation
+   * at the lock, at 1.5. [gdp :92979-93017; :89734-89769]
    */
   private advanceEndFlight(): void {
     const f = this.endFlight;
     if (!f) return;
     f.ticks++;
     const t = Math.min(1, f.ticks / TICKS_PER_SECOND);
-    const eased = Math.fround(Math.pow(t, END_FLIGHT_EASE));
-    const fly = (p: Player, fromX: number, fromY: number): void => {
-      const midX = fromX + (f.toX - fromX) * 0.5;
-      const midY = fromY + (f.toY - fromY) * 0.5;
+    const eased = Math.fround(Math.pow(t, f.moveEase));
+    const spun = f.spinEase === f.moveEase ? eased : Math.fround(Math.pow(t, f.spinEase));
+    const fly = (p: Player, fromX: number, fromY: number, midX: number, midY: number, spin: number): void => {
       const u = 1 - eased;
       const x = u * u * (1 + 2 * eased) * fromX + 3 * u * eased * eased * midX + eased * eased * eased * f.toX;
       const y = u * u * (1 + 2 * eased) * fromY + 3 * u * eased * eased * midY + eased * eased * eased * f.toY;
       p.setWorldPosition(x, y);
-      p.rotation = eased * 360;
+      p.rotation = spin + spun * 360;
     };
-    fly(this.p1, f.p1FromX, f.p1FromY);
-    if (this.p2) fly(this.p2, f.p2FromX, f.p2FromY);
+    fly(this.p1, f.p1FromX, f.p1FromY, f.p1MidX, f.p1MidY, f.p1Spin);
+    if (this.p2) fly(this.p2, f.p2FromX, f.p2FromY, f.p2MidX, f.p2MidY, f.p2Spin);
     if (f.ticks >= TICKS_PER_SECOND) {
       this.endFlight = null;
       this.finish(this.p1);
@@ -1727,6 +2127,24 @@ export class SimImpl implements Sim, PlayerWorld {
   }
 
   /**
+   * Moves the players' hidden collision blocks to the players and runs the
+   * step's scan of the collision blocks. Each block is a square of 30 times
+   * the vehicle size, whatever the mode, turned as its player is. Player 2
+   * has a block only while there is a player 2.
+   * [gdp GJBaseGameLayer::updateCollisionBlocks :426125-426127 →
+   *  updatePlayerCollisionBlocks :426019-426033; createPlayerCollisionBlock
+   *  :421547-421583]
+   */
+  private scanCollisionBlocks(p1: Player, p2: Player | null): boolean {
+    const trig = this.triggers;
+    if (!trig.hasCollisionPairs) return false;
+    trig.setPlayerBlock(1, p1.worldX, p1.worldY, PLAYER_BLOCK_HALF * p1.vehicleSize(), p1.rotation);
+    if (p2) trig.setPlayerBlock(2, p2.worldX, p2.worldY, PLAYER_BLOCK_HALF * p2.vehicleSize(), p2.rotation);
+    else trig.setPlayerBlock(2, 0, 0, -1, 0);
+    return trig.scanCollisionBlocks();
+  }
+
+  /**
    * Gravity (2066), Player Control (1932) and Reverse (1917) that fired since
    * the last look, oldest first. The game applies each inside its trigger; the
    * sim takes them at the same points as teleports. Reverse is a no-op in a
@@ -1735,6 +2153,7 @@ export class SimImpl implements Sim, PlayerWorld {
    *  triggerGravityChange :422792-422818]
    */
   private takePlayer(): void {
+    if (this.triggers.pendingRestore.length !== 0) this.takeRestores();
     const pending = this.triggers.pendingPlayer;
     if (pending.length === 0) return;
     for (const r of pending) {
@@ -1747,6 +2166,17 @@ export class SimImpl implements Sim, PlayerWorld {
       if (r.kind === "gravity") {
         if (r.p1) this.p1.gravityMod = r.value;
         if (r.p2 && this.p2) this.p2.gravityMod = r.value;
+        continue;
+      }
+      if (r.kind === "controls") {
+        // An Options trigger's lock, or its unlock. Player 2 has nothing to
+        // lock before a dual, whose start resets it. [gdp toggleLockPlayer
+        //  :429763-429783; resetObject :153602]
+        const q = r.player === 1 ? this.p1 : this.p2;
+        if (q) {
+          if (r.off) this.disableControls(q);
+          else this.enableControls(q);
+        }
         continue;
       }
       // control
@@ -1765,16 +2195,20 @@ export class SimImpl implements Sim, PlayerWorld {
     p: Player,
     r: { jump: boolean; move: boolean; rotation: boolean; slide: boolean },
   ): void {
+    // Each release goes through releaseButton, which forgets the button in
+    // the button map even while the controls are off, and then does nothing
+    // more. [gdp releaseButton :159506-159512]
     if (r.jump) {
-      p.releaseButton();
+      p.downJump = false;
+      if (!p.controlsOff) p.releaseButton();
       // The release clears holding; leave rawHeld up so a still-down key has
       // no rising edge in processButtons (spawn-queue control runs before the
       // buttons). The next real press needs a release first.
       p.rawHeld = true;
     }
     if (r.move && this.platformer) {
-      p.leftHeld = false;
-      p.rightHeld = false;
+      this.releaseDir(p, 2);
+      this.releaseDir(p, 3);
       p.leftRaw = true;
       p.rightRaw = true;
     }
@@ -1827,7 +2261,7 @@ export class SimImpl implements Sim, PlayerWorld {
    */
   private syncGeometry(moves = true): void {
     if (this.objs === this.baseObjs) return;
-    const { all, groups, silent, objects } = this.triggers.takeDirty();
+    const { all, groups, silent, objects, carried } = this.triggers.takeDirty();
     // Rebuilding changes nothing objectTransform reads, so the runtime can
     // compose each list of groups once for the lot.
     this.triggers.beginTransformBatch();
@@ -1843,6 +2277,8 @@ export class SimImpl implements Sim, PlayerWorld {
         const quiet = silent.has(g);
         for (const i of this.solidMembers(g)) this.rebuildObject(i, moves, quiet);
       }
+      // What an Advanced Follow's leader carried that no group stands for.
+      for (const i of carried) this.rebuildObject(i, moves);
     } finally {
       this.triggers.endTransformBatch();
     }
@@ -1879,13 +2315,13 @@ export class SimImpl implements Sim, PlayerWorld {
    * a platform moving at a steady speed would hand its speed on for ever after
    * it stops, so it would never launch. A move counts in the step it happens.
    */
-  private recordMotion(i: number, ox: number, oy: number, silent: boolean): void {
+  private recordMotion(i: number, ox: number, oy: number, silent: boolean, osx = 1, osy = 1, scaled = false): void {
     const nx = this.objs.cx[i];
     const ny = this.objs.cy[i];
-    if (nx === ox && ny === oy && !silent) return;
+    if (nx === ox && ny === oy && !silent && !scaled) return;
     if (this.motionTick !== this.tick) {
       // Every move in the log is from an earlier step, which nothing reads.
-      if (this.motionShared) this.motion = new Float64Array(Math.max(48, this.motionLen * 3));
+      if (this.motionShared) this.motion = new Float64Array(Math.max(MOTION_STRIDE * 16, this.motionLen * MOTION_STRIDE));
       this.motionShared = false;
       this.motionLen = 0;
       this.motionGen++;
@@ -1893,7 +2329,7 @@ export class SimImpl implements Sim, PlayerWorld {
     }
     // An object already in the log moved earlier in this same step.
     const sameStep = this.motionSlotGen[i] === this.motionGen;
-    const at = sameStep ? this.motionSlot[i] * 3 : this.motionLen * 3;
+    const at = sameStep ? this.motionSlot[i] * MOTION_STRIDE : this.motionLen * MOTION_STRIDE;
     let log = this.motion;
     const dx = silent ? 0 : Math.fround(nx) - Math.fround(sameStep ? ox - log[at + 1] : ox);
     const dy = silent ? 0 : Math.fround(ny) - Math.fround(sameStep ? oy - log[at + 2] : oy);
@@ -1902,12 +2338,15 @@ export class SimImpl implements Sim, PlayerWorld {
       this.motionShared = false;
     }
     if (!sameStep) {
-      if (at + 3 > log.length) {
+      if (at + MOTION_STRIDE > log.length) {
         const grown = new Float64Array(log.length * 2);
         grown.set(log);
         log = this.motion = grown;
       }
       log[at] = i;
+      // The scale before the step's first change, kept through the step.
+      log[at + 3] = osx;
+      log[at + 4] = osy;
       this.motionSlot[i] = this.motionLen++;
       this.motionSlotGen[i] = this.motionGen;
     }
@@ -1917,8 +2356,62 @@ export class SimImpl implements Sim, PlayerWorld {
 
   objectRise(i: number, swapped: boolean): number {
     if (this.motionTick !== this.tick || this.motionSlotGen[i] !== this.motionGen) return 0;
-    const at = this.motionSlot[i] * 3;
+    const at = this.motionSlot[i] * MOTION_STRIDE;
     return swapped ? this.motion[at + 1] : this.motion[at + 2];
+  }
+
+  /**
+   * getScalePosDelta: how far a rescale of this step moved each edge of
+   * object `i` out from its centre, in x and y: half of what its rect grew
+   * by, on each axis whose scale changed. The scales are compared as the
+   * game does, cut to whole ten-thousandths, and an object on its side
+   * (a quarter turn exactly, +760) pairs its rect's width with its y scale.
+   * (0, 0) for an object no trigger rescaled this step. The result is a
+   * scratch array, good until the next call.
+   * [gdp GameObject::getScalePosDelta :168905-168930; didScaleXChange
+   *  :167510-167513 (an int cast: 2.209 @00869298); the last scale,
+   *  GJBaseGameLayer::updateAreaObjectLastValues :426664-426672]
+   */
+  objectScaleDelta(i: number): Float64Array {
+    const out = this.scaleDelta;
+    out[0] = 0;
+    out[1] = 0;
+    const now = this.appliedScale;
+    if (!now || this.motionTick !== this.tick || this.motionSlotGen[i] !== this.motionGen) return out;
+    const at = this.motionSlot[i] * MOTION_STRIDE;
+    const obj = this.level.objects[i];
+    const ownX = obj.scaleX || 1;
+    const ownY = obj.scaleY || 1;
+    const sx = Math.fround(ownX * now[i * 2]);
+    const sy = Math.fround(ownY * now[i * 2 + 1]);
+    const lx = Math.fround(ownX * this.motion[at + 3]);
+    const ly = Math.fround(ownY * this.motion[at + 4]);
+    const changedX = Math.trunc(Math.fround(sx * 10000)) !== Math.trunc(Math.fround(lx * 10000));
+    const changedY = Math.trunc(Math.fround(sy * 10000)) !== Math.trunc(Math.fround(ly * 10000));
+    if (!changedX && !changedY) return out;
+    const o = this.objs;
+    const raw = o.rawRot[i];
+    const side = raw === 90 || raw === -90 || raw === 270 || raw === -270;
+    let w = Math.fround(o.x1[i] - o.x0[i]);
+    let h = Math.fround(o.y1[i] - o.y0[i]);
+    if (side) {
+      const t = w;
+      w = h;
+      h = t;
+    }
+    let dx = 0;
+    let dy = 0;
+    if (changedX) dx = Math.fround(Math.fround(w - Math.fround(Math.fround(w / sx) * lx)) * 0.5);
+    if (changedY) dy = Math.fround(Math.fround(h - Math.fround(Math.fround(h / sy) * ly)) * 0.5);
+    out[0] = side ? dy : dx;
+    out[1] = side ? dx : dy;
+    return out;
+  }
+
+  /** objectScaleDelta along the player's y: the world's x when gameplay is rotated. */
+  objectScaleRise(i: number, swapped: boolean): number {
+    const d = this.objectScaleDelta(i);
+    return swapped ? d[0] : d[1];
   }
 
   private rebuildObject(i: number, moved = false, silent = false): void {
@@ -1931,13 +2424,23 @@ export class SimImpl implements Sim, PlayerWorld {
     // No self-spin (+0) and no scale, now and last time: only the position
     // changes, and applyGroupMove writes just that.
     const plain = m[6] === 0 && 1 / m[6] > 0 && m[7] === 1 && m[8] === 1;
+    // The scale it had, for the step's last scale (recordMotion).
+    let was = this.appliedScale;
+    const osx = was ? was[i * 2] : 1;
+    const osy = was ? was[i * 2 + 1] : 1;
+    const scaled = m[7] !== osx || m[8] !== osy;
+    if (scaled) {
+      if (!was) was = this.appliedScale = new Float64Array(o.n * 2).fill(1);
+      was[i * 2] = m[7];
+      was[i * 2 + 1] = m[8];
+    }
     if (plain && this.plainMove[i] === 1) applyGroupMove(this.baseObjs, o, i, m);
     else {
       applyGroupTransform(this.baseObjs, o, i, m, m[6], m[7], m[8]);
       this.plainMove[i] = plain ? 1 : 0;
     }
     if (this.movedGrid?.has(i)) this.movedGrid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
-    if (moved) this.recordMotion(i, ox, oy, silent);
+    if (moved) this.recordMotion(i, ox, oy, silent, osx, osy, scaled);
     // The mirror follows the world, once it exists.
     if (this.reflected) reflectObject(this.objs, this.reflected, i);
   }
@@ -1953,7 +2456,8 @@ export class SimImpl implements Sim, PlayerWorld {
    * the last step, in the order they happened. `jump` is where the button
    * ended up; `tap` adds a round trip before that (a click shorter than a
    * step, or a release and re-press inside one), which the game runs as two
-   * commands in the same step.
+   * commands in the same step. A live player's input brings the commands
+   * themselves (`buttons`), and those run as they are.
    *
    * Each press and release that reaches a player raises its game event, for
    * the Event trigger: Jump Push and Release (69, 70) and, in a platformer,
@@ -1965,16 +2469,25 @@ export class SimImpl implements Sim, PlayerWorld {
    * [gdp GJBaseGameLayer::processQueuedButtons, gd-ida-decomp.cpp:464029-464045;
    *  handleButton :463975-463995 (the player is cleared without kA10
    *  :463973-463974); gameEventToString :428760-428777]
+   *
+   * A player whose controls are off only notes the button, and its press or
+   * release raises no event: handleButton raises one only when the last
+   * player it asked took the button, which is player 2 in a dual that is not
+   * two-player. The Touch triggers hear it either way.
+   * [gdp handleButton :463936-463966 (v14), :463997-463998; pushButton
+   *  :160440-160443 and releaseButton :159511-159512 return 0 with +2075]
    */
   private processButtons(p: Player, input: PlayerInput, raise: boolean): void {
     const player = p === this.p1 ? 1 : 2;
+    const asked = raise && p === this.p1 && this.p2 && !this.level.header.twoPlayer ? this.p2 : p;
+    const taken = !asked.controlsOff;
     if (raise && this.platformer) {
       if (input.left !== p.leftRaw) {
-        this.triggers.gameEvent(input.left ? EVENT_LEFT_PUSH : EVENT_LEFT_RELEASE, 0, player);
+        if (taken) this.triggers.gameEvent(input.left ? EVENT_LEFT_PUSH : EVENT_LEFT_RELEASE, 0, player);
         this.touchButton(input.left, player);
       }
       if (input.right !== p.rightRaw) {
-        this.triggers.gameEvent(input.right ? EVENT_RIGHT_PUSH : EVENT_RIGHT_RELEASE, 0, player);
+        if (taken) this.triggers.gameEvent(input.right ? EVENT_RIGHT_PUSH : EVENT_RIGHT_RELEASE, 0, player);
         this.touchButton(input.right, player);
       }
     }
@@ -1984,30 +2497,129 @@ export class SimImpl implements Sim, PlayerWorld {
     // re-engage until it is released and pressed again.
     // [gdp PlayerObject::switchedDirTo :159446-159466, from pushButton
     //  :160534-160536; activatePlayerControlTrigger → releaseButton 2/3/5]
-    if (input.left && !p.leftRaw) {
-      p.leftHeld = true;
-      p.leftPressedLast = true;
-    } else if (!input.left && p.leftRaw) p.leftHeld = false;
-    if (input.right && !p.rightRaw) {
-      p.rightHeld = true;
-      p.leftPressedLast = false;
-    } else if (!input.right && p.rightRaw) p.rightHeld = false;
+    if (input.left && !p.leftRaw) this.switchedDirTo(p, 2);
+    else if (!input.left && p.leftRaw) this.releaseDir(p, 2);
+    if (input.right && !p.rightRaw) this.switchedDirTo(p, 3);
+    else if (!input.right && p.rightRaw) this.releaseDir(p, 3);
     p.leftRaw = input.left;
     p.rightRaw = input.right;
+    const run = (down: boolean): void => {
+      // The button map first, then the button itself unless the controls
+      // are off. [gdp pushButton :160435-160443, releaseButton :159506-159512]
+      p.downJump = down;
+      if (!p.controlsOff) {
+        if (down) this.pushButton(p);
+        else p.releaseButton();
+      }
+      if (raise) {
+        if (taken) this.triggers.gameEvent(down ? EVENT_JUMP_PUSH : EVENT_JUMP_RELEASE, 0, player);
+        this.touchButton(down, player);
+      }
+    };
+    const cmds = input.buttons;
+    if (cmds && cmds.length > 0) {
+      // The queue as it stands: every command runs, with no look at where
+      // the button is — a press on a button that is down is a press again,
+      // and a release on one that is up a release again.
+      // [gdp GJBaseGameLayer::queueButton :438356-438362;
+      //  processQueuedButtons :464034-464042; handleButton :463902-463975;
+      //  PlayerObject::pushButton :160436-160453]
+      const held = cmds[cmds.length - 1];
+      p.holdTicks = held ? (p.holdTicks < 0 || cmds.includes(true) ? 0 : p.holdTicks + 1) : -1;
+      for (const down of cmds) run(down);
+      p.rawHeld = held;
+      return;
+    }
     const held = input.jump;
     const tap = input.tap === true;
     p.holdTicks = held ? (p.holdTicks < 0 || tap ? 0 : p.holdTicks + 1) : -1;
     let down = p.rawHeld;
     for (let edges = (tap ? 2 : 0) + (held !== down ? 1 : 0); edges > 0; edges--) {
       down = !down;
-      if (down) this.pushButton(p);
-      else p.releaseButton();
-      if (raise) {
-        this.triggers.gameEvent(down ? EVENT_JUMP_PUSH : EVENT_JUMP_RELEASE, 0, player);
-        this.touchButton(down, player);
-      }
+      run(down);
     }
     p.rawHeld = held;
+  }
+
+  /**
+   * switchedDirTo: a direction button goes down. The button map keeps this
+   * one and forgets the other; unless the controls are off, the direction is
+   * held and counts as the one pressed last. Turning against the last slide
+   * ends a steep slope's run bonus, and turning against the x velocity ends
+   * the momentum that bonus left.
+   * [gdp PlayerObject::switchedDirTo, gd-ida-decomp.cpp:159423-159478]
+   */
+  private switchedDirTo(p: Player, dir: 2 | 3): void {
+    p.downDir = dir;
+    if (p.controlsOff) return;
+    if (dir === 3) {
+      p.rightHeld = true;
+      p.leftPressedLast = false;
+      if (p.slopeRun && p.slideLeftLast) {
+        p.slopeRun = false;
+        p.slopeRunSpeed = 0;
+      }
+      if (p.xVel >= 0) return;
+    } else {
+      p.leftHeld = true;
+      p.leftPressedLast = true;
+      if (p.slopeRun && !p.slideLeftLast) {
+        p.slopeRun = false;
+        p.slopeRunSpeed = 0;
+      }
+      if (p.xVel <= 0) return;
+    }
+    p.slideMomentum = false;
+  }
+
+  /**
+   * releaseButton(2 or 3): a direction button comes up. The button map
+   * forgets it; unless the controls are off, the direction is let go, and
+   * letting go of the one the player is moving along ends the momentum a
+   * steep slope's run left. `noted` is false for the release that takes the
+   * controls away, which leaves the map alone.
+   * [gdp PlayerObject::releaseButton, gd-ida-decomp.cpp:159506-159512,
+   *  :159527-159541]
+   */
+  private releaseDir(p: Player, dir: 2 | 3, noted = true): void {
+    if (noted && p.downDir === dir) p.downDir = 0;
+    if (p.controlsOff) return;
+    if (dir === 2) {
+      p.leftHeld = false;
+      if (p.xVel >= 0) return;
+    } else {
+      p.rightHeld = false;
+      if (p.xVel <= 0) return;
+    }
+    p.slideMomentum = false;
+  }
+
+  /**
+   * disablePlayerControls: every button is let go, with the button map left
+   * as it is, and the player stops answering.
+   * [gdp PlayerObject::disablePlayerControls, gd-ida-decomp.cpp:159619-159634]
+   */
+  private disableControls(p: Player): void {
+    p.controlsOff = false;
+    p.releaseButton();
+    this.releaseDir(p, 2, false);
+    this.releaseDir(p, 3, false);
+    p.controlsOff = true;
+  }
+
+  /**
+   * enablePlayerControls: the player answers again, and what the button map
+   * says is down is pressed on the spot: left, else right, then the jump —
+   * which takes the rings it touches or jumps where it stands, as any press.
+   * It runs whether or not the controls were off, and it is no button of
+   * handleButton's: no event, no Touch trigger.
+   * [gdp PlayerObject::enablePlayerControls, gd-ida-decomp.cpp:160557-160579;
+   *  from toggleLockPlayer :429782]
+   */
+  private enableControls(p: Player): void {
+    p.controlsOff = false;
+    if (p.downDir !== 0) this.switchedDirTo(p, p.downDir);
+    if (p.downJump) this.pushButton(p);
   }
 
   /**
@@ -2109,6 +2721,10 @@ export class SimImpl implements Sim, PlayerWorld {
    */
   private exitDualWave(p: Player): void {
     this.wave("exitDual", p, -1, p.mirrored ? "mirrored" : "");
+    // The ghost is the leaving player as it is now. [:421040-421106]
+    const made = this.waves[this.waves.length - 1];
+    made.mode = p.mode;
+    made.rotation = p.rotation;
   }
 
   /**
@@ -2303,9 +2919,34 @@ export class SimImpl implements Sim, PlayerWorld {
     return out;
   }
 
+  /**
+   * A UI trigger's objects are on the screen and in no section of the level,
+   * so nothing that looks through the sections finds them: no solid, hazard,
+   * orb, pad, portal or pickup among them acts where the level placed it.
+   * [gdp GJBaseGameLayer::addUIObject, gd-ida-decomp.cpp:444336-444346
+   *  (removeObjectFromSection, section index −1)]
+   */
+  private dropUI(n: number): number {
+    const cand = this.cand;
+    let out = 0;
+    for (let k = 0; k < n; k++) {
+      const i = cand[k];
+      if (this.triggers.isUIObject(i)) continue;
+      cand[out++] = i;
+    }
+    return out;
+  }
+
   private collide(p: Player): void {
     p.wasOnSlope = p.onSlope;
     p.onSlope = false;
+    // preCollision: whether it was on the ground, and standing on ground that
+    // is no slide ends the count of slide jumps. [gd-ida-decomp.cpp:154036-154043]
+    p.wasOnGround2 = p.onGround2;
+    if (p.onGround2 && !p.slideLeft && !p.slideRight && p.slideJumps > 0) {
+      p.slideJumps = 0;
+      p.slideJumpTick = p.clock;
+    }
     // preCollision: no floor, ceiling or wall met yet. [gd-ida-decomp.cpp:154030-154033]
     p.collideTop = 0;
     p.collideBottom = 0;
@@ -2328,6 +2969,13 @@ export class SimImpl implements Sim, PlayerWorld {
     // world: a player caught between a floor and a ceiling, and in a
     // platformer between two walls. [:158529-158845]
     if (!p.dead) this.squeeze(p);
+    // A platformer player goes along with what it stands on. [:158846-158917]
+    if (!p.dead && this.platformer) this.carryAlong(p);
+    // A platformer's slide check, before the slope stood on can be forgotten.
+    // [:158919]
+    if (!p.dead && this.platformer) this.performSlideCheck(p);
+    // Off the ground, the slope that took it along is let go. [:158920-158921]
+    if (!p.dead && this.platformer && !p.onGround2) p.carrySlope = -1;
     // Then the snap back onto a block or slope that moved away, in the
     // player's own frame like the pass itself.
     if (!p.dead) {
@@ -2345,6 +2993,81 @@ export class SimImpl implements Sim, PlayerWorld {
   }
 
   /**
+   * A platformer player is moved along with the slope it last landed on, or
+   * on the ground with the block it last landed on, by what that object
+   * moved this step across the player's path: its position less its last
+   * position, in x (y with gameplay rotated). An object with key 136 takes
+   * nobody along. One with Scale Stick (key 356) adds the x of its rescale's
+   * share (getScalePosDelta), turned round for an object to the player's
+   * right. The move is made after the pass's collisions, as it stands.
+   * The launch a platform gives when it stops (+2240) is not modelled.
+   * [gdp PlayerObject::postCollision, gd-ida-decomp.cpp:158846-158917;
+   *  GameObject::getScalePosDelta :168905-168933; keys 136 and 356,
+   *  objectFromVector :184147-184150, :184167-184170]
+   */
+  private carryAlong(p: Player): void {
+    const o = this.objs;
+    // Objects whose group has been turned off are forgotten as the pass's
+    // end begins. [gdp postCollision :158409-158414]
+    const slope = p.groundSlope >= 0 && !this.triggers.objectDisabled(p.groundSlope) ? p.groundSlope : -1;
+    const block = p.groundObj >= 0 && !this.triggers.objectDisabled(p.groundObj) ? p.groundObj : -1;
+    if (slope >= 0) p.carrySlope = slope;
+    let i = p.carrySlope;
+    if (!((block >= 0 && p.onGround2) || i >= 0)) return;
+    if (i < 0) i = block;
+    if ((o.flags[i] & F_NO_CARRY) !== 0) return;
+    let grown = 0;
+    if ((o.flags[i] & F_SCALE_STICK) !== 0) {
+      grown = this.objectScaleDelta(i)[0];
+      if (Math.fround(o.cx[i]) > Math.fround(p.x)) grown = -grown;
+    }
+    // This runs in the world's frame, after the pass has left the player's
+    // own: the carry is the object's x move, or with gameplay rotated (+1971)
+    // its y move, put on the player along that same world axis.
+    // (objectRise's `swapped` picks the x of the move.) [:158880-158905]
+    const move = Math.fround(Math.fround(this.objectRise(i, !p.rotated)) + grown);
+    if (move === 0) return;
+    if (p.rotated) p.setY(p.y + move);
+    else p.setX(p.x + move);
+  }
+
+  /**
+   * performSlideCheck: a platformer player on, or just off, a slope steeper
+   * than 40° that is not upside down for it and is no Grip Slope slides down
+   * it — to the left on one that rises to the right, to the right on one
+   * that falls, and the other way round with its gravity turned over. The
+   * slope is the one last landed on (+1280), with the angle it had then.
+   * Either side changing stamps the slide's start; the angle is kept in
+   * degrees, and the slide's mark is set, which only updateMove clears.
+   * [gdp PlayerObject::performSlideCheck, gd-ida-decomp.cpp:142631-142674;
+   *  called by postCollision :158919, in a platformer (:158849)]
+   */
+  private performSlideCheck(p: Player): void {
+    // A slope whose group has been turned off is forgotten as the pass's
+    // end begins, before this check. [gdp postCollision :158412-158414]
+    const slope = p.groundSlope >= 0 && this.triggers.objectDisabled(p.groundSlope) ? -1 : p.groundSlope;
+    const v2 = Math.abs(Math.fround(p.groundSlopeAngle * 57.296));
+    if (
+      slope >= 0 &&
+      (p.onSlope || p.wasOnSlope) &&
+      !p.slopeUpsideDown &&
+      (this.objs.flags[slope] & F_GRIP_SLOPE) === 0 &&
+      v2 > SLOPE_PLATFORMER_ICE_ANGLE
+    ) {
+      const left = p.groundSlopeUphill ? !p.flipped : p.flipped;
+      const right = !left;
+      if (left !== p.slideLeft || right !== p.slideRight) p.slideStartTick = p.clock;
+      p.slideLeft = left;
+      p.slideRight = right;
+      p.slideAngle = v2;
+      p.slideMoving = true;
+    } else {
+      p.slideLeft = false;
+      p.slideRight = false;
+    }
+  }
+
+  /**
    * postCollision's ground snap. A pass that met no floor forgets the block
    * the player last landed on (+1300), and so does one where that block moved
    * away from the feet this step. When it moved away, a player still within
@@ -2354,13 +3077,17 @@ export class SimImpl implements Sim, PlayerWorld {
    * set. Then the same for the slope it last landed on (+1280), which always
    * snaps back when it moved away. Either snap sets +1368, which the next
    * pass and the next fall read. A "non-stick" block or slope (key 289) never
-   * counts as moved; nor does the block while a slope is held. The scale
-   * trigger's share of the block's move (getScalePosDelta) is not taken out.
+   * counts as moved; nor does the block while a slope is held. A rescale of
+   * the block this step counts with its move: the y of getScalePosDelta is
+   * added to where the block is (taken off for a player upside down) before
+   * it is compared with where it was, and a block that only changed scale
+   * is looked at too. The slope's test reads its position alone.
    *
    * So a cube riding a block that a Move trigger eases down faster than it
    * falls stays on it, flat, instead of dropping off it.
    * [gdp PlayerObject::postCollision, gd-ida-decomp.cpp:158409-158414 (a
-   *  disabled group), 158923-159029 (the block), 159030-159066 (the slope),
+   *  disabled group), 158923-159029 (the block; the delta :158938-158952),
+   *  159030-159066 (the slope),
    *  159177 (+1296 cleared); 2.209 PlayerObject::postCollision @0085bba0,
    *  the same at LAB_0085c1dc]
    */
@@ -2370,7 +3097,14 @@ export class SimImpl implements Sim, PlayerWorld {
     if (p.groundSlope >= 0 && this.triggers.objectDisabled(p.groundSlope)) p.groundSlope = -1;
     const gi = p.groundObj;
     const movedAway = (i: number) => (o.flags[i] & F_NON_STICK) === 0 && g * this.objectRise(i, p.axesSwapped) < 0;
-    const moved = gi >= 0 && p.groundSlope < 0 && movedAway(gi);
+    // The y of the delta, whichever way gameplay is turned. [:158942-158951]
+    const blockAway = (i: number) => {
+      if ((o.flags[i] & F_NON_STICK) !== 0) return false;
+      const grown = this.objectScaleDelta(i)[1];
+      const rise = this.objectRise(i, p.axesSwapped);
+      return g * (grown === 0 ? rise : Math.fround(rise + g * grown)) < 0;
+    };
+    const moved = gi >= 0 && p.groundSlope < 0 && blockAway(gi);
     if (p.logBottom.length === 0 || moved) {
       p.movingGroundSnap = false;
       p.groundObj = -1;
@@ -2496,6 +3230,7 @@ export class SimImpl implements Sim, PlayerWorld {
     // trigger fires this costs one boolean.
     if (this.triggers.hasMotion) n = this.addMovedCandidates(o, this.cand, n, qx0, qy0, qx1, qy1);
     if (this.triggers.hasToggles) n = this.dropDisabled(n);
+    if (this.triggers.hasUIObjects) n = this.dropUI(n);
     return this.collectInOrder(n);
   }
 
@@ -3083,6 +3818,7 @@ export class SimImpl implements Sim, PlayerWorld {
     let n = o.hash.query(x0, y0, x1, y1, cand, this.stamp, ++this.stampId);
     if (this.triggers.hasMotion) n = this.addMovedCandidates(o, cand, n, x0, y0, x1, y1);
     if (this.triggers.hasToggles) n = this.dropDisabled(n);
+    if (this.triggers.hasUIObjects) n = this.dropUI(n);
     const s = COLLISION_SECTION_SCALE;
     const col0 = x0 * s - 1 > 0 ? Math.trunc(x0 * s - 1) : 0;
     const col1 = Math.trunc(x1 * s + 1);
@@ -3147,14 +3883,45 @@ export class SimImpl implements Sim, PlayerWorld {
     const kind = o.kind[i];
     const slot = o.slot[i];
     const s = this.objState[slot];
-    if (!touching) {
-      if ((s & touchBit) !== 0) this.setObjState(slot, s & ~touchBit);
-      return false;
-    }
+    // An object the pass meets and finds clear is left as it is: the touch
+    // runs out by itself at the end of the first step that does not renew it.
+    if (!touching) return false;
     const firstTouch = (s & touchBit) === 0;
-    if (firstTouch) this.setObjState(slot, s | touchBit);
+    // A blue pad that would turn the player the way it already falls goes
+    // back before canBeActivatedByPlayer, which is what records the touch.
+    // [gdp GJBaseGameLayer::gravBumpPlayer :463229-463239]
+    const unrecorded =
+      kind === K_PAD && PAD_TYPES[o.param[i]] === "blue" && p.flipped === !this.facingDown(p, i);
+    if (!unrecorded) {
+      if (firstTouch) this.setObjState(slot, s | touchBit);
+      const key = slot * 2 + (p.playerNo === 1 ? 0 : 1);
+      if (!this.touchedNow.includes(key)) this.touchedNow.push(key);
+    }
     switch (kind) {
       case K_PORTAL:
+        if (P_SPEED_BASE <= o.param[i] && o.param[i] < P_SPEED_BASE + 5 && (o.flags[i] & F_MULTI) === 0) {
+          // A speed portal without key 87 has two gates. One not
+          // multi-activate that any touch has marked used is skipped by the
+          // pass for both players. Past that it fires while its trigger
+          // record, this player's or the one both share, is clear; and fired
+          // or not, the touch marks it used. A checkpoint keeps the record
+          // and not the mark (see respawnFrom).
+          // [gdp collisionCheckObjects :463439, case 0x14 :463671-463674;
+          //  playerTouchedTrigger :456781-456825 (the record :456793-456822,
+          //  triggerActivated :456823); EffectGameObject::triggerActivated
+          //  :298093-298099]
+          const f = o.flags[i];
+          if ((f & F_SINGLE) !== 0 && (s & ST_SPENT) !== 0) break;
+          const record = (f & F_SHARED) !== 0 ? ST_ACT_P1 : actBit;
+          const fire = (s & record) === 0;
+          // hasBeenActivated, by either player, which the portal's circle asks.
+          // [gdp EnhancedGameObject::hasBeenActivated :164149-164157]
+          const first = (s & ST_SPENT) === 0;
+          const next = this.objState[slot] | record | ST_SPENT;
+          if (next !== this.objState[slot]) this.setObjState(slot, next);
+          if (fire) this.applyPortal(p, i, first);
+          break;
+        }
         if (this.canActivate(o.flags[i], s, firstTouch, actBit)) {
           const f = o.flags[i];
           // hasBeenActivated, by either player, which a speed portal's circle
@@ -3162,7 +3929,7 @@ export class SimImpl implements Sim, PlayerWorld {
           //  triggerActivated :298093-298101, EnhancedGameObject::
           //  hasBeenActivated :164149-164157]
           const first = (f & F_MULTI) !== 0 || (s & (ST_ACT_P1 | ST_ACT_P2)) === 0;
-          if ((f & F_MULTI) === 0) this.setObjState(slot, this.objState[slot] | ((f & F_SHARED) !== 0 ? ST_ACT_P1 | ST_ACT_P2 : actBit));
+          if ((f & F_MULTI) === 0) this.setObjState(slot, this.objState[slot] | actBit);
           this.applyPortal(p, i, first);
           return o.param[i] === P_TP_LINKED_ENTRY || o.param[i] === P_TP_TARGET_ENTRY;
         }
@@ -3173,11 +3940,6 @@ export class SimImpl implements Sim, PlayerWorld {
         if (this.canActivate(o.flags[i], s, firstTouch, actBit)) {
           if (this.applyPad(p, i)) {
             if ((o.flags[i] & F_MULTI) === 0) this.setObjState(slot, this.objState[slot] | actBit);
-          } else if ((o.flags[i] & F_MULTI) !== 0) {
-            // gravBumpPlayer turns back before canBeActivatedByPlayer, which
-            // is what records the touch, so for a multi-activate pad the
-            // next pass is still a fresh entry. [gd-ida-decomp.cpp:463237-463239]
-            this.setObjState(slot, this.objState[slot] & ~touchBit);
           }
         }
         break;
@@ -3215,15 +3977,25 @@ export class SimImpl implements Sim, PlayerWorld {
         break;
       }
       case K_CHECKPOINT:
+        // Touched, it lights up and stays lit, whether or not it fires.
+        // [gdp GJBaseGameLayer::playerTouchedTrigger :456825 →
+        //  CheckpointGameObject::triggerActivated :312199-312214 (+1635)]
+        this.triggers.litCheckpoints.add(i);
         if ((s & ST_ACT_P1) === 0) {
           this.setObjState(slot, this.objState[slot] | ST_ACT_P1);
           this.emit("checkpoint", p.playerNo, i);
           // In a platformer the layer notes it and lays the checkpoint down
-          // once the step is over; in a classic level it only flashes.
+          // once the step is over; in any level lightning strikes it, unless
+          // it has no effects.
           // [gdp CheckpointGameObject::triggerObject :297595-297599 →
           //  PlayLayer::checkpointActivated :86960-86965 (+12104, platformer
-          //  only) → GJBaseGameLayer::checkpointActivated :433324-433357]
+          //  only) → GJBaseGameLayer::checkpointActivated :433324-433361
+          //  (+900 at :433344-433345)]
           if (this.platformer) this.triggers.pendingCheckpoint = i;
+          if ((this.effectBits(i) & EFFECT_NONE) === 0) {
+            const [cx, cy] = this.triggers.objectPosition(i);
+            this.screenEffects.push({ kind: "checkpointBolt", player: p.playerNo, object: i, speed: p.speed, x: cx, y: cy, x2: cx, y2: cy });
+          }
         }
         break;
       default:
@@ -3569,13 +4341,23 @@ export class SimImpl implements Sim, PlayerWorld {
     this.hashDirty = true;
   }
 
-  /** After a teleport nothing near the old position is being touched any more. */
-  private clearTouchBits(p: Player): void {
-    const bit = p.playerNo === 1 ? ST_TOUCH_P1 : ST_TOUCH_P2;
-    const st = this.objState;
-    for (let s = 0; s < st.length; s++) {
-      if ((st[s] & bit) !== 0) this.setObjState(s, this.objState[s] & ~bit);
+  /**
+   * The end of a step: every touch the step did not renew loses its bit, so
+   * an object the player has left, or that has left the player — moved off,
+   * switched off, or left behind by a teleport — can fire again, and one
+   * still overlapped after a teleport cannot.
+   * [gdp GJGameState::processStateTriggers :417693-417713]
+   */
+  private expireTouches(): void {
+    const now = this.touchedNow;
+    for (const key of this.touched) {
+      if (now.includes(key)) continue;
+      const slot = key >> 1;
+      const bit = (key & 1) === 0 ? ST_TOUCH_P1 : ST_TOUCH_P2;
+      if ((this.objState[slot] & bit) !== 0) this.setObjState(slot, this.objState[slot] & ~bit);
     }
+    this.touched = now;
+    this.touchedNow = [];
   }
 
   // ---------------------------------------------------------------------------
@@ -3599,6 +4381,12 @@ export class SimImpl implements Sim, PlayerWorld {
       //  :463553-463558]
       this.meet(p, i);
       this.matchDualGravity(p, mode);
+      // The level's glitter: every mode portal but the four flying ones
+      // turns it off, and those four turn it on, whether the player's mode
+      // changes or not. [gdp playerWillSwitchMode :462531-462533 (types 5,
+      //  19, 26, 41); switchToFlyMode :420245 -> PlayLayer::toggleGlitter
+      //  :87773-87788]
+      this.triggers.visual.glitter = mode === "ship" || mode === "ufo" || mode === "wave" || mode === "swing";
       // Mode portal Event, as playerWillSwitchMode raises before the switch.
       // [gdp playerWillSwitchMode :462528-462530; gameEventToString 26-33]
       const modeEvent = MODE_PORTAL_EVENTS[mode] ?? 0;
@@ -3630,6 +4418,9 @@ export class SimImpl implements Sim, PlayerWorld {
       //  updateTimeMod(…, 0, …) stores it :421479-421483]
       const speed = (code - P_SPEED_BASE) as Speed;
       this.pendingSpeed = speed;
+      // Its no-effects flag is queued with it, the last portal's for both.
+      // [gdp triggerObject :315480 (+900) → updateTimeMod :421482-421483]
+      this.pendingSpeedQuiet = (this.effectBits(i) & EFFECT_NONE) !== 0;
       // playShineEffect's circle, the first time the portal fires, unless it
       // has no effects or is hidden: a hidden object is never parented, and
       // the circle wants a parent. Whether it is drawn at all, its opacity,
@@ -3671,7 +4462,25 @@ export class SimImpl implements Sim, PlayerWorld {
         const was = this.p1.mirrored;
         this.p1.mirrored = mirrored;
         if (this.p2) this.p2.mirrored = mirrored;
-        if (mirrored !== was && (this.effectBits(i) & EFFECT_NONE) === 0) this.portalWave(this.p1, mirrored ? "mirrorOn" : "mirrorOff");
+        if (mirrored !== was) {
+          // The view turning stops player 1's streak hard. A portal with no
+          // effects turns it at once; any other tweens the flip over 0.4 s,
+          // from where it is if it was already turning, and tells both
+          // players of a dual, whose streaks stop hard too.
+          // [gdp GJBaseGameLayer::toggleFlipped :449100-449158 (a3, the
+          //  portal's +900, at :449126-449129; +870 the dual);
+          //  PlayerObject::levelWillFlip :147801-147806]
+          this.p1.deactivateStreak(true);
+          if ((this.effectBits(i) & EFFECT_NONE) === 0) {
+            this.portalWave(this.p1, mirrored ? "mirrorOn" : "mirrorOff");
+            this.mirrorFlipTicks = MIRROR_FLIP_TICKS;
+            if (this.dual && this.p2) this.p2.deactivateStreak(true);
+          }
+          // A portal with no effects sets the flip's value and leaves a
+          // tween already running, and its end (+869), as they are, so the
+          // clock is not touched. [gdp :449126-449129; flipFinished
+          //  :433152-433162, asked for at GJBaseGameLayer::update :470073-470075]
+        }
         this.triggers.gameEvent(mirrored ? EVENT_PORTAL_MIRROR_ON : EVENT_PORTAL_MIRROR_OFF, 0, p.playerNo);
         this.emit("portal", p.playerNo, i, mirrored ? "mirrorOn" : "mirrorOff");
         break;
@@ -3681,12 +4490,17 @@ export class SimImpl implements Sim, PlayerWorld {
         const mini = code === P_SIZE_MINI;
         const was = p.mini;
         this.meet(p, i);
-        p.setMini(mini);
+        p.setMini(mini, true);
         // togglePlayerScale's two circles, as the size changes, unless the
         // portal has no effects. [gdp collisionCheckObjects cases 0x11 and
         //  0x12 :463629-463660; PlayerObject::togglePlayerScale
         //  :150364-150380, :150466-150499]
         if (mini !== was && (this.effectBits(i) & EFFECT_NONE) === 0) {
+          // The lightning first, down onto what the player last met (+2032),
+          // which is this portal. [gdp togglePlayerScale :150483-150494 →
+          //  GJBaseGameLayer::lightningFlash :433380-433404]
+          const [bx, by] = this.triggers.objectPosition(i);
+          this.screenEffects.push({ kind: "sizeBolt", mini, player: p.playerNo, object: i, speed: p.speed, x: bx, y: by, x2: bx, y2: by });
           this.portalWave(p, mini ? "mini" : "normal");
           this.wave("scale", p, -1, mini ? "mini" : "normal");
         }
@@ -3700,6 +4514,12 @@ export class SimImpl implements Sim, PlayerWorld {
         if (!this.dual) {
           this.portalCameraMode(i);
           this.enterDual(p, i);
+          // A dual portal that starts a dual is a mode switch that is not a
+          // flying one, so it turns the level's glitter off.
+          // [gdp GJBaseGameLayer::toggleDualMode :462663 ->
+          //  playerWillSwitchMode :462531-462533 -> PlayLayer::toggleGlitter
+          //  :87773-87788]
+          this.triggers.visual.glitter = false;
           // A circle on each player, whatever the portal's switches.
           // [gdp GJBaseGameLayer::toggleDualMode :462656-462660]
           this.wave("dual", this.p1, -1, "");
@@ -3775,6 +4595,14 @@ export class SimImpl implements Sim, PlayerWorld {
    *  flipGravity :151121-151178]
    */
   private gravityPortal(p: Player, portal: number, flipped: boolean): void {
+    // The layer's gravity lines, asked for before the flip: by the two
+    // one-way portals only when the player's gravity is the other one, by
+    // the toggle portal always (for the other one), and by none with no
+    // effects (+900 alone; a hidden portal still sweeps).
+    // [gdp collisionCheckObjects :463498-463499 (type 3), :463525-463526
+    //  (type 4), :463834-463837 (type 0x2A) -> vtable +716,
+    //  PlayLayer::playGravityEffect :94065]
+    if (p.flipped !== flipped && (this.effectBits(portal) & EFFECT_NONE) === 0) this.gravityEffect(p, flipped);
     this.meet(p, portal);
     const was = p.flipped;
     const other = this.flipGravity(p, flipped);
@@ -3824,6 +4652,8 @@ export class SimImpl implements Sim, PlayerWorld {
     p.teleported = true;
     const g = GAME_GROUND_Y;
     const [fromX, fromY] = this.triggers.objectPosition(from);
+    const beforeX = p.worldX;
+    const beforeY = p.worldY;
     let facing: number;
     if (target !== -1) {
       let x: number;
@@ -3872,6 +4702,31 @@ export class SimImpl implements Sim, PlayerWorld {
       if (target === LINKED_EXIT) this.meet(p, from, true);
       else this.meet(p, target);
       if (effects) this.portalWave(p, "teleportOut");
+      // The lightning, in the player's colour, with the scene's flash: from
+      // the portal to its exit, or for a Teleport trigger (3022) from where
+      // the player was to where it now is. A linked exit stands beside its
+      // portal (drawList.linkedExitOffset).
+      // [gdp GJBaseGameLayer::teleportPlayer :462430-462447 (v7 at :462317)
+      //  → lightningFlash :433247-433306; getTeleportXOff :310694-310719]
+      if (effects) {
+        const sender = this.level.objects[from];
+        let x1 = fromX;
+        let y1 = fromY;
+        let x2: number;
+        let y2: number;
+        if (sender.id === TELEPORT_TRIGGER_ID) {
+          x1 = beforeX;
+          y1 = beforeY;
+          x2 = p.worldX;
+          y2 = p.worldY;
+        } else if (target === LINKED_EXIT) {
+          x2 = fromX - Math.abs(10 * sender.scaleX * Math.cos((sender.rotation * Math.PI) / 180));
+          y2 = fromY + this.objs.param2[from];
+        } else {
+          [x2, y2] = this.triggers.objectPosition(target);
+        }
+        this.screenEffects.push({ kind: "bolt", player: p.playerNo, object: from, speed: p.speed, x: x1, y: y1, x2, y2 });
+      }
     }
     if (target !== -1) this.afterTeleport(p);
     // Key 347 redirects the current velocity; else key 345's push. Key 591
@@ -3927,7 +4782,6 @@ export class SimImpl implements Sim, PlayerWorld {
     p.lastGroundY = Number.NaN;
     // A teleport clears the fall-start marker. [gdp teleportPlayer :462334]
     p.fallStartY = 0;
-    this.clearTouchBits(p);
   }
 
   /**
@@ -3967,6 +4821,9 @@ export class SimImpl implements Sim, PlayerWorld {
     this.dualPortal = portal;
     if (portal !== null) this.modePortal = portal;
     this.p2 = this.spawnPlayer2();
+    // Player 2 is shown or hidden as player 1 is.
+    // [gdp PlayerObject::spawnFromPlayer :153371-153374]
+    this.triggers.dualStarted();
     this.updateCorridor(p, p.mode);
     this.hashDirty = true;
   }
@@ -4000,6 +4857,7 @@ export class SimImpl implements Sim, PlayerWorld {
     if (this.inLocalFrame) swapPlayerAxes(p2);
     p2.mirrored = p1.mirrored;
     p2.rawHeld = p1.rawHeld;
+    p2.downJump = p1.rawHeld;
     p2.holdTicks = p1.holdTicks;
     const linked = !this.triggers.visual.options.unlinkDualGravity;
     p2.flipGravity(linked ? !p1.flipped : p1.flipped);
@@ -4009,6 +4867,7 @@ export class SimImpl implements Sim, PlayerWorld {
     if (this.level.header.twoPlayer) {
       p2.releaseButton();
       p2.rawHeld = this.rawJump2;
+      p2.downJump = this.rawJump2;
       p2.holdTicks = -1;
     }
     return p2;
@@ -4024,6 +4883,11 @@ export class SimImpl implements Sim, PlayerWorld {
     // place — where it is, its gravity, its mode — and play goes on from there.
     // [gdp GJBaseGameLayer::toggleDualMode :462667-462676]
     if (p === this.p2) {
+      // Player 1's wave band, as it stood, is left to fade: the test is on
+      // its mode before it takes player 2's, and only when the other player
+      // took the portal. [gdp GJBaseGameLayer::toggleDualMode :462665-462666
+      //  (PlayerObject::createFadeOutDartStreak :143417-143444)]
+      if (this.p1.mode === "wave") this.p1.streakCut++;
       this.p1.copyAttributes(p);
       // Player 2's rotated pass has player 2 in its own frame, not player 1.
       if (this.inLocalFrame) swapPlayerAxes(this.p1);
@@ -4114,6 +4978,9 @@ export class SimImpl implements Sim, PlayerWorld {
       case "blue":
         // Launches, then flips, so the flip halves the launch: 12.8 lands as
         // 6.4. Neither half touches the held jump or the accelerating flag.
+        // The gravity lines, unless the pad has no effects.
+        // [gdp GJBaseGameLayer::gravBumpPlayer :463244-463245]
+        if ((this.effectBits(i) & EFFECT_NONE) === 0) this.gravityEffect(p, target);
         p.propellPlayer(PAD_BLUE_BUMP);
         this.flipGravity(p, target);
         p.padRingRelated = true; // +1600 [463255]
@@ -4128,6 +4995,9 @@ export class SimImpl implements Sim, PlayerWorld {
         // speed for the rest of its window. The accumulator is left alone.
         if (this.padsEndRobotHold) p.robotHoldEnded = true;
         p.propellPlayer(getBumpMod(p, type));
+        // A platformer cube standing still squashes off the pad, further
+        // off the red one. [gdp PlayerObject::bumpPlayer :157068-157075]
+        if (this.platformer && !p.spinning) p.animatePlatformerJump(type === "red" ? 1.2 : 1);
         // The red pad lets a flying player past its caps; yellow and pink
         // take that away, so the next tick holds it to them — the yellow
         // pad's 16, then 8. The red pad also forgets where the player was
@@ -4200,6 +5070,10 @@ export class SimImpl implements Sim, PlayerWorld {
       this.setObjState(slot, this.objState[slot] | (p.playerNo === 1 ? ST_ACT_P1 : ST_ACT_P2));
     }
     this.applyOrb(p, i);
+    // The orb's bounce, for every orb that fires, outside the circle's gates.
+    // [gdp PlayerObject::ringJump LABEL_153 :159956-159958
+    //  (EffectGameObject::playTriggerEffect; +549 is the editor)]
+    this.ringHits.push(i);
     // Its circle, unless the ring was taken before, has no effects or is the
     // toggle block; then it powers off. [PlayerObject::ringJump :159948-159955
     //  (the gates; 768 is hasBeenActivated), :160027-160050 (the circle),
@@ -4231,12 +5105,17 @@ export class SimImpl implements Sim, PlayerWorld {
       case "green":
         // Flips first, so the launch reads the new gravity and nothing halves it. [160225-160262]
         this.flipGravity(p, !p.flipped);
+        // The gravity lines for the gravity it now has, unless the orb has
+        // no effects. [gdp PlayerObject::ringJump :160225-160241 (v7 +900)]
+        if ((this.effectBits(i) & EFFECT_NONE) === 0) this.gravityEffect(p, p.flipped);
         p.ringLaunch(type);
         break;
       case "blue":
         // Launches first and flips after, so the flip halves the launch. [160262, 160289-160322]
         p.ringLaunch(type);
         this.flipGravity(p, !p.flipped);
+        // [gdp PlayerObject::ringJump :160290-160306 (v7 +900)]
+        if ((this.effectBits(i) & EFFECT_NONE) === 0) this.gravityEffect(p, p.flipped);
         break;
       case "black":
         p.dropRingLaunch();
@@ -4248,7 +5127,12 @@ export class SimImpl implements Sim, PlayerWorld {
       case "dashGravity":
         // The flip comes first, then the dash sets the velocity it runs at.
         // Neither touches the press. [160089-160139]
-        if (type === "dashGravity") this.flipGravity(p, !p.flipped);
+        if (type === "dashGravity") {
+          this.flipGravity(p, !p.flipped);
+          // The gravity lines, whatever the orb's own effects switch says.
+          // [gdp PlayerObject::ringJump :160104-160116]
+          this.gravityEffect(p, p.flipped);
+        }
         this.startDash(p, i);
         break;
       case "teleport":
@@ -4284,6 +5168,8 @@ export class SimImpl implements Sim, PlayerWorld {
     p.dashClock = p.clock;
     p.lastLandTick = -1e9;
     p.stopRotation();
+    // [gdp startDashing :148586-148587]
+    if (this.platformer && p.isInNormalMode()) p.stopPlatformerJumpAnimation();
     p.dashOrbIdx = i;
     if (this.platformer) this.platformerDash(p, i);
     else this.classicDash(p, i);
@@ -4558,6 +5444,7 @@ export class SimImpl implements Sim, PlayerWorld {
       const slot = o.slot[i];
       if (slot >= 0 && (this.objState[slot] & ST_DESTROYED) !== 0) continue;
       if (this.triggers.hasToggles && this.triggers.objectDisabled(i)) continue;
+      if (this.triggers.hasUIObjects && this.triggers.isUIObject(i)) continue;
       if (!rectsTouch(x0, y0, x1, y1, o.x0[i], o.y0[i], o.x1[i], o.y1[i])) continue;
       out[m++] = i;
     }
@@ -4577,6 +5464,7 @@ export class SimImpl implements Sim, PlayerWorld {
       const i = out[k];
       if (o.kind[i] !== K_HAZARD) continue;
       if (this.triggers.hasToggles && this.triggers.objectDisabled(i)) continue;
+      if (this.triggers.hasUIObjects && this.triggers.isUIObject(i)) continue;
       let hit: boolean;
       switch (o.shape[i]) {
         case S_OBB:
@@ -4677,11 +5565,13 @@ export class SimImpl implements Sim, PlayerWorld {
       ground: { ...this.ground, tween: this.ground.tween ? { ...this.ground.tween } : null },
       camera: this.snapshotCamera(),
       dual: this.dual,
+      mirrorFlipTicks: this.mirrorFlipTicks,
       modePortal: this.modePortal,
       dualPortal: this.dualPortal,
       corridorFree: this.corridorFree,
       corridorNoSnap: this.corridorNoSnap,
       objState: this.objState,
+      touched: this.touched.length === 0 && this.touchedNow.length === 0 ? NO_TOUCHES : [...this.touched, ...this.touchedNow],
       motion: this.motion,
       motionLen: this.motionLen,
       motionTick: this.motionTick,
@@ -4691,6 +5581,7 @@ export class SimImpl implements Sim, PlayerWorld {
       lastPlayerY: this.lastPlayerY,
       end: this.end,
       endFlight: this.endFlight ? { ...this.endFlight } : null,
+      endPortal: this.endPortal ? { ...this.endPortal } : null,
       placed: false,
       respawnGroup: 0,
     };
@@ -4713,19 +5604,22 @@ export class SimImpl implements Sim, PlayerWorld {
     this.ground = { ...d.ground, tween: d.ground.tween ? { ...d.ground.tween } : null };
     this.camera.copyFrom(d.camera);
     this.dual = d.dual;
+    this.mirrorFlipTicks = d.mirrorFlipTicks;
     this.modePortal = d.modePortal;
     this.dualPortal = d.dualPortal;
     this.corridorFree = d.corridorFree;
     this.corridorNoSnap = d.corridorNoSnap;
     this.objState = d.objState;
     this.objStateShared = true;
+    this.touched = d.touched.length === 0 ? [] : d.touched.slice();
+    this.touchedNow = [];
     this.motion = d.motion;
     this.motionLen = d.motionLen;
     this.motionTick = d.motionTick;
     this.motionShared = true;
     this.motionGen++;
     for (let k = 0; k < this.motionLen; k++) {
-      const i = this.motion[k * 3];
+      const i = this.motion[k * MOTION_STRIDE];
       this.motionSlot[i] = k;
       this.motionSlotGen[i] = this.motionGen;
     }
@@ -4734,11 +5628,14 @@ export class SimImpl implements Sim, PlayerWorld {
     this.lastPlayerY = d.lastPlayerY;
     this.end = d.end;
     this.endFlight = d.endFlight ? { ...d.endFlight } : null;
+    this.endPortal = d.endPortal ? { ...d.endPortal } : null;
     this.checkpointMarked = null;
     this.pendingSpeed = -1;
     this.syncGeometry(false);
     if (this.events.length > d.eventsLen) this.events.length = d.eventsLen;
     this.waves.length = 0;
+    this.ringHits.length = 0;
+    this.screenEffects.length = 0;
     this.ringPower.clear();
     this.forgetMet();
     this.hashDirty = true;
@@ -4772,11 +5669,36 @@ export class SimImpl implements Sim, PlayerWorld {
   }
 
   respawnFrom(s: SimSnapshot): number {
+    // With checkpoints disabled every checkpoint object goes back to its
+    // unlit art on a reset. [gdp CheckpointGameObject::resetObject
+    //  :312412-312414 ("0146")]
+    if (this.noCheckpoints) this.triggers.litCheckpoints.clear();
     const levelTime = this.triggers.levelTime;
     // The band's last top is the layer's, and a reset leaves it as the dead
     // run left it. [gdp GJBaseGameLayer::update :469967, its only writer]
     const lastMaxPortalY = this.lastMaxPortalY;
+    // The marked items and timers are not in a checkpoint: they stay as the
+    // dead run left them. [gdp GJEffectManager::loadFromState :491366-491402]
+    const persistent = this.triggers.persistentCarry();
+    // Nor is the middleground's shown-or-hidden flag: a checkpoint puts back
+    // the ground's alone. [gdp PlayLayer::loadFromCheckpoint :105587;
+    //  toggleMGVisibility :87583-87591]
+    const middleground = this.triggers.middlegroundCarry();
+    // Nor the attempt label's hidden flag, which only the Options trigger
+    // writes. [gdp PlayLayer::toggleHideAttempts :87699-87726 (+11643)]
+    const hideAttempts = this.triggers.hideAttemptsCarry();
     this.restore(s);
+    this.triggers.keepMiddleground(middleground);
+    this.triggers.keepHideAttempts(hideAttempts);
+    // The reset turns the glitter off, and loading each player turns it on
+    // again for one that flies. [gdp PlayLayer::resetLevel :105838, then
+    //  loadFromCheckpoint :105567-105570 -> PlayerObject::loadFromCheckpoint
+    //  :161657-161665ff -> switchToFlyMode :420245]
+    this.triggers.visual.glitter = this.p1.isFlying || (this.dual && this.p2 !== null && this.p2.isFlying);
+    // A checkpoint's mirrored view is set at once: no flip is under way.
+    // [gdp GJBaseGameLayer::toggleFlipped :449126-449129]
+    this.mirrorFlipTicks = 0;
+    this.triggers.keepPersistent(persistent);
     this.lastMaxPortalY = lastMaxPortalY;
     this.triggers.respawned(levelTime);
     // Checkpoint Respawn. [gdp PlayLayer::resetLevel :105975]
@@ -4798,6 +5720,19 @@ export class SimImpl implements Sim, PlayerWorld {
       p.forceIds.length = 0;
       p.forceSlide = false;
       p.teleported = false;
+      // The controls come back, and a steep slope's slide and what it left
+      // are forgotten. [resetObject :153591-153602]
+      p.controlsOff = false;
+      p.resetSlide();
+      // The checkpoint's copy of a jump squash is not played again: the game
+      // keeps no action in a checkpoint, and by the respawn the one that was
+      // running at the death has run out (0.5 s).
+      p.stopPlatformerJumpAnimation();
+      // Nor is a UFO click's burst. [gdp PlayerObject::resetAllParticles :142181-142198]
+      p.burstAt = -1;
+      // A size portal's bounce is not in a checkpoint either: the size is
+      // set at once (+1601). [gdp togglePlayerScale :150470-150475]
+      p.updatePlayerScale();
       // A moving platform's speeds go with the reset. [resetObject :153580-153583]
       p.platformYVel = 0;
       p.lastPlatformYVel = 0;
@@ -4805,8 +5740,11 @@ export class SimImpl implements Sim, PlayerWorld {
       // The block and slope it stood on go too. [resetObject :153571-153574]
       p.groundObj = -1;
       p.groundSlope = -1;
+      p.carrySlope = -1;
       p.movingGroundSnap = false;
       p.movingObj = -1;
+      // The landing an automatic checkpoint waits for. [resetObject :153634]
+      p.checkpointLanding = false;
       // Where it last met the ground: the reset zeroes it, and the checkpoint
       // does not keep it. [resetObject :153635]
       p.lastGroundY = Number.NaN;
@@ -4829,6 +5767,8 @@ export class SimImpl implements Sim, PlayerWorld {
       p.releaseButton();
       p.leftHeld = false;
       p.rightHeld = false;
+      p.downJump = false;
+      p.downDir = 0;
       p.setYVelocity(0);
       p.onGround = false;
     }
@@ -4848,6 +5788,22 @@ export class SimImpl implements Sim, PlayerWorld {
       const slot = this.baseObjs.slot[i];
       if ((this.objState[slot] & ST_ACT_P1) !== 0) this.setObjState(slot, this.objState[slot] & ~ST_ACT_P1);
     }
+    // The reset clears every object's "used" flags, and the checkpoint puts
+    // them back only on the objects of the game's fixed list (pads, rings,
+    // the mode and gravity portals...). The speed portals are not on it, so
+    // theirs stay clear; the trigger records, which decide whether one fires,
+    // the checkpoint keeps. So the player who had not fired a single-use
+    // speed portal can fire it once after the respawn, if it gets there
+    // before the other touches it again.
+    // [gdp EnhancedGameObject::canAllowMultiActivate :163950-164022;
+    //  PlayLayer::scanActiveSaveObjects :92025-92096; saveActiveSaveObjects
+    //  :101564-101581; loadActiveSaveObjects :92150-92167;
+    //  EnhancedGameObject::resetObject :170054-170055;
+    //  GJEffectManager::saveToState :491189]
+    for (const i of this.speedPortals) {
+      const slot = this.baseObjs.slot[i];
+      if ((this.objState[slot] & ST_SPENT) !== 0) this.setObjState(slot, this.objState[slot] & ~ST_SPENT);
+    }
     // Key 448 spawns once the players are back, and what it fires acts at
     // once, in the checkpoint's tick. [gdp PlayLayer::resetLevel
     //  :105965-105973, after loadLastCheckpoint :105893]
@@ -4866,6 +5822,10 @@ export class SimImpl implements Sim, PlayerWorld {
 
   setPractice(on: boolean): void {
     this.practice = on;
+  }
+
+  checkpointLit(index: number): boolean {
+    return this.triggers.litCheckpoints.has(index);
   }
 
   objectDestroyed(index: number): boolean {
@@ -4958,8 +5918,9 @@ export class SimImpl implements Sim, PlayerWorld {
       const t = Math.fround(Math.fround(this.tick) / Math.fround(steps));
       return t < 0 ? 0 : t > 1 ? 1 : t;
     }
-    const len = this.level.lengthUnits;
-    if (len <= 0) return 0;
+    // The level's length is the end portal's x. [gdp :91469 (float 2736)]
+    const len = this.endX;
+    if (!(len > 0) || len === Number.POSITIVE_INFINITY) return 0;
     const v = this.p1.x / len;
     return v < 0 ? 0 : v > 1 ? 1 : v;
   }

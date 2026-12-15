@@ -17,6 +17,7 @@
 //  posForTimeInternal :122123-122345]
 
 import type { Level, LevelObject, Speed } from "../level/types";
+import { clampGroupId } from "../level/decode";
 import { K_NONE, K_ORB, K_PAD, type ObjectSet } from "./collision";
 import { GAME_GROUND_Y } from "./constants";
 import { gameplayDirection } from "../triggers/spec";
@@ -354,7 +355,7 @@ function makeEntry(o: LevelObject, type: number, level: Level, objs: ObjectSet, 
   if (type === TELEPORT) {
     // The target group's object, else the teleport itself.
     // [sortSpeedObjects :122972-122980]
-    const target = firstMember(atoi(o.props[51]));
+    const target = firstMember(clampGroupId(atoi(o.props[51])));
     if (target >= 0) {
       toX = Math.fround(level.objects[target].x);
       toY = Math.fround(level.objects[target].y + GAME_GROUND_Y);

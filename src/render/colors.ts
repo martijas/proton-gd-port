@@ -15,10 +15,18 @@
 
 import type { ColorChannel, HsvShift, LevelHeader } from "../level/types";
 
-/** Highest channel id the game uses; 1000 and up are the named ones. */
-export const CHANNEL_COUNT = 1016;
-/** Ids past the end are clamped rather than rejected, as every accessor does. [gdp :473586] */
-const MAX_CHANNEL = CHANNEL_COUNT - 1;
+/**
+ * Channel slots the game keeps: 0..1101. 1000 and up are the named ones.
+ * [gdp GJEffectManager::getColorAction :473736-473745]
+ */
+export const CHANNEL_COUNT = 1102;
+/**
+ * The slot a channel id lands in: anything above 1100 shares slot 1101 and a
+ * negative id is slot 0, as every accessor does. [gdp
+ * GJEffectManager::getColorAction :473736-473739, getColorSprite
+ * :473586-473589, setColorAction :473704-473707]
+ */
+export const clampChannel = (id: number): number => (id > 1100 ? 1101 : id < 0 ? 0 : id);
 
 /**
  * The channels the game names rather than numbers. Six of these are already
@@ -340,6 +348,8 @@ export interface ColorFade {
   current: Rgb;
   currentOpacity: number;
   finished: boolean;
+  /** A copy channel's shift comes in over the fade rather than at full strength. */
+  animateHsv?: boolean;
   /** The colour trigger that started it, and its control id, for Stop. */
   trigger?: number;
   controlId?: number;
@@ -425,6 +435,8 @@ export interface ColorChange {
   copyId: number;
   copyHsv: HsvShift | null;
   copyOpacity: boolean;
+  /** Key 210: ramp the copy shift in over the fade. */
+  animateHsv?: boolean;
   /** The colour trigger that started it, and its control id, for Stop. */
   trigger?: number;
   controlId?: number;
@@ -455,7 +467,27 @@ export class ColorTable implements ColorSource {
   private readonly copyId = new Int32Array(CHANNEL_COUNT);
   private readonly copyHsv: (HsvShift | null)[] = new Array(CHANNEL_COUNT).fill(null);
   private readonly copyOpacity = new Uint8Array(CHANNEL_COUNT);
-  private readonly resolving = new Uint8Array(CHANNEL_COUNT);
+  /**
+   * Set on a copy channel whose link would have closed a ring of copies, by
+   * the last rebuild's link pass: it stays as it was when the channel stops
+   * copying, and only loading a snapshot clears it. Such a channel is not
+   * pre-shifted.
+   * [gdp ColorAction +122: GJEffectManager::processInheritedColors :474756
+   *  (cleared), :474798 (set); calculateBaseActiveColors :473446 (read)]
+   */
+  private readonly looped = new Uint8Array(CHANNEL_COUNT);
+  /**
+   * The copy channels, in the order each began copying. One that is set
+   * again while it still copies keeps its place; one that stops leaves.
+   * [gdp GJEffectManager::colorActionChanged :473876-473885 (the dictionary
+   *  at +408, by channel: setObject of the action already there moves
+   *  nothing, getColorAction :473731-473746 hands back the same one)]
+   */
+  private inheritOrder: number[] = [];
+  /** The channel each copy channel is linked to this rebuild, or -1. */
+  private readonly parent = new Int32Array(CHANNEL_COUNT);
+  /** Copy channels already computed this rebuild. [gdp ColorAction +120] */
+  private readonly inherited = new Uint8Array(CHANNEL_COUNT);
   private fades: ColorFade[] = [];
   private channelPulses: PulseAction[] = [];
   private groupPulses = new Map<number, PulseAction[]>();
@@ -464,7 +496,7 @@ export class ColorTable implements ColorSource {
   /** The icon colours as chosen, before `resolve` strengthens them into `p1` and `p2`. */
   private icon1: Rgb = { ...this.p1 };
   private icon2: Rgb = { ...this.p2 };
-  /** Channels whose copy source formed a loop; the HUD can show them. */
+  /** Copy channels the last rebuild found closing a ring of copies; the HUD can show them. */
   readonly cycles: number[] = [];
 
   private constructor() {
@@ -517,25 +549,42 @@ export class ColorTable implements ColorSource {
   }
 
   private setFromHeader(id: number, spec: ColorChannel): void {
-    if (id < 0 || id > MAX_CHANNEL) return;
+    // [gdp GJEffectManager::setColorAction :473704-473707]
+    id = clampChannel(id);
     const player = spec.playerColor === 1 ? this.p1 : spec.playerColor === 2 ? this.p2 : null;
     const rgb = player ?? { r: spec.r, g: spec.g, b: spec.b };
     this.base[id] = { ...rgb };
     this.opacity[id] = spec.opacity;
     this.blend[id] = spec.blending ? 1 : 0;
-    this.copyId[id] = spec.copyId > 0 ? Math.min(spec.copyId, MAX_CHANNEL) : 0;
+    this.copyId[id] = spec.copyId > 0 ? clampChannel(spec.copyId) : 0;
     this.copyHsv[id] = spec.copyHsv;
     this.copyOpacity[id] = spec.copyOpacity ? 1 : 0;
+    this.copyChanged(id);
+  }
+
+  /**
+   * A channel's copy source was written: it joins the end of the copy list
+   * if it copies and is not in it, and leaves it if it no longer copies.
+   * [gdp GJEffectManager::colorActionChanged :473876-473885]
+   */
+  private copyChanged(id: number): void {
+    const at = this.inheritOrder.indexOf(id);
+    if (this.copyId[id] > 0) {
+      if (at < 0) this.inheritOrder = [...this.inheritOrder, id];
+    } else if (at >= 0) {
+      this.inheritOrder = this.inheritOrder.filter((c) => c !== id);
+    }
   }
 
   get(id: number | null | undefined): ResolvedChannel {
-    if (id === null || id === undefined || id < 0 || id > MAX_CHANNEL) return WHITE;
-    return this.channels[id] ?? WHITE;
+    if (id === null || id === undefined) return WHITE;
+    // [gdp GJEffectManager::getColorSprite :473586-473589]
+    return this.channels[clampChannel(id)] ?? WHITE;
   }
 
   /** The un-pulsed colour, which is what a new fade starts from. */
   baseColor(id: number): Rgb {
-    return this.base[Math.min(Math.max(id, 0), MAX_CHANNEL)];
+    return this.base[clampChannel(id)];
   }
 
   /** How many channels the table holds. */
@@ -564,16 +613,22 @@ export class ColorTable implements ColorSource {
 
   /**
    * Starts a colour fade. The start colour is sampled now, from the channel's
-   * base rather than from whatever a pulse is doing to it this instant.
-   * [gdp GJBaseGameLayer::updateColor :415900-415985]
+   * base rather than from whatever a pulse is doing to it this instant; the
+   * start opacity is the one the channel shows now, a copied one included.
+   * [gdp GJBaseGameLayer::updateColor :415900-415985 (from opacity = the
+   *  sprite's +264 / 255, :415951-415955; key 210's flag :415963-415965; an
+   *  instant change writes the sprite's opacity unless the channel copies
+   *  one, :415973-415987)]
    */
   startFade(change: ColorChange): void {
-    const id = change.channel;
-    if (id < 0 || id > MAX_CHANNEL) return;
+    // Past the last slot (or negative: the compare is unsigned) is channel 0.
+    // [gdp GJBaseGameLayer::updateColor :415930-415933]
+    const id = change.channel < 0 || change.channel > 1101 ? 0 : change.channel;
     this.blend[id] = change.blending ? 1 : 0;
-    this.copyId[id] = change.copyId > 0 ? Math.min(change.copyId, MAX_CHANNEL) : 0;
+    this.copyId[id] = change.copyId > 0 ? clampChannel(change.copyId) : 0;
     this.copyHsv[id] = change.copyHsv;
     this.copyOpacity[id] = change.copyOpacity ? 1 : 0;
+    this.copyChanged(id);
     const from = { ...this.base[id] };
     const to = { r: change.r, g: change.g, b: change.b };
     const fade: ColorFade = {
@@ -582,11 +637,12 @@ export class ColorTable implements ColorSource {
       duration: change.duration,
       from,
       to,
-      fromOpacity: this.opacity[id],
+      fromOpacity: this.channels[id].a,
       toOpacity: change.opacity,
       current: from,
-      currentOpacity: this.opacity[id],
+      currentOpacity: this.channels[id].a,
       finished: false,
+      animateHsv: change.animateHsv === true,
       trigger: change.trigger,
       controlId: change.controlId,
     };
@@ -595,8 +651,9 @@ export class ColorTable implements ColorSource {
     this.stepFade(fade, 0);
     if (change.duration <= 0) {
       // An instant colour lands now rather than at the next rebuild.
+      // The fade's own opacity is already the target's (the step above).
       if (this.copyId[id] === 0) this.base[id] = { ...to };
-      if (this.copyId[id] === 0 || !change.copyOpacity) this.opacity[id] = change.opacity;
+      if (this.copyId[id] === 0 || !change.copyOpacity) this.channels[id].a = change.opacity;
     }
   }
 
@@ -615,14 +672,13 @@ export class ColorTable implements ColorSource {
 
   /** Sets a channel's opacity directly, which is what the Alpha trigger does to a channel. */
   setOpacity(id: number, opacity: number): void {
-    if (id < 0 || id > MAX_CHANNEL) return;
+    id = clampChannel(id); // [gdp GJEffectManager::getColorAction :473736-473739]
     this.opacity[id] = opacity;
     this.channels[id].a = opacity;
   }
 
   opacityOf(id: number): number {
-    if (id < 0 || id > MAX_CHANNEL) return 1;
-    return this.opacity[id];
+    return this.opacity[clampChannel(id)];
   }
 
   /**
@@ -709,11 +765,15 @@ export class ColorTable implements ColorSource {
       fade.current = multipliedColorValue(fade.from, fade.to, p);
       fade.currentOpacity = fade.fromOpacity + (fade.toOpacity - fade.fromOpacity) * p;
     }
-    // A fade on a plain channel writes straight through to the base colour; a
-    // copy channel leaves that to the inheritance pass. [gdp updateColorEffects :474242]
+    // Every fade keeps its own opacity. On a plain channel it is the one
+    // shown, and the colour writes straight through to the base; a copy
+    // channel leaves both to the inheritance pass.
+    // [gdp ColorAction::step :472959-473017 (+60); updateColorEffects
+    //  :474262-474270 (the sprite only when +116 is 0)]
+    this.opacity[fade.channel] = fade.currentOpacity;
     if (this.copyId[fade.channel] === 0) {
       this.base[fade.channel] = fade.current;
-      this.opacity[fade.channel] = fade.currentOpacity;
+      this.channels[fade.channel].a = fade.currentOpacity;
     }
   }
 
@@ -722,7 +782,7 @@ export class ColorTable implements ColorSource {
     p.value = pulseEnvelope(p.elapsed, p.fadeIn, p.hold, p.fadeOut);
   }
 
-  private readonly source = (id: number): Rgb => this.channels[Math.min(Math.max(id, 0), MAX_CHANNEL)];
+  private readonly source = (id: number): Rgb => this.channels[clampChannel(id)];
 
   /**
    * Rebuilds every channel's drawn colour from its base, in the game's order:
@@ -732,11 +792,13 @@ export class ColorTable implements ColorSource {
   process(): void {
     this.cycles.length = 0;
 
-    // 1. Everything starts from its base, copy channels pre-shifted.
+    // 1. Everything starts from its base, copy channels pre-shifted unless
+    //    the last rebuild found them closing a ring of copies.
+    //    [gdp GJEffectManager::calculateBaseActiveColors :473443-473459]
     for (let id = 0; id < CHANNEL_COUNT; id++) {
       const b = this.base[id];
       const c = this.channels[id];
-      const shifted = this.copyId[id] > 0 ? applyHsv(b, this.copyHsv[id]) : b;
+      const shifted = this.copyId[id] > 0 && this.looped[id] === 0 ? applyHsv(b, this.copyHsv[id]) : b;
       c.r = shifted.r;
       c.g = shifted.g;
       c.b = shifted.b;
@@ -748,18 +810,48 @@ export class ColorTable implements ColorSource {
     //    the one before.
     for (const p of this.channelPulses) {
       if (p.copyChannel !== 0) continue;
-      const id = p.target;
-      if (id < 0 || id > MAX_CHANNEL || this.copyId[id] !== 0) continue;
+      const id = clampChannel(p.target);
+      if (this.copyId[id] !== 0) continue;
       const out = colorForPulse(this.channels[id], p, this.source);
       this.channels[id].r = out.r;
       this.channels[id].g = out.g;
       this.channels[id].b = out.b;
     }
 
-    // 3. Copy chains, parents first.
-    this.resolving.fill(0);
-    for (let id = 0; id < CHANNEL_COUNT; id++) {
-      if (this.copyId[id] > 0 && this.resolving[id] === 0) this.resolveCopy(id, 0);
+    // 3. Copy chains. Each copy channel, in the order it began copying, is
+    //    linked to its source unless the source already leads back to it:
+    //    that one is flagged and left unlinked. Then every chain is computed
+    //    from its far end, each channel once, however long the chain.
+    //    [gdp GJEffectManager::processInheritedColors :474742-474812,
+    //     wouldCreateLoop :473551-473563, traverseInheritanceChain
+    //     :474648-474670]
+    if (this.inheritOrder.length > 0) {
+      const parent = this.parent;
+      parent.fill(-1);
+      this.inherited.fill(0);
+      for (const id of this.inheritOrder) {
+        this.looped[id] = 0;
+        const from = this.copyId[id];
+        let loop = false;
+        for (let n = from; n >= 0; n = parent[n]) {
+          if (n === id) {
+            loop = true;
+            break;
+          }
+        }
+        if (loop) {
+          this.looped[id] = 1;
+          this.cycles.push(id);
+        } else if (parent[id] < 0) {
+          parent[id] = from;
+        }
+      }
+      const chain: number[] = [];
+      for (const id of this.inheritOrder) {
+        chain.length = 0;
+        for (let n = id; n >= 0 && this.copyId[n] > 0 && this.inherited[n] === 0; n = parent[n]) chain.push(n);
+        for (let i = chain.length - 1; i >= 0; i--) this.inheritColor(chain[i]);
+      }
     }
 
     // 4. Pulses that shift another channel's colour commit together, so several
@@ -775,7 +867,7 @@ export class ColorTable implements ColorSource {
       const staged = new Map<number, Rgb>();
       for (const p of this.channelPulses) {
         if (p.copyChannel === 0) continue;
-        const id = Math.min(Math.max(p.target, 0), MAX_CHANNEL);
+        const id = clampChannel(p.target);
         staged.set(id, colorForPulse(this.channels[id], p, this.source));
       }
       for (const [id, rgb] of staged) {
@@ -800,31 +892,51 @@ export class ColorTable implements ColorSource {
     lc.b = light.b;
   }
 
-  private resolveCopy(id: number, depth: number): void {
-    if (this.resolving[id] === 2) return;
-    if (this.resolving[id] === 1 || depth > 12) {
-      // A channel that copies itself, directly or round a ring. The game has to
-      // break this somewhere too; leaving the pre-shifted base is the least
-      // surprising answer and the cycle is reported rather than hidden.
-      if (!this.cycles.includes(id)) this.cycles.push(id);
-      this.resolving[id] = 2;
-      return;
+  /**
+   * One copy channel's colour from what its source holds now: the source's
+   * colour shifted, then this channel's own pulses. It becomes the base too.
+   * While the channel's own fade has time left, the colour and opacity taken
+   * are on the way from the fade's start to the source's, and with key 210
+   * the shift comes in over the fade; only the fade's clock is looked at, so
+   * one stopped or paused part way holds there. The opacity is the fade's
+   * own, times the source's when the channel copies opacity.
+   * [gdp GJEffectManager::calculateInheritedColor :474528-474622 (once a
+   *  rebuild, +120; the blend :474542-474566, the shift :474573-474594, the
+   *  opacity :474615-474617)]
+   */
+  private inheritColor(id: number): void {
+    this.inherited[id] = 1;
+    const src = this.channels[this.copyId[id]];
+    let fade: ColorFade | undefined;
+    for (const f of this.fades) {
+      if (f.channel === id) {
+        fade = f;
+        break;
+      }
     }
-    this.resolving[id] = 1;
-    const from = this.copyId[id];
-    if (this.copyId[from] > 0) this.resolveCopy(from, depth + 1);
-    const src = this.channels[from];
-    let c: Rgb = applyHsv({ r: src.r, g: src.g, b: src.b }, this.copyHsv[id]);
+    let c: Rgb = { r: src.r, g: src.g, b: src.b };
+    let srcA = src.a;
+    if (fade && fade.duration > 0 && fade.elapsed < fade.duration) {
+      const t = Math.min(Math.max(fade.elapsed / fade.duration, 0), 1);
+      const mixed = multipliedColorValue(fade.from, c, t);
+      c = { r: mixed.r, g: mixed.g, b: mixed.b };
+      srcA = (1 - t) * fade.fromOpacity + src.a * t;
+    }
+    const shift = this.copyHsv[id];
+    if (!isIdentityHsv(shift)) {
+      const v = fade && fade.animateHsv && fade.duration > 0 ? fade.elapsed / fade.duration : 1;
+      c = applyHsv(c, v < 1 ? multipliedHsv(shift!, Math.max(v, 0)) : shift);
+    }
     for (const p of this.channelPulses) {
-      if (p.target === id && p.copyChannel === 0) c = colorForPulse(c, p, this.source);
+      // The pulse's target is clamped as step 2 does. [gdp GJEffectManager::getColorAction :473736-473739]
+      if (clampChannel(p.target) === id && p.copyChannel === 0) c = colorForPulse(c, p, this.source);
     }
     const out = this.channels[id];
     out.r = c.r;
     out.g = c.g;
     out.b = c.b;
-    if (this.copyOpacity[id] === 1) out.a = src.a;
+    out.a = this.opacity[id] * (this.copyOpacity[id] === 1 ? srcA : 1);
     this.base[id] = { r: c.r, g: c.g, b: c.b };
-    this.resolving[id] = 2;
   }
 
   // --- save / restore ---
@@ -838,6 +950,7 @@ export class ColorTable implements ColorSource {
       copyId: this.copyId.slice(),
       copyHsv: this.copyHsv.slice(),
       copyOpacity: this.copyOpacity.slice(),
+      inheritOrder: this.inheritOrder.slice(),
       fades: this.fades.map((f) => ({ ...f })),
       channelPulses: this.channelPulses.map((p) => ({ ...p })),
       groupPulses: new Map([...this.groupPulses].map(([g, l]) => [g, l.map((p) => ({ ...p }))])),
@@ -853,7 +966,19 @@ export class ColorTable implements ColorSource {
     this.blend.set(snap.blend);
     this.copyId.set(snap.copyId);
     this.copyOpacity.set(snap.copyOpacity);
-    this.fades = snap.fades.map((f) => ({ ...f }));
+    // A snapshot does not hold the ring flags: loading one makes every
+    // channel's action afresh, flag clear, so the rebuild below pre-shifts
+    // them all, a channel that copies itself included.
+    // [gdp GJEffectManager::loadFromState :491318-491325 (ColorAction::create
+    //  :472866 clears +122; ColorAction::loadFromState :473169-473206 and
+    //  saveToState :473112-473152 leave it out), then :491409-491410]
+    this.looped.fill(0);
+    this.inheritOrder = snap.inheritOrder.slice();
+    // The record has no finished flag, and a loaded action is made with it
+    // clear: a fade a Stop trigger ended early runs on from its saved time.
+    // The pause flag is in the record, so a paused one stays paused.
+    // [gdp ColorAction::loadFromState :473180-473207, ColorAction::create :472844]
+    this.fades = snap.fades.map((f) => ({ ...f, finished: f.finished && f.elapsed >= f.duration }));
     this.channelPulses = snap.channelPulses.map((p) => ({ ...p }));
     this.groupPulses = new Map([...snap.groupPulses].map(([g, l]) => [g, l.map((p) => ({ ...p }))]));
     this.process();
@@ -867,6 +992,7 @@ export interface ColorSnapshot {
   copyId: Int32Array;
   copyHsv: (HsvShift | null)[];
   copyOpacity: Uint8Array;
+  inheritOrder: number[];
   fades: ColorFade[];
   channelPulses: PulseAction[];
   groupPulses: Map<number, PulseAction[]>;

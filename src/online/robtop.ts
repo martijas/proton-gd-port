@@ -111,12 +111,18 @@ const DEMON_FACE: Record<number, number> = { 3: 7, 4: 8, 0: 6, 2: 6, 5: 9, 6: 10
 function faceOf(k: Map<string, string>): number {
   if (int(k.get("25")) === 1) return -1;
   if (int(k.get("17")) === 1) return DEMON_FACE[int(k.get("43"))] ?? 6;
-  return Math.max(0, Math.min(5, Math.round(int(k.get("9")) / 10)));
+  // Key 8 is the ratings count, key 9 their sum; four or fewer is N/A.
+  // [gdp GJGameLevel::getAverageDifficulty :269886-269895; GJGameLevel::create :270325-270331, 270478-270479]
+  const ratings = int(k.get("8"));
+  if (ratings <= 4) return 0;
+  return Math.max(0, Math.min(10, Math.round(int(k.get("9")) / ratings)));
 }
 
 function songFrom(k: Map<string, string>, songs: Map<number, OnlineSong>): OnlineSong {
   const custom = int(k.get("35"));
-  if (custom > 0) return songs.get(custom) ?? { kind: "custom", id: custom, name: `Song ${custom}`, artist: "", available: true };
+  // No song info from the server: GD's placeholder song, which a row prints as "Unknown".
+  // [gdp GJGameLevel::getSongName :270068-270074; SongInfoObject::create :397250-397281]
+  if (custom > 0) return songs.get(custom) ?? { kind: "custom", id: custom, name: `Song ${custom}`, artist: "", available: true, unknown: true };
   return { kind: "official", index: int(k.get("12")) };
 }
 
@@ -133,7 +139,8 @@ export function levelFrom(k: Map<string, string>, authors: Map<number, string>, 
     epic: Math.max(0, Math.min(3, int(k.get("42")))),
     downloads: int(k.get("10")),
     likes: int(k.get("14")),
-    length: Math.max(0, Math.min(5, int(k.get("15")))),
+    // Kept as sent, unclamped. [gdp GJGameLevel::create :270355, :270486]
+    length: int(k.get("15")),
     coins: Math.max(0, Math.min(3, int(k.get("37")))),
     verifiedCoins: int(k.get("38")) === 1,
     twoPlayer: int(k.get("31")) === 1,
@@ -141,7 +148,14 @@ export function levelFrom(k: Map<string, string>, authors: Map<number, string>, 
     version: int(k.get("5")),
     song: songFrom(k, songs),
     ...originalOf(k),
+    ...dailyOf(k),
   };
+}
+
+/** Key 41, the daily, weekly or event number; left out when there is none. [gdp GJGameLevel::create :270505-270510] */
+function dailyOf(k: Map<string, string>): { dailyId?: number } {
+  const dailyId = int(k.get("41"));
+  return dailyId > 0 ? { dailyId } : {};
 }
 
 /** Key 30, the level this one was copied from; left out when there is none. */
@@ -373,7 +387,8 @@ export async function downloadLevel(id: number): Promise<RawDownload | null> {
   if (custom > 0) {
     const info = await songInfo(custom).catch(() => null);
     if (info) songs.set(custom, publicSong(info));
-    else songs.set(custom, { kind: "custom", id: custom, name: `Song ${custom}`, artist: "", available: custom > 9_999_999 });
+    // [gdp GJGameLevel::getSongName :270068-270074; SongInfoObject::create :397250-397281]
+    else songs.set(custom, { kind: "custom", id: custom, name: `Song ${custom}`, artist: "", available: custom > 9_999_999, unknown: true });
   }
   const authorName = await authorFor(int(k.get("6")), printable(k.get("2") ?? "", 40));
   const authors = new Map<number, string>([[int(k.get("6")), authorName]]);

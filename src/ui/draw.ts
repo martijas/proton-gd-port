@@ -50,6 +50,12 @@ export interface Tint {
    *  CCSprite::updateColor :863976-864005]
    */
   additive?: boolean;
+  /**
+   * Multiplies what is under it, GL_DST_COLOR / GL_ONE_MINUS_SRC_ALPHA
+   * (BLEND.MULTIPLY): a ground layer's edge shadows.
+   * [GJGroundLayer::init :382165-382171 (setBlendFunc(774, 771))]
+   */
+  multiply?: boolean;
   /** The art drawn in grey before the tint, as a CCSpriteGrayscale. */
   grey?: boolean;
 }
@@ -245,9 +251,24 @@ export class UiBatch {
     b[o + 43] = Math.round(a * 255);
     b[o + 44] = q.unit;
     b[o + 45] = (q.rotated ? FLAG_TURNED : 0) | (tint.grey ? FLAG_GREY : 0);
-    b[o + 46] = tint.additive ? BLEND.ADD_SPRITE : BLEND.NORMAL;
+    b[o + 46] = tint.multiply ? BLEND.MULTIPLY : tint.additive ? BLEND.ADD_SPRITE : BLEND.NORMAL;
     b[o + 47] = 0;
     this.n++;
+  }
+
+  /** `count` instances already in the batch's layout, moved by `dx`, `dy`. */
+  instances(data: Float32Array, count: number, dx = 0, dy = 0): void {
+    if (count <= 0) return;
+    this.ensure(this.n + count);
+    const f = this.n * INSTANCE_FLOATS;
+    this.data.set(data.subarray(0, count * INSTANCE_FLOATS), f);
+    if (dx !== 0 || dy !== 0) {
+      for (let i = 0; i < count; i++) {
+        this.data[f + i * INSTANCE_FLOATS + 4] += dx;
+        this.data[f + i * INSTANCE_FLOATS + 5] += dy;
+      }
+    }
+    this.n += count;
   }
 
   private ensure(needed: number): void {

@@ -161,6 +161,15 @@ export function objectInt(o: LevelObject, key: number): number {
 }
 
 /**
+ * A trigger's target id as the game keeps it: 0 to 9999, whatever the level
+ * says. [gdp EffectGameObject::setTargetID :308721-308731; the same at the
+ *  end of EffectGameObject::customObjectSetup :299852-299861, for key 71 too]
+ */
+export function clampGroupId(v: number): number {
+  return v > 9998 ? 9999 : v < 0 ? 0 : v;
+}
+
+/**
  * An object switch as objectFromVector reads it: atoi of the value, on when
  * it is not 0. A missing key is off, and so is "true".
  * [GameObject::objectFromVector, gd-ida-decomp.cpp:184114-184213]
@@ -196,6 +205,11 @@ export const OBJECT_KEY = {
   /** Hide (+1106 → +855 in play). */
   hide: 135,
   /**
+   * A smart template block's reference switch (+1159), which picks its "b" art.
+   * [gdp SmartGameObject::customObjectSetup :305753-305762]
+   */
+  smartReference: 157,
+  /**
    * No effects (+900): circles, shine, and an object's own particle system.
    * [objectFromVector :184123-184126; createAndAddParticle is key 507]
    */
@@ -209,6 +223,12 @@ export const OBJECT_KEY = {
    */
   particleUsesObjectColour: 146,
   particleUsesUniformColour: 147,
+  /**
+   * A Custom Particles object's Quick Start (+1544).
+   * [gdp ParticleGameObject::customObjectSetup :306009-306013; saved
+   *  :316233-316242]
+   */
+  particleQuickStart: 211,
   /** An Animate trigger reaches the object only while it is active (+1252). [:181833-181836] */
   animateActiveOnly: 214,
   /** Enter channel (+868), 0-100. */
@@ -286,9 +306,16 @@ function parseColorEntry(entry: string, fallbackId: number): ColorChannel | null
   const parts = entry.split("_");
   const kv: Record<string, string> = {};
   for (let i = 0; i + 1 < parts.length; i += 2) kv[parts[i]] = parts[i + 1];
-  const id = kv["6"] !== undefined ? Number(kv["6"]) : fallbackId;
-  if (!Number.isFinite(id) || id <= 0) return null;
+  // The id (key 6) is read only when the entry has none yet: a 1.x key
+  // (kS29-kS37) fills a channel fetched by its fixed id and ignores it. A
+  // kS38 entry is kept up to id 1101, and a negative one lands in slot 0.
+  // [gdp ColorAction::setupFromMap :480444-480450 (+88 atoi); objectFromDict
+  //  :196338-196372; GJEffectManager::setupFromString :480602 (v13 <= 1101),
+  //  setColorAction :473704-473707]
+  const id = fallbackId > 0 ? fallbackId : Math.max(0, ccInt(kv["6"]));
+  if (id > 1101) return null;
   const num = (k: string): number => parseFloat(kv[k] ?? "") || 0;
+  const pc = ccInt(kv["4"]);
   return {
     id,
     r: ccInt(kv["1"]),
@@ -299,14 +326,22 @@ function parseColorEntry(entry: string, fallbackId: number): ColorChannel | null
     copyId: ccInt(kv["9"]),
     copyHsv: parseHsv(kv["10"]),
     copyOpacity: ccInt(kv["17"]) !== 0,
-    playerColor: kv["4"] === "1" ? 1 : kv["4"] === "2" ? 2 : 0,
+    // Key 4 is atoi'd, so "01" is player colour 1. [gdp ColorAction::setupFromMap :480437-480438]
+    playerColor: pc === 1 ? 1 : pc === 2 ? 2 : 0,
   };
 }
 
 export function parseHeader(segment: string): LevelHeader {
   const parts = segment.split(",");
+  // The game drops one empty token at the very end of the text and keeps
+  // every other empty one; then an odd number of tokens throws the whole
+  // header away, and the level starts with default settings.
+  // [gdp LevelSettingsObject::objectFromString :196438-196445;
+  //  GameToolbox::stringSetupToDict :43387, :43408-43416; objectFromDict
+  //  :196143-196144]
+  if (parts[parts.length - 1] === "") parts.pop();
   const raw: Record<string, string> = {};
-  for (let i = 0; i + 1 < parts.length; i += 2) raw[parts[i]] = parts[i + 1];
+  if (parts.length % 2 === 0) for (let i = 0; i + 1 < parts.length; i += 2) raw[parts[i]] = parts[i + 1];
 
   const colors = new Map<number, ColorChannel>();
   for (const [id, r, g, b, blending] of SETTINGS_COLORS) {
@@ -318,8 +353,12 @@ export function parseHeader(segment: string): LevelHeader {
   // [objectFromDict :196317-196333 (kS38), :196335-196412 (kS29-kS37, the line
   //  :196364); setupColorsFromLegacyMode :196011-196013 for kS1]
   if (raw.kS38 !== undefined) {
-    for (const entry of raw.kS38.split("|")) {
-      if (!entry) continue;
+    // Only an empty last entry is dropped; an empty one between two others is
+    // an entry of zeros, id 0. [gdp GJEffectManager::setupFromString
+    //  :480572-480585]
+    const entries = raw.kS38.split("|");
+    if (entries[entries.length - 1] === "") entries.pop();
+    for (const entry of entries) {
       const c = parseColorEntry(entry, 0);
       if (c) colors.set(c.id, c);
     }
@@ -369,6 +408,7 @@ export function parseHeader(segment: string): LevelHeader {
     reverseSync: on("kA42"),
     fixNegativeScale: on("kA33"),
     lengthSteps: ccInt(raw.kA44),
+    pointsKeepTime: on("kA43"),
     decreaseBoostSlide: on("kA45"),
     leftStopAlways: on("kA23"),
     noLeftStop: on("kA24"),
@@ -427,9 +467,18 @@ export function parseObject(segment: string, index: number): LevelObject | null 
   const scaleY = keyY !== 0 ? keyY : both !== 0 ? both : 1;
   const groups: number[] = [];
   if (props[57]) {
-    for (const g of props[57].split(".")) {
-      const n = Number(g);
-      if (Number.isFinite(n) && n > 0) groups.push(n);
+    // Each id is read as atoi reads it and kept in 16 bits, and the play
+    // layer files an object under ids up to 9999 only. (Ids of 0 and below
+    // are still left out here.) Only the first 10 places are read back: an
+    // empty or 0 place uses one up, and what comes after the tenth is in no
+    // group of its own.
+    // [gdp GameObject::loadGroupsFromString :170085-170146;
+    //  GameObject::getGroupID :169591-169601; GJBaseGameLayer::addToGroups
+    //  :422842-422848, addToGroup :423210-423227]
+    const pieces = props[57].split(".");
+    for (let k = 0; k < pieces.length && k < 10; k++) {
+      const n = (ccInt(pieces[k]) << 16) >> 16;
+      if (n >= 1 && n <= 9999) groups.push(n);
     }
   }
   const opt = (k: number): number | null => (props[k] !== undefined ? Number(props[k]) : null);

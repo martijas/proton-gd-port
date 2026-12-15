@@ -48,6 +48,8 @@ export const EVENT_SOUNDS: Record<SimEvent["type"], SoundRule> = {
   dashStart: { sfx: null, why: "the dash streak is visual only" },
   dashEnd: { sfx: null, why: "as dashStart" },
   break: { sfx: null, why: "breakable blocks have no sound of their own in 2.2" },
+  // [gdp GJBaseGameLayer::activateResetTrigger :429060-429119 plays nothing]
+  restore: { sfx: null, why: "a Reset trigger gives objects back without a sound" },
 };
 
 /**

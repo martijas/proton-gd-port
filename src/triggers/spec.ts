@@ -14,6 +14,7 @@
 // [gdp GJBaseGameLayer::orderSpawnObjects :432836-432871]
 
 import type { Level, LevelObject } from "../level/types";
+import { clampGroupId } from "../level/decode";
 import { GAME_GROUND_Y } from "../physics/constants";
 import { KEYFRAME_OBJECT_ID, KEYFRAME_TRIGGER_ID, keyframeAnimId, keyframeOrder } from "./keyframes";
 
@@ -56,6 +57,18 @@ export interface TriggerSpec {
   x: number;
   y: number;
   touch: boolean;
+  /**
+   * Half the width and height of the box a touch is tested against: the
+   * object's own rect, 30 x 30 (20 x 20 for the Enter Effect Stop trigger 55)
+   * times its x and y scale, the sides swapped on a quarter turn and, at any
+   * other angle, the box around the turned rect.
+   * [gdp GJBaseGameLayer::collisionCheckObjects :463671-463673 (types 0x14
+   *  and 0x2D call playerTouchedTrigger for an object whose rect met the
+   *  player's); GameObject::setupSpriteSize :176861-176865 (20 x 20 for 55);
+   *  GameObject::getObjectRect :170812-170847 (the scale)]
+   */
+  touchHw: number;
+  touchHh: number;
   spawnTriggered: boolean;
   multi: boolean;
   sharedPlayer: boolean;
@@ -132,13 +145,28 @@ export function idList(spec: TriggerSpec, key: number): number[] {
  */
 const MOVEMENT_TRIGGERS = new Set([901, 1346, 1347, 1814, 2067, 3006, 3007, 3008, 3016, 3017, 3018, 3019, 3033, 3022]);
 
+/**
+ * The triggers whose own setup reads key 71 again after the shared one has
+ * bounded it, so theirs is kept as written: the area triggers, Item Compare,
+ * Static Camera and Scale. (A keyframe, 3032, does the same; it is read in
+ * keyframes.ts.)
+ * [gdp EnterEffectObject::customObjectSetup :299976-299978 (the ids),
+ *  :300105-300108; ItemTriggerGameObject::customObjectSetup :301045,
+ *  :301061-301064; CameraTriggerGameObject::customObjectSetup :301608 (1914),
+ *  :301629-301633; TransformTriggerGameObject::customObjectSetup
+ *  :303227-303237; KeyframeGameObject::customObjectSetup :300704-300707]
+ */
+const RAW_TARGET_2 = new Set([
+  3006, 3007, 3008, 3009, 3010, 3011, 3012, 3013, 3014, 3015, 3017, 3018, 3019, 3020, 3021, 3023, 3024, 3620, 1914, 2067,
+]);
+
 /** Which key on a movement trigger names the group whose objects move. */
 function movedGroups(spec: TriggerSpec, into: Set<number>): void {
   if (spec.target > 0) into.add(spec.target);
   // Teleport moves the player, not a group; the area triggers move whatever is
   // inside them, which is decided at fire time, so their target is the group.
   if (spec.id === 3016 || spec.id === 3661) {
-    const follow = int(spec, 71);
+    const follow = spec.target2; // key 71, within 0 to 9999 [gdp EffectGameObject::setTargetID2 :308772-308782]
     if (follow > 0) into.add(follow);
   }
   if (spec.id >= 3006 && spec.id <= 3008) {
@@ -217,6 +245,229 @@ export interface TriggerIndex {
    *  addKeyframe :428896-428916, updateKeyframeOrder :428839-428879]
    */
   readonly keyframeAnims: ReadonlyMap<number, readonly number[]>;
+  /**
+   * The linked objects (key 108, the editor's Link), by the number the game
+   * gives each set as the level loads: 1, 2, … in the order the sets first
+   * appear among the objects. Members are in file order.
+   * [gdp GJBaseGameLayer::sortStickyGroups, gd-ida-decomp.cpp:425484-425551
+   *  (the object's +732, key 108 :184020-184023); getStickyGroup :425566-425569]
+   */
+  readonly stickyGroups: ReadonlyMap<number, readonly number[]>;
+  /** Each linked object's set, as numbered in stickyGroups. */
+  readonly stickyOf: ReadonlyMap<number, number>;
+  /**
+   * How an Advanced Follow steers `group`, and an area trigger works on it:
+   * which members on their own and which as leaders carrying a rigid piece,
+   * or null when the group has no leader and every member goes on its own.
+   * `noParents` is the trigger's key 280 and `noLinked` its key 281.
+   * [gdp generateTargetGroups]
+   */
+  targetGroup(group: number, noParents: boolean, noLinked: boolean): TargetGroup | null;
+  /**
+   * Objects a leader of some Advanced Follow's or area trigger's group can
+   * carry that are in no moving group: they move all the same.
+   */
+  readonly carriedObjects: ReadonlySet<number>;
+}
+
+/**
+ * One followed group as generateTargetGroups splits it.
+ *
+ * Every member has a key: its linked set's number, or minus the id of a
+ * group it leads as that group's parent, or 0. A key's leader is a member
+ * with Group Parent (key 34) or Area Parent (key 279) — for a parented
+ * group, the parent itself will do — and of several the one with Area
+ * Parent. `plain` is the members with key 0 or a key nobody leads; `leaders`
+ * the members that lead their key; a member whose key someone else leads is
+ * in neither, and moves only with its leader. `carried` is what each leader
+ * takes with it: its whole linked set, or the whole of the group it is the
+ * parent of — either can reach outside the followed group. `origin` is each
+ * key's second leader, picked the same way but preferring Group Parent.
+ *
+ * A group's own parent object (key 274 naming the followed group) narrows
+ * the parented groups looked at to that one pair. Members of a parented
+ * group lose their own key, so linked sets inside one are not led apart.
+ * Key 280 on the trigger leaves the parents out, key 281 the linked sets.
+ * [gdp GJBaseGameLayer::generateTargetGroups, gd-ida-decomp.cpp:457376-457905:
+ *  the keys :457719-457729, the parents :457730-457786, the linked leaders
+ *  :457788-457817, the split :457819-457890; read by
+ *  processAdvancedFollowAction :453780-453805 through getSpecialKey
+ *  :425771-425774 and getTargetGroup :425821-425827]
+ */
+export interface TargetGroup {
+  readonly plain: readonly number[];
+  readonly leaders: readonly number[];
+  readonly carried: ReadonlyMap<number, readonly number[]>;
+  readonly origin: ReadonlyMap<number, number>;
+}
+
+const K_LINKED = 108;
+const K_GROUP_PARENT = 34;
+const K_AREA_PARENT = 279;
+const K_IGNORE_PARENTS = 280;
+const K_IGNORE_LINKED = 281;
+const ADVANCED_FOLLOW_ID = 3016;
+const SPAWN_ID = 1268;
+
+function objectFlag(o: LevelObject, key: number): boolean {
+  return (parseInt(o.props[key] ?? "0", 10) || 0) !== 0;
+}
+
+/**
+ * The triggers of the game's EnterEffectObject class (type 45): the area
+ * triggers and their Edit and Stop, and the enter effects.
+ */
+function isEnterEffectObject(id: number): boolean {
+  return (id >= 3006 && id <= 3015) || (id >= 3017 && id <= 3021) || id === 3024;
+}
+
+/** sortStickyGroups: see TriggerIndex.stickyGroups. */
+function sortStickyGroups(level: Level): { stickyGroups: Map<number, number[]>; stickyOf: Map<number, number> } {
+  const byId = new Map<number, number[]>();
+  for (const o of level.objects) {
+    const id = parseInt(o.props[K_LINKED] ?? "0", 10) || 0;
+    if (id <= 0) continue;
+    let list = byId.get(id);
+    if (!list) byId.set(id, (list = []));
+    list.push(o.index);
+  }
+  const stickyGroups = new Map<number, number[]>();
+  const stickyOf = new Map<number, number>();
+  let n = 0;
+  for (const list of byId.values()) {
+    n++;
+    stickyGroups.set(n, list);
+    for (const i of list) stickyOf.set(i, n);
+  }
+  return { stickyGroups, stickyOf };
+}
+
+/** generateTargetGroups for one group and one pair of flags: see TargetGroup. */
+function buildTargetGroup(
+  level: Level,
+  groups: ReadonlyMap<number, readonly number[]>,
+  parents: ReadonlyMap<number, number>,
+  parentOf: ReadonlyMap<number, readonly number[]>,
+  stickyGroups: ReadonlyMap<number, readonly number[]>,
+  stickyOf: ReadonlyMap<number, number>,
+  group: number,
+  noParents: boolean,
+  noLinked: boolean,
+): TargetGroup | null {
+  const members = groups.get(group) ?? [];
+  const objects = level.objects;
+  const groupParent = (i: number): boolean => objectFlag(objects[i], K_GROUP_PARENT);
+  const areaParent = (i: number): boolean => objectFlag(objects[i], K_AREA_PARENT);
+  const key = new Map<number, number>();
+  for (const i of members) key.set(i, stickyOf.get(i) ?? 0);
+  const first = new Map<number, number>();
+  const second = new Map<number, number>();
+  if (!noParents) {
+    const own = parents.get(group);
+    for (const p of members) {
+      const led = parentOf.get(p);
+      if (!led) continue;
+      for (const g of led) {
+        if (own !== undefined && !(p === own && g === group)) continue;
+        for (const m of groups.get(g) ?? []) {
+          key.delete(m);
+          if (!groupParent(m) && !areaParent(m) && m !== p) continue;
+          const a = first.get(-g);
+          if (a === undefined || ((!areaParent(a) || m === p) && areaParent(m))) first.set(-g, m);
+          const b = second.get(-g);
+          if (b === undefined || ((!groupParent(b) || m === p) && groupParent(m))) second.set(-g, m);
+        }
+        const lead = first.get(-g);
+        if (lead !== undefined) key.set(lead, -g);
+      }
+    }
+  }
+  if (!noLinked) {
+    for (const m of members) {
+      const k = key.get(m);
+      if (k === undefined || k <= 0 || (!groupParent(m) && !areaParent(m))) continue;
+      const a = first.get(k);
+      if (a === undefined || (!areaParent(a) && areaParent(m))) first.set(k, m);
+      const b = second.get(k);
+      if (b === undefined || (!groupParent(b) && groupParent(m))) second.set(k, m);
+    }
+  }
+  if (first.size === 0) return null;
+  const plain: number[] = [];
+  const leaders: number[] = [];
+  const carried = new Map<number, readonly number[]>();
+  const origin = new Map<number, number>();
+  for (const m of members) {
+    const k = key.get(m);
+    if (k === undefined) continue;
+    if (k !== 0) {
+      const lead = first.get(k);
+      if (lead === m) {
+        leaders.push(m);
+        carried.set(m, (k >= 0 ? stickyGroups.get(k) : groups.get(-k)) ?? []);
+        const o = second.get(k);
+        if (o !== undefined) origin.set(m, o);
+        continue;
+      }
+      if (lead !== undefined) continue;
+    }
+    plain.push(m);
+  }
+  return { plain, leaders, carried, origin };
+}
+
+/**
+ * The groups an Advanced Follow or an area or enter effect trigger can come
+ * to work on, each with the trigger's two flags: its own target (key 51, or
+ * key 226 on the area and enter effect triggers when that is set), and
+ * whatever a Spawn trigger's remaps (key 442) can turn that into, followed
+ * as far as they go.
+ * [gdp generateTargetGroups :457436-457470 (3016 and every object of type
+ *  45, EnterEffectObject::init :307736, with its flags), :457471-457484
+ *  (a 1268's remaps), :457489-457531 (the walk); key 226 into +1276,
+ *  EnterEffectObject::customObjectSetup :300243-300249]
+ */
+function followedGroups(level: Level): Map<number, Set<number>> {
+  const flagsOf = new Map<number, Set<number>>();
+  const remaps = new Map<number, Set<number>>();
+  const pending: number[] = [];
+  for (const o of level.objects) {
+    const effect = isEnterEffectObject(o.id);
+    if (o.id === ADVANCED_FOLLOW_ID || effect) {
+      const own = effect ? Math.trunc(Number(o.props[226] ?? 0)) || 0 : 0;
+      const g = own || clampGroupId(Math.trunc(Number(o.props[K_TARGET] ?? 0)) || 0);
+      let set = flagsOf.get(g);
+      if (!set) flagsOf.set(g, (set = new Set()));
+      set.add((objectFlag(o, K_IGNORE_PARENTS) ? 2 : 0) | (objectFlag(o, K_IGNORE_LINKED) ? 1 : 0));
+      pending.push(g);
+    } else if (o.id === SPAWN_ID) {
+      const list = o.props[442];
+      if (!list) continue;
+      const parts = list.split(".").map((v) => Math.trunc(Number(v)) || 0);
+      for (let k = 0; k + 1 < parts.length; k += 2) {
+        let to = remaps.get(parts[k]);
+        if (!to) remaps.set(parts[k], (to = new Set()));
+        to.add(parts[k + 1]);
+      }
+    }
+  }
+  const done = new Set<number>();
+  while (pending.length > 0) {
+    const g = pending.pop()!;
+    if (done.has(g)) continue;
+    done.add(g);
+    const from = flagsOf.get(g);
+    const to = remaps.get(g);
+    if (!to || !from) continue;
+    remaps.delete(g);
+    for (const t of to) {
+      let set = flagsOf.get(t);
+      if (!set) flagsOf.set(t, (set = new Set()));
+      for (const f of from) set.add(f);
+      if (!done.has(t)) pending.push(t);
+    }
+  }
+  return flagsOf;
 }
 
 /**
@@ -240,7 +491,7 @@ function sortSpawnGroups(level: Level, groups: Map<number, number[]>): void {
   const targets = new Set<number>();
   for (const o of objects) {
     if (o.id !== 1268) continue;
-    const g = Math.trunc(Number(o.props[K_TARGET] ?? 0));
+    const g = clampGroupId(Math.trunc(Number(o.props[K_TARGET] ?? 0)));
     if (g > 0) targets.add(g);
   }
   for (const g of targets) {
@@ -260,6 +511,31 @@ function sortSpawnGroups(level: Level, groups: Map<number, number[]>): void {
  */
 export function isSpawnableTrigger(id: number): boolean {
   return SPAWNABLE_IDS.has(id) || SPAWNABLE_RANGES.some(([a, b]) => id >= a && id <= b);
+}
+
+/**
+ * Whether a Stop, Pause or Resume aimed at a group reaches this trigger: the
+ * rest of the group's members are passed over. The 1.x colour triggers count
+ * as the ids they are made into, 915 and 899.
+ * [gdp GameObject::isStoppableTrigger :173947-174033, kept at +1084 by
+ *  customSetup :181251-181253 and read by GJBaseGameLayer::
+ *  controlTriggersInGroup :468281; objectFromVector :183928-183945]
+ */
+export function isStoppableTrigger(id: number): boolean {
+  return STOPPABLE_IDS.has(id);
+}
+
+const STOPPABLE_IDS = new Set([
+  29, 30, 104, 105, 221, 717, 718, 743, 744, 899, 900, 901, 915, 1006, 1007, 1268, 1346, 1347, 1595, 1611, 1615, 1812,
+  1814, 1815, 1913, 1916, 2015, 2067, 2903, 2999, 3006, 3007, 3008, 3009, 3010, 3016, 3033, 3602, 3604, 3614, 3615,
+]);
+
+/**
+ * The UI and Link Visible triggers: read once at load and kept out of the
+ * level's sections. [gdp GameObject::isSettingsObject :174427-174433]
+ */
+export function isSettingsObject(id: number): boolean {
+  return id === 3613 || id === 3662;
 }
 
 const SPAWNABLE_IDS = new Set([
@@ -315,12 +591,17 @@ export function buildTriggerIndex(level: Level, isTrigger: (id: number) => boole
     // UI Trigger (3613): its target group is drawn every frame at a screen
     // position, so it joins the dynamic list like a moving group.
     if (spec.id === 3613) {
-      const g = Math.trunc(Number(spec.props[51] ?? 0)) || 0;
+      const g = spec.target;
       if (g > 0) movingGroups.add(g);
     }
     if (spec.id === 1814 && num(spec, 91) > 0) hasPlayerFollow = true;
-    if (spec.touch) touch.push(spec);
-    else if (!spec.spawnTriggered) {
+    // A UI or Link Visible trigger is in no section, so one set to touch
+    // is never touched, and it is not on the pass-by list either.
+    // [gdp GameObject::isSettingsObject :174427-174433; PlayLayer::addObject
+    //  :89890-89900 (no section), :89914-89920 (the pass-by list)]
+    if (spec.touch) {
+      if (!isSettingsObject(spec.id)) touch.push(spec);
+    } else if (!spec.spawnTriggered) {
       queue.push(spec);
       if (spec.id === ROTATE_GAMEPLAY_ID && int(spec, K_CHANGE_CHANNEL) !== 0) {
         const channel = int(spec, K_TARGET_CHANNEL);
@@ -372,7 +653,7 @@ export function buildTriggerIndex(level: Level, isTrigger: (id: number) => boole
     for (const i of groups.get(int(spec, 76)) ?? []) {
       const o = level.objects[i];
       if (o.id !== KEYFRAME_OBJECT_ID) continue;
-      const g = Math.trunc(Number(o.props[K_TARGET] ?? 0));
+      const g = clampGroupId(Math.trunc(Number(o.props[K_TARGET] ?? 0)));
       if (g > 0) movingGroups.add(g);
     }
   }
@@ -409,6 +690,53 @@ export function buildTriggerIndex(level: Level, isTrigger: (id: number) => boole
       moving.push(index);
     }
   }
+
+  // The linked sets, and each followed group's leaders. [gdp
+  //  updateSpecialGroupData :467056-467059: sortGroups, then sortStickyGroups
+  //  and generateTargetGroups]
+  const { stickyGroups, stickyOf } = sortStickyGroups(level);
+  // Each parent's groups, the other way round from `parents`. [gdp
+  //  setGroupParent :425283-425300 (the layer's +612)]
+  const parentOf = new Map<number, number[]>();
+  for (const o of level.objects) {
+    const named = o.props[K_PARENT_GROUPS];
+    if (!named) continue;
+    for (const part of named.split(".")) {
+      const g = Math.trunc(Number(part));
+      if (!(g > 0) || parents.get(g) !== o.index) continue;
+      let list = parentOf.get(o.index);
+      if (!list) parentOf.set(o.index, (list = []));
+      if (!list.includes(g)) list.push(g);
+    }
+  }
+  const targetGroups = new Map<number, TargetGroup | null>();
+  const targetGroup = (group: number, noParents: boolean, noLinked: boolean): TargetGroup | null => {
+    const slot = group * 4 + (noParents ? 2 : 0) + (noLinked ? 1 : 0);
+    let t = targetGroups.get(slot);
+    if (t === undefined) {
+      t = buildTargetGroup(level, groups, parents, parentOf, stickyGroups, stickyOf, group, noParents, noLinked);
+      targetGroups.set(slot, t);
+    }
+    return t;
+  };
+  // What a leader carries moves with it whatever groups it is in.
+  const carriedObjects = new Set<number>();
+  if (stickyGroups.size > 0 || parentOf.size > 0) {
+    for (const [g, flags] of followedGroups(level)) {
+      for (const f of flags) {
+        const t = targetGroup(g, (f & 2) !== 0, (f & 1) !== 0);
+        if (!t) continue;
+        for (const list of t.carried.values()) {
+          for (const index of list) {
+            if (seen.has(index)) continue;
+            seen.add(index);
+            moving.push(index);
+            carriedObjects.add(index);
+          }
+        }
+      }
+    }
+  }
   moving.sort((a, b) => a - b);
 
   return {
@@ -424,6 +752,10 @@ export function buildTriggerIndex(level: Level, isTrigger: (id: number) => boole
     groupCount,
     count: byObject.size,
     keyframeAnims,
+    stickyGroups,
+    stickyOf,
+    targetGroup,
+    carriedObjects,
   };
 }
 
@@ -475,6 +807,20 @@ export function gameplayDirection(rotation: number, flipX: boolean, flipY: boole
   return 4;
 }
 
+/** See TriggerSpec.touchHw. */
+function touchBox(o: LevelObject): { touchHw: number; touchHh: number } {
+  const side = o.id === 55 ? 10 : 15;
+  const w = side * (Math.abs(o.scaleX) || 1);
+  const h = side * (Math.abs(o.scaleY) || 1);
+  const rad = (((o.rotation % 360) + 360) % 360) * (Math.PI / 180);
+  const c = Math.abs(Math.cos(rad));
+  const s = Math.abs(Math.sin(rad));
+  // Quarter turns come out exact; anything else is the box around the turned rect.
+  if (s < 1e-9) return { touchHw: w, touchHh: h };
+  if (c < 1e-9) return { touchHw: h, touchHh: w };
+  return { touchHw: w * c + h * s, touchHh: w * s + h * c };
+}
+
 export function parseTrigger(o: LevelObject): TriggerSpec {
   const n = (key: number, fallback = 0): number => {
     const raw = o.props[key];
@@ -488,6 +834,7 @@ export function parseTrigger(o: LevelObject): TriggerSpec {
     x: o.x,
     y: o.y,
     touch: o.props[K_TOUCH] === "1",
+    ...touchBox(o),
     spawnTriggered: o.props[K_SPAWN] === "1",
     multi: o.props[K_MULTI] === "1",
     sharedPlayer: o.props[K_SHARED_PLAYER] === "1",
@@ -496,8 +843,10 @@ export function parseTrigger(o: LevelObject): TriggerSpec {
     ordering: Math.trunc(n(K_ORDERING)),
     channel: Math.trunc(n(K_CHANNEL)),
     controlId: n(K_CONTROL),
-    target: Math.trunc(n(K_TARGET)),
-    target2: Math.trunc(n(K_TARGET_2)),
+    // Both targets are kept within 0 to 9999. [gdp EffectGameObject::
+    //  setTargetID :308721-308731; customObjectSetup :299852-299861]
+    target: clampGroupId(Math.trunc(n(K_TARGET))),
+    target2: RAW_TARGET_2.has(o.id) ? Math.trunc(n(K_TARGET_2)) : clampGroupId(Math.trunc(n(K_TARGET_2))),
     activateGroup: o.props[K_ACTIVATE_GROUP] === "1",
     duration: n(K_DURATION),
     easing: Math.trunc(n(K_EASING)),

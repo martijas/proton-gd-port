@@ -5,6 +5,8 @@
 // [gdp UISettingsGameObject::customObjectSetup :309905-309941;
 //  GJBaseGameLayer::positionUIObjects :444377-444607]
 
+import { clampGroupId } from "../level/decode";
+
 const REF_HALF_W = 240;
 const REF_HALF_H = 160;
 
@@ -17,6 +19,12 @@ export interface UiAnchor {
   yref: number;
   scaleX: boolean;
   scaleY: boolean;
+  /**
+   * How far the object stands from the one that was placed, when it only
+   * goes along with its group's parent. [gdp positionUIObjects :444571-444597]
+   */
+  plusX?: number;
+  plusY?: number;
 }
 
 export interface UiTriggerKeys {
@@ -34,7 +42,8 @@ export function uiKeysOf(props: Record<number, string | undefined>): UiTriggerKe
     const v = props[k];
     return v !== undefined && Number(v) !== 0;
   };
-  return { group: n(51), target: n(71), xref: n(385), yref: n(386), scaleX: flag(387), scaleY: flag(388) };
+  // [gdp EffectGameObject::customObjectSetup :299852-299861: both within 0 to 9999]
+  return { group: clampGroupId(n(51)), target: clampGroupId(n(71)), xref: n(385), yref: n(386), scaleX: flag(387), scaleY: flag(388) };
 }
 
 /** Offset from the view centre in camera units. [positionUIObjects :444507-444569] */
@@ -92,5 +101,5 @@ export function uiOffsetFromCentre(
       screenY = (a.objY - a.guideY) * sy + viewHalfH;
   }
 
-  return { dx: screenX - viewHalfW, dy: screenY - viewHalfH };
+  return { dx: screenX - viewHalfW + (a.plusX ?? 0), dy: screenY - viewHalfH + (a.plusY ?? 0) };
 }

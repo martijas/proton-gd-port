@@ -16,7 +16,7 @@ import { uploadTexture } from "../engine/gl/texture";
 import { assetUrl } from "../assets/paths";
 import { assignFontUnits, FRAMES, insetsFor, PRESS_SCALE, type FontName, type UiArt } from "./art";
 import { UiBatch, WHITE, type Tint, type UiQuad } from "./draw";
-import { layout, measure, type TextOptions } from "./text";
+import { facePxPerUnit, layout, measure, type TextOptions } from "./text";
 import type { LevelFont } from "../render/text";
 import { effectArtFrom, type EffectArt } from "../render/effects";
 import type { Rect, UiViewport } from "./viewport";
@@ -66,6 +66,14 @@ export class UiRenderer {
   private readonly fontTextures = new Map<FontName, WebGLTexture>();
   /** Which unit each loaded font draws from; settled at load and never juggled. */
   private fontUnits = new Map<FontName, number>();
+  /**
+   * The level's own face, when it is not the menus': its page, uploaded for
+   * as long as levels keep asking for it. It has no unit of its own; it
+   * borrows bigFont's, for the level's draw and for a text that names it.
+   * [gdp GameManager::loadFont :111381-111401 (one face kept, the last
+   *  one's page dropped when another is asked for)]
+   */
+  private levelFace: { name: string; texture: WebGLTexture } | null = null;
   private sky: MenuTile | null = null;
   private ground: MenuTile | null = null;
   /** Names that resolved to nothing, reported once each rather than every frame. */
@@ -227,6 +235,43 @@ export class UiRenderer {
   }
 
   /**
+   * The face a level's settings name (levelFontName), for the level renderer:
+   * the menus' own upload for bigFont, else that face's page on bigFont's
+   * unit, which the budget has no other for. The level binds it before it
+   * draws and the interface binds its own again before it does. Falls back
+   * to bigFont when the build did not ship the face.
+   * [gdp PlayLayer::prepareCreateObjectsFromSetup :102082-102083;
+   *  GameManager::loadFont :111381-111401; getFontFile :111421-111433]
+   */
+  async loadLevelFace(name: string): Promise<{ levelFont: LevelFont; texture: WebGLTexture } | null> {
+    const big = this.levelFont("bigFont");
+    const font = name === "bigFont" ? undefined : this.art.fonts.fonts[name];
+    if (!big || !font) {
+      this.dropLevelFace();
+      return big;
+    }
+    if (this.levelFace?.name !== name) {
+      let texture: WebGLTexture | null = null;
+      try {
+        texture = uploadTexture(this.gl.gl, await decode(font.image));
+      } catch {
+        texture = null;
+      }
+      this.dropLevelFace();
+      if (!texture) return big;
+      this.levelFace = { name, texture };
+      this.art.levelFace = name;
+    }
+    return { levelFont: { font, pxPerUnit: facePxPerUnit(this.art.fonts, font), unit: big.levelFont.unit }, texture: this.levelFace.texture };
+  }
+
+  private dropLevelFace(): void {
+    if (this.levelFace) this.gl.gl.deleteTexture(this.levelFace.texture);
+    this.levelFace = null;
+    this.art.levelFace = null;
+  }
+
+  /**
    * The packed page, as the level renderer sees it. The interface owns the one
    * upload; the level binds the same texture on the same unit for its trail
    * and its other loose art.
@@ -356,6 +401,9 @@ export class UiRenderer {
       case "icon":
         icons?.(w, this.batch);
         return;
+      case "instances":
+        this.batch.instances(w.data, w.count, w.x, w.y);
+        return;
       case "list":
         // Rows are drawn by `draw`, under the list's own clip; the list itself draws nothing.
         return;
@@ -413,13 +461,44 @@ export class UiRenderer {
    * the right edge. Aligning the lines but not the block is the trap — a caller
    * passing the middle of the screen would get text starting there instead.
    */
-  private text(value: string, x: number, y: number, spec: TextOptions & { font?: FontName; tint?: Tint; alpha?: number }): void {
+  private text(value: string, x: number, y: number, spec: TextOptions & { font?: FontName; face?: string; tint?: Tint; alpha?: number }): void {
+    if (spec.face && this.faceText(value, x, y, spec.face, spec)) return;
     const bound = this.fontFor(spec.font);
     const font = bound && this.art.font(bound.font);
     if (!bound || !font) return;
     const placed = layout(font, this.art.fontPxPerUnit, value, spec);
     const left = spec.align === "center" ? x - placed.width / 2 : spec.align === "right" ? x - placed.width : x;
     this.batch.text(placed.glyphs, (code) => this.art.glyph(bound.font, bound.unit, code), left, y, spec.tint ?? UI_COLOURS.text, spec.alpha ?? 1);
+  }
+
+  /**
+   * Text in the level's own face: what came before goes out, the face's page
+   * takes bigFont's unit for one draw call, and bigFont gets it back. False
+   * when `face` is not the face loaded, and the caller draws in its own.
+   * [gdp PlayLayer::setupHasCompleted :106295-106298 (the attempt label in
+   *  getFontFile's face)]
+   */
+  private faceText(value: string, x: number, y: number, face: string, spec: TextOptions & { tint?: Tint; alpha?: number }): boolean {
+    const batch = this.frameBatch;
+    const loaded = this.levelFace;
+    const font = this.art.fonts.fonts[face];
+    const unit = this.fontUnits.get("bigFont");
+    if (!batch || !loaded || loaded.name !== face || !font || unit === undefined) return false;
+    const gl = this.gl.gl;
+    const clip = this.frameClip;
+    this.flush(batch, clip?.rect, clip?.view);
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, loaded.texture);
+    const placed = layout(font, facePxPerUnit(this.art.fonts, font), value, spec);
+    const left = spec.align === "center" ? x - placed.width / 2 : spec.align === "right" ? x - placed.width : x;
+    this.batch.text(placed.glyphs, (code) => this.art.faceGlyph(face, unit, code), left, y, spec.tint ?? UI_COLOURS.text, spec.alpha ?? 1);
+    this.flush(batch, clip?.rect, clip?.view);
+    const own = this.fontTextures.get("bigFont");
+    if (own) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, own);
+    }
+    return true;
   }
 
   private centredLabel(spec: { text: string; font?: FontName; scale?: number; maxWidth?: number }, box: Rect, tint: Tint): void {

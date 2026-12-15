@@ -17,7 +17,7 @@ import { fetchAsset } from "../assets/paths";
 import { SHEET_FONT, SHEET_FONT_2, SHEET_UI } from "../engine/gl/spriteBatch";
 import { frameQuad } from "../render/frameQuad";
 import type { UiQuad } from "./draw";
-import { measure, scaleToFit, type TextOptions } from "./text";
+import { facePxPerUnit, measure, scaleToFit, type TextOptions } from "./text";
 
 export type FontName = "bigFont" | "goldFont" | "chatFont";
 
@@ -105,6 +105,35 @@ export class UiArt {
 
   get fontPxPerUnit(): number {
     return this.fonts.pxPerUnit;
+  }
+
+  /**
+   * The level's own face while one other than the menus' is loaded (the
+   * renderer sets it), and its measure: null for any other name, so a label
+   * falls back to the face it would have had.
+   * [gdp GameManager::getFontFile :111421-111433]
+   */
+  levelFace: string | null = null;
+
+  measureFace(name: string, text: string, opts: TextOptions = {}): { width: number; height: number } | null {
+    const font = name === this.levelFace ? this.fonts.fonts[name] : undefined;
+    return font ? measure(font, facePxPerUnit(this.fonts, font), text, opts) : null;
+  }
+
+  /** One glyph of the level's own face, whose page is bound to `unit`. */
+  faceGlyph(name: string, unit: number, code: number): UiQuad | null {
+    const font = this.fonts.fonts[name];
+    const char = font?.chars[code];
+    if (!font || !char) return null;
+    return {
+      u0: char.x / font.scaleW,
+      v0: char.y / font.scaleH,
+      du: char.w / font.scaleW,
+      dv: char.h / font.scaleH,
+      unit,
+      w: char.w / facePxPerUnit(this.fonts, font),
+      h: char.h / facePxPerUnit(this.fonts, font),
+    };
   }
 
   /** The box a run of text takes up, for a screen laying things out beside it. */

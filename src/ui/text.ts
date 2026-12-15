@@ -11,6 +11,11 @@
 
 import type { Font, FontChar } from "../assets/miscTypes";
 
+/** Texture pixels per unit for one face: its own when it has one, else the file's. */
+export function facePxPerUnit(file: { pxPerUnit: number }, font: Font | undefined): number {
+  return font?.pxPerUnit ?? file.pxPerUnit;
+}
+
 export type TextAlign = "left" | "center" | "right";
 
 export interface TextOptions {

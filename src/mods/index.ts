@@ -7,11 +7,13 @@
 import type { Game } from "../game/game";
 import { NO_INPUT, TICK_RATE, type PlayerInput, type Sim } from "../physics/types";
 import type { Speed } from "../level/types";
+import { gvOn } from "../save/schema";
 import type { KeyValueStore } from "../save/store";
 import { clock } from "../ui/chrome";
 import { PauseScreen } from "../ui/screens/play";
 import { MacroDeck } from "./macro";
 import { ModMenu } from "./menu";
+import { gameHitboxOutlines, gameHitboxesShown } from "./debugDraw";
 import { Flash, HitboxLayer, StatusPanel } from "./overlay";
 import { Session } from "./session";
 import { modDef, ModStore } from "./state";
@@ -196,7 +198,8 @@ export class Mods {
       const s = game.save.get().settings;
       game.audio.setVolumes(focused ? { music: s.musicVolume, sfx: s.sfxVolume } : { music: 0, sfx: 0 });
     }
-    if (!focused && this.on("pauseOnUnfocus") && game.stack.top?.name === "play" && game.sim && !game.sim.state.dead) {
+    if (!focused && this.on("pauseOnUnfocus") && game.stack.top?.name === "play" && game.sim && !game.sim.state.dead && !game.sim.state.finished) {
+      // [gdp PlayLayer::canPauseGame :93417-93423]
       game.stack.push(new PauseScreen(game));
     }
   }
@@ -273,6 +276,13 @@ export class Mods {
       this.autoClickTicks++;
       p1 = { jump, left: p1.left, right: p1.right };
     }
+    // A recording keeps where the button stands and its taps, not each
+    // command, so while one is made the step works from those alone and
+    // the recording plays back as it was played.
+    if (this.macro.mode === "record") {
+      if (p1.buttons) p1 = { ...p1, buttons: undefined };
+      if (p2.buttons) p2 = { ...p2, buttons: undefined };
+    }
     this.macro.note(sim.tick, p1, p2);
     return [p1, p2];
   }
@@ -315,9 +325,20 @@ export class Mods {
       this.holdPath = [];
       this.releasePath = [];
     }
-    if (objects || trail || trajectory) {
+    // The game's own view: Show Hitboxes, in practice mode, with the players
+    // unless Disable Player Hitbox is on.
+    // [gdp PlayLayer::updateVisibility :96094-96095; GJBaseGameLayer::
+    //  updateDebugDraw :415512-415860 (+11617 :415798)]
+    const settings = game.save.get().settings;
+    const own = gameHitboxesShown(settings, game.run?.practice === true);
+    const drewMods = objects || trail || trajectory;
+    if (drewMods) {
       this.hitboxes?.draw(sim, game.scene, objects, trail, trajectory ? this.holdPath : null, trajectory ? this.releasePath : null);
-    } else this.hitboxes?.clear();
+    }
+    if (own && this.hitboxes) {
+      const b = game.scene.camera.coverBounds(30, game.scene.drawnAlpha);
+      this.hitboxes.drawOutlines(game.scene, gameHitboxOutlines(sim, b.x0, b.y0, b.x1, b.y1, !gvOn(settings, "0171")), !drewMods);
+    } else if (!drewMods) this.hitboxes?.clear();
     if (this.session.noclipHitNow) {
       this.session.noclipHitNow = false;
       if (this.on("noclipFlash") && this.on("noclip")) this.flash?.flash();

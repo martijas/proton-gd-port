@@ -20,6 +20,7 @@ import { MessageAlertScreen } from "./messageAlert";
 import { openDeathTracker } from "./deathTracker";
 import { SongsScreen } from "./settings";
 import type { Tint } from "../draw";
+import { groundEdge } from "../groundEdge";
 import { UI_COLOURS } from "../render";
 import type { Screen } from "../screen";
 import { rect, type Rect, type UiViewport } from "../viewport";
@@ -280,7 +281,7 @@ export class LevelSelectScreen implements Screen {
     out.push(gradient(view, sky));
     const ground = groundTop(view);
     out.push({ kind: "backdrop", tint: sky, groundTint: { r: sky.r * GROUND_SHADE, g: sky.g * GROUND_SHADE, b: sky.b * GROUND_SHADE }, offset: 0, groundTop: ground, noSky: true });
-    out.push({ kind: "fill", rect: { x: 0, y: ground - 0.75, w, h: 1.5 }, frame: FRAMES.floorLine, tint: { r: 255, g: 255, b: 255, additive: true } });
+    out.push(...groundEdge(view, ground));
 
     // The two pages in view, side by side; the pages go round, so these are
     // whichever two the slide is between.

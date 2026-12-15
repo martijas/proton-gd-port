@@ -422,5 +422,5 @@ test("the level time stops at the finish, and a respawn starts it again", () => 
   assert.equal(sim.triggers.levelTime, t, "a snapshot keeps it stopped");
   sim.respawnFrom(done);
   sim.triggers.beginStep(1 / 240);
-  assert.equal(sim.triggers.levelTime, t + 1 / 240, "running again after a respawn");
+  assert.equal(sim.triggers.levelTime, t + Math.fround(1 / 240), "running again after a respawn");
 });

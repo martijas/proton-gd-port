@@ -141,7 +141,32 @@ function mergeProgress(raw: unknown): LevelProgress {
     ...(raw.deathTracker !== undefined && mergeDeathData(raw.deathTracker) ? { deathTracker: mergeDeathData(raw.deathTracker) } : {}),
     ...(raw.jumps !== undefined ? { jumps: Math.trunc(num(raw.jumps, 0, 0)) } : {}),
     ...(raw.practiceAttempts !== undefined ? { practiceAttempts: Math.trunc(num(raw.practiceAttempts, 0, 0)) } : {}),
+    ...(raw.bestTime !== undefined ? { bestTime: Math.trunc(num(raw.bestTime, 0, 0)) } : {}),
+    ...(raw.bestPoints !== undefined ? { bestPoints: Math.trunc(num(raw.bestPoints, 0)) } : {}),
+    ...(Array.isArray(raw.localTimes) ? { localTimes: scoreList(raw.localTimes) } : {}),
+    ...(Array.isArray(raw.localPoints) ? { localPoints: scoreList(raw.localPoints) } : {}),
   };
+}
+
+/** How many scores a level's local list keeps. [gdp GJGameLevel::scoreVectorToString :287363-287455 (more than 43 bytes drops the last)] */
+export const LOCAL_SCORES_MAX = 10;
+
+/**
+ * A level's local score list with `value` added: unchanged when it is already
+ * there, otherwise sorted best first (points high to low, times low to high)
+ * and cut to 10.
+ * [gdp GJGameLevel::storeNewLocalScore :287505-287517, :287545-287548 →
+ *  scoreVectorToString :287363-287455 (std::greater for points, less for times)]
+ */
+export function addLocalScore(list: readonly number[], value: number, points: boolean): number[] {
+  if (list.includes(value)) return [...list];
+  const out = [...list, value].sort((a, b) => (points ? b - a : a - b));
+  return out.slice(0, LOCAL_SCORES_MAX);
+}
+
+/** A saved local score list: whole numbers, at most the 10 the game keeps. */
+function scoreList(raw: unknown[]): number[] {
+  return raw.filter((v): v is number => typeof v === "number" && Number.isFinite(v)).map((v) => Math.trunc(v)).slice(0, LOCAL_SCORES_MAX);
 }
 
 /** A saved name, kept to what the field lets in; an empty one is the default. */
@@ -165,6 +190,7 @@ function mergeSong(raw: unknown): OnlineSong {
       name: text(raw.name, 60),
       artist: text(raw.artist, 40),
       available: bool(raw.available, true),
+      ...(raw.unknown === true ? { unknown: true } : {}),
     };
   }
   return { kind: "official", index: Math.trunc(num(isObject(raw) ? raw.index : 0, 0, 0, 100)) };
@@ -175,6 +201,8 @@ function mergeOnlineLevel(raw: unknown): OnlineLevel | null {
   if (!isObject(raw)) return null;
   const id = Math.trunc(num(raw.id, 0));
   if (id <= 0) return null;
+  const original = Math.trunc(num(raw.original, 0, 0));
+  const dailyId = Math.trunc(num(raw.dailyId, 0, 0));
   return {
     id,
     name: text(raw.name, 40) || "Unnamed",
@@ -187,13 +215,22 @@ function mergeOnlineLevel(raw: unknown): OnlineLevel | null {
     epic: Math.trunc(num(raw.epic, 0, 0, 3)),
     downloads: Math.trunc(num(raw.downloads, 0, 0)),
     likes: Math.trunc(num(raw.likes, 0)),
-    length: Math.trunc(num(raw.length, 0, 0, 5)),
+    // Unclamped: an unknown length reads "XL". [gdp GJGameLevel::lengthKeyToString :269836-269869]
+    length: Math.trunc(num(raw.length, 0)),
     coins: Math.trunc(num(raw.coins, 0, 0, 3)),
     verifiedCoins: bool(raw.verifiedCoins, false),
     twoPlayer: bool(raw.twoPlayer, false),
     objects: Math.trunc(num(raw.objects, 0, 0)),
     version: Math.trunc(num(raw.version, 0, 0)),
     song: mergeSong(raw.song),
+    // A saved level keeps how it may be copied and the level it was copied
+    // from. [gdp GJGameLevel::encodeWithCoder :272318-272322, k41 and k42;
+    //  dataLoaded :272632-272637; setOriginalLevel :261238-261249]
+    ...(raw.copy === 0 || raw.copy === 1 || raw.copy === 2 ? { copy: raw.copy } : {}),
+    ...(original > 0 ? { original } : {}),
+    // A daily, weekly or event copy keeps its number, which its progress is
+    // kept under (progressKey).
+    ...(dailyId > 0 ? { dailyId } : {}),
   };
 }
 
@@ -228,7 +265,9 @@ export function migrate(raw: unknown): SaveV1 {
   const online: Record<string, LevelProgress> = {};
   if (isObject(raw.online)) {
     for (const [id, progress] of Object.entries(raw.online)) {
-      if (!/^\d+$/.test(id)) continue;
+      // "d" and a number is a daily, weekly or event copy's own progress.
+      // [gdp GameStatsManager::getLevelKey :353581-353620 ("d_")]
+      if (!/^d?\d+$/.test(id)) continue;
       online[id] = mergeProgress(progress);
     }
   }
@@ -401,7 +440,7 @@ export class SaveStore {
   }
 
   /** The same for an online level, by its server id. */
-  onlineLevel(id: number): LevelProgress {
+  onlineLevel(id: number | string): LevelProgress {
     return this.value.online[String(id)] ?? emptyProgress();
   }
 
@@ -483,7 +522,7 @@ export class SaveStore {
    *  (processItems :420676-420763); GameManager::reportPercentageForLevel
    *  :116839-116843]
    */
-  recordAttempt(id: number, percent: number, practice: boolean, coins: readonly number[] = [], online = false): boolean {
+  recordAttempt(id: number | string, percent: number, practice: boolean, coins: readonly number[] = [], online = false): boolean {
     let improved = false;
     this.set((save) => {
       const key = String(id);
@@ -505,6 +544,34 @@ export class SaveStore {
       table[key] = progress;
     });
     return improved;
+  }
+
+  /**
+   * Keeps a platformer finish's score: `points` true for its points, false
+   * for its time in milliseconds. A time is the best when it is above 0 and
+   * below the kept one (or none is kept); points are the best when above the
+   * kept ones or none are kept. Either way the score joins the level's own
+   * list unless it is already there, which then keeps its best 10.
+   * [gdp GJGameLevel::saveNewScore :287569-287600; storeNewLocalScore
+   *  :287488-287552]
+   */
+  recordScore(id: number | string, value: number, points: boolean, online = false): void {
+    this.set((save) => {
+      const key = String(id);
+      const table = online ? save.online : save.levels;
+      const progress = table[key] ?? emptyProgress();
+      const v = Math.trunc(value);
+      if (points) {
+        const kept = progress.bestPoints ?? 0;
+        if (v > kept || kept === 0) progress.bestPoints = v;
+      } else if (v > 0) {
+        const kept = progress.bestTime ?? 0;
+        if (v < kept || kept === 0) progress.bestTime = v;
+      }
+      const field = points ? "localPoints" : "localTimes";
+      progress[field] = addLocalScore(progress[field] ?? [], v, points);
+      table[key] = progress;
+    });
   }
 
   /**

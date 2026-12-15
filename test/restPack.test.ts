@@ -11,7 +11,7 @@ import {
   Camera,
   PLATFORMER_TRAVEL_DIVISOR,
 } from "../src/render/camera";
-import { applyPersistentTrigger, persistentSpecOf, transferPersistent } from "../src/triggers/persistent";
+import { applyPersistentTrigger, type PersistentState, persistentSpecOf, transferPersistent } from "../src/triggers/persistent";
 import { uiKeysOf, uiOffsetFromCentre } from "../src/triggers/uiLayout";
 import { statusOf } from "../src/triggers/registry";
 import { NO_INPUT, type PlayerState } from "../src/physics/types";
@@ -20,6 +20,26 @@ import { buildLevel, emptyLevel, makeHeader, simOn, stepN } from "./levelKit";
 
 function player(p: Partial<PlayerState>): PlayerState {
   return { x: 0, y: 15, mode: "cube", flipped: false, reversed: false, rotated: false, ...p } as PlayerState;
+}
+
+/** The maps a Persistent Item Setup fire works on, with a setCount that only writes them. */
+function stateOf(
+  items: Map<number, number>,
+  timers: Map<number, number>,
+  persistentItems: Map<number, number>,
+  persistentTimers: Set<number>,
+): PersistentState {
+  return {
+    items,
+    timers,
+    persistentItems,
+    persistentTimers,
+    setCount(id, value) {
+      if (value === 0) items.delete(id);
+      else items.set(id, value);
+      if (persistentItems.has(id)) persistentItems.set(id, value);
+    },
+  };
 }
 
 test("registry: persistent and BG effect are done; Object Control unsupported; UI partial", () => {
@@ -34,13 +54,10 @@ test("Persistent Item Setup marks an item so its value survives a transfer", () 
   const items = new Map<number, number>([[1, 7]]);
   const timers = new Map<number, number>();
   const persistentItems = new Map<number, number>();
-  const persistentTimers = new Map<number, number>();
+  const persistentTimers = new Set<number>();
   applyPersistentTrigger(
     persistentSpecOf({ 80: "1", 491: "1" }),
-    items,
-    timers,
-    persistentItems,
-    persistentTimers,
+    stateOf(items, timers, persistentItems, persistentTimers),
     (id) => id,
   );
   assert.equal(persistentItems.get(1), 7);
@@ -48,7 +65,12 @@ test("Persistent Item Setup marks an item so its value survives a transfer", () 
   persistentItems.set(1, 12);
   const nextItems = new Map<number, number>();
   const nextTimers = new Map<number, number>();
-  transferPersistent(nextItems, nextTimers, { items: persistentItems, timers: persistentTimers });
+  transferPersistent(nextItems, nextTimers, new Map(), {
+    items: persistentItems,
+    timerIds: persistentTimers,
+    timers: new Map(),
+    timerRuns: new Map(),
+  });
   assert.equal(nextItems.get(1), 12);
 });
 
@@ -57,10 +79,7 @@ test("Persistent Item Setup reset zeroes a marked item", () => {
   const persistentItems = new Map<number, number>([[3, 9]]);
   applyPersistentTrigger(
     persistentSpecOf({ 80: "3", 491: "1", 493: "1" }),
-    items,
-    new Map(),
-    persistentItems,
-    new Map(),
+    stateOf(items, new Map(), persistentItems, new Set()),
     (id) => id,
   );
   assert.equal(items.has(3), false);

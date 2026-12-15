@@ -49,8 +49,10 @@ import { frameSourceSize } from "../assets/atlasTypes";
 import type { ChildRecord, Cut, ObjectRecord } from "../assets/objectTypes";
 import type { HsvShift, Level, LevelObject } from "../level/types";
 import { OBJECT_KEY, objectFlag, objectInt } from "../level/decode";
+import { colourGroups, opacityGroups } from "./colourGroups";
 import type { TriggerRuntime } from "../triggers/runtime";
 import { loadAngles, loadRotation } from "../physics/objects";
+import { GAME_OBJECT_TYPES } from "../physics/gameObjectTypes";
 import {
   CHANNEL,
   applyHsv,
@@ -71,6 +73,7 @@ import {
   animTimingFor,
   animationForID,
   entityColours,
+  glowFrames,
   flashHalves,
   hash01,
   isRingAnimation,
@@ -80,6 +83,9 @@ import {
   ringChildFrames,
   skeletonFor,
   skeletonFrame,
+  replaySkeleton,
+  skeletonRewound,
+  skeletonTween,
   startSkeleton,
   switchSkeleton,
   syncedFrame,
@@ -99,9 +105,10 @@ import {
   enterProgress,
 } from "./enterEffects";
 import type { AnimEntity } from "../assets/anims";
-import { textOf, textSprites, type LevelFont } from "./text";
-import { effectiveZLayer, effectiveZOrder, LAYER_Z } from "../triggers/shaderState";
+import { LABEL_GLYPHS, labelReach, labelSprites, textKerningOf, textOf, textSprites, type LevelFont } from "./text";
+import { effectiveZOrder, LAYER_Z, objectZLayer } from "../triggers/shaderState";
 import { areaEase } from "../triggers/area";
+import { buildLinkSets, type LinkSets } from "./linkVisible";
 import { colorTriggerBlends, colorTriggerChannel, isColorTrigger, type AreaTint } from "../triggers/runtime";
 import {
   batchZ,
@@ -301,6 +308,28 @@ const CUSTOM_RECT_IDS: ReadonlySet<number> = new Set([
 ]);
 
 /**
+ * The smart template blocks' other art, shown when the block's reference
+ * switch (key 157, +1159) is on.
+ * [gdp SmartGameObject::updateSmartFrame :305687-305736]
+ */
+const SMART_REFERENCE_FRAMES: ReadonlyMap<number, string> = new Map([
+  [2895, "smartBlock01b_001.png"],
+  [2896, "smartBlock02b_001.png"],
+  [2897, "smartBlock03b_001.png"],
+]);
+
+/**
+ * An object's main frame: its record's, but for a smart template block with
+ * its reference switch on, which the game gives the "b" frame as it loads.
+ * [gdp SmartGameObject::updateSmartFrame :305687-305736, from
+ *  customObjectSetup :305753-305762]
+ */
+export function smartFrame(object: LevelObject, record: ObjectRecord): string | undefined {
+  const other = SMART_REFERENCE_FRAMES.get(object.id);
+  return other !== undefined && objectFlag(object, OBJECT_KEY.smartReference) ? other : record.f;
+}
+
+/**
  * The objects whose rect is a size of their own rather than their frame's:
  * +1041 with +1044 for the waterfall and the splash and the beasts, and
  * BlackSludge's content size, which its beast sprite stands in for.
@@ -348,6 +377,84 @@ const PULSE_OWN = 4;
 
 /** The orbs: RingObjects, whose setRScale is their own. [GameObject::createWithKey (RingObject::create)] */
 const RING_IDS: ReadonlySet<number> = new Set([36, 84, 141, 1022, 1330, 1333, 1594, 1704, 1751, 3004, 3027]);
+
+/** Key 463 (+1512), which stops a pickup item bobbing. [gdp EffectGameObject::customObjectSetup :298749-298752] */
+const NO_HOVER_KEY = 463;
+
+/**
+ * How far up a pickup item sits at `seconds` of its bob: down 3 units and
+ * back, 0.6 s each way, each eased in and out at rate 1.5, for ever.
+ * [gdp GJBaseGameLayer::init :462069-462083 (CCMoveBy 0.6 s (0, -3) then
+ *  (0, 3), CCEaseInOut 1.5, CCRepeatForever)]
+ */
+export function hoverY(seconds: number): number {
+  if (!(seconds > 0)) return 0;
+  const p = (seconds % 1.2) / 0.6;
+  const ease = (t: number): number => ((t *= 2) < 1 ? 0.5 * t ** 1.5 : 1 - 0.5 * (2 - t) ** 1.5);
+  return p < 1 ? -3 * ease(p) : -3 + 3 * ease(p - 1);
+}
+
+/**
+ * Whether a pickup item bobs: the game's item type (30), but not the small
+ * coin, nor an item with key 463 set.
+ * [gdp PlayLayer::updateVisibility :95991-95995;
+ *  EffectGameObject::updateInteractiveHover :310171]
+ */
+export function itemHovers(object: LevelObject): boolean {
+  if (object.id === 1614 || GAME_OBJECT_TYPES.get(object.id)?.t !== 30) return false;
+  return (Number.parseInt(object.props[NO_HOVER_KEY] ?? "0", 10) || 0) === 0;
+}
+
+/** The toggle block and the trigger orb, which the orb bounce treats on their own. */
+const BOUNCE_TOGGLE_BLOCK_ID = 3643;
+const BOUNCE_TRIGGER_ORB_ID = 1594;
+/** The bounce's two legs, in seconds. [gdp EffectGameObject::playTriggerEffect :308660 (0.15), :308671 (0.25)] */
+const BOUNCE_OUT = 0.15;
+const BOUNCE_BACK = 0.25;
+
+/**
+ * Whether an orb bounces when a player takes it: never the toggle block; the
+ * trigger orb unless Disable Trigger Orb Scale (0141) is on, whatever 0140
+ * says; any other unless Disable Orb Scale (0140) is on.
+ * [gdp EffectGameObject::playTriggerEffect :308610-308619]
+ */
+export function orbBounces(id: number, orbScale: boolean, triggerOrbScale: boolean): boolean {
+  if (id === BOUNCE_TOGGLE_BLOCK_ID) return false;
+  return id === BOUNCE_TRIGGER_ORB_ID ? triggerOrbScale : orbScale;
+}
+
+/**
+ * How big an orb is drawn `t` seconds after a player took it, over its own
+ * scale: from what it was drawn at (`from`) out to the peak in 0.15 s
+ * (exponential out), then back to rest in 0.25 s (ease in-out, rate 2). The
+ * peak is 0.7 over where it started, 1.7 at most (1.1 and 2.1 for the trigger
+ * orb); the rest is 0.4, which the music pulse takes over from, or 1 for an
+ * orb with No Audio Scale (key 372). Null once it is over.
+ * [gdp EffectGameObject::playTriggerEffect :308620-308689;
+ *  CCEaseExponentialOut::update :763826-763838; CCEaseInOut::update
+ *  :763757-763780]
+ */
+export function orbBounceScale(from: number, triggerOrb: boolean, noAudioScale: boolean, t: number): number | null {
+  if (t >= BOUNCE_OUT + BOUNCE_BACK) return null;
+  const peak = Math.min(from + (triggerOrb ? 1.1 : 0.7), triggerOrb ? 2.1 : 1.7);
+  if (t < BOUNCE_OUT) {
+    const u = Math.max(0, t) / BOUNCE_OUT;
+    return from + (peak - from) * (1 - Math.pow(2, -10 * u));
+  }
+  const rest = noAudioScale ? 1 : 0.4;
+  const u2 = ((t - BOUNCE_OUT) / BOUNCE_BACK) * 2;
+  const e = u2 < 1 ? 0.5 * u2 * u2 : 1 - 0.5 * (2 - u2) * (2 - u2);
+  return peak + (rest - peak) * e;
+}
+
+interface OrbBounce {
+  from: number;
+  triggerOrb: boolean;
+  noAudioScale: boolean;
+  t: number;
+  /** The scale it is drawn at now. */
+  k: number;
+}
 
 function pulseKindOf(object: LevelObject): number {
   if (!AUDIO_SCALE_IDS.has(object.id) || objectFlag(object, OBJECT_KEY.noAudioScale)) return PULSE_NONE;
@@ -479,6 +586,18 @@ export interface LiveScene {
    * [gdp GameObject::destroyObject :167783-167790 (+826, +658, setOpacity(0))]
    */
   destroyed?: (o: number) => boolean;
+  /**
+   * Whether a checkpoint object (2063) is lit (Sim.checkpointLit): it shows
+   * its lit sprite in place of the three diamond pieces.
+   * [gdp CheckpointGameObject::updateCheckpointSpriteVisibility :312122-312159]
+   */
+  checkpointLit?: (o: number) => boolean;
+  /**
+   * Whether player 1 is upside down (+1967): the blue orb's guide arrow
+   * points the other way then.
+   * [gdp GJBaseGameLayer::updateGuideArt :433117-433122]
+   */
+  playerFlipped?: () => boolean;
 }
 
 /** Per-sprite data the static bake cannot fold into the instance bytes. */
@@ -509,7 +628,16 @@ interface SpriteMeta {
   baseAdditive: Uint8Array;
   /** 1 when this is the object's main colour rather than its detail one. */
   main: Uint8Array;
-  /** 1 for a glow sprite, which an invisible block fades differently and a glow tint recolours. */
+  /**
+   * 1 when a group pulse counts this as the main colour: `main`, unless the
+   * object is a colour object, whose one colour a pulse takes as the detail
+   * one. [gdp GameObject::colorForMode :173051-173063 (`+894 ^ 1`)]
+   */
+  pulseMain: Uint8Array;
+  /**
+   * 1 for a glow sprite, which an invisible block fades differently and a glow tint recolours;
+   * GLOW_BEAST for one of a beast's glow sprites, which the background colours.
+   */
   glow: Uint8Array;
   /**
    * 1 for black art: black whatever its channel or a pulse does, which then
@@ -523,6 +651,10 @@ interface SpriteMeta {
   flip: Int32Array;
   /** Index into `spin` (12 floats each), or -1 for a sprite that does not turn. */
   spin: Int32Array;
+  /** A guide icon the layer keeps upright (GUIDE_*); 0 for any other sprite. */
+  guide: Uint8Array;
+  /** A checkpoint object's sprite: 1 shown only while lit, 2 only while not; 0 for any other. */
+  lit: Uint8Array;
 }
 
 /**
@@ -540,6 +672,26 @@ interface Slots {
   z: Int16Array;
   /** Which of the nine draw layers that batch is in (batchNodes.slotOfZ). */
   layer: Uint8Array;
+}
+
+/**
+ * An Item Counter's label (object 1615): the sprites kept for its letters,
+ * which are written again whenever its text changes.
+ * [gdp GJBaseGameLayer::updateQueuedLabels :429556-429587 →
+ *  LabelGameObject::updateLabelIfDirty :311202-311216 → updateLabel
+ *  :310979-310996 (the label's string set)]
+ */
+interface CounterLabel {
+  object: number;
+  /** The sprite of each letter, LABEL_GLYPHS of them; -1 for one that is never drawn. */
+  sprites: Int32Array;
+  /** The object's transform, which the letters are placed through. */
+  matrix: Affine;
+  /** Key 391: 1 left, 2 right, else centred. Key 488: extra space a letter. */
+  align: number;
+  kerning: number;
+  /** What it reads now. */
+  text: string;
 }
 
 /** A slot drawn in every blend state. */
@@ -572,6 +724,12 @@ interface Flipbook {
    * not in; ring children use the special animation's fade.
    */
   alpha: Float32Array;
+  /**
+   * A skeletal limb's own pose on each frame, for moving it between two:
+   * `frames` x 9 floats (x, y, turn, scale x, scale y, then its picture's
+   * half size and centre), under `parent`.
+   */
+  limb?: { parent: Affine; pose: Float32Array };
 }
 
 /** An animated object's clock: its settled timing and where its loop walk got to. */
@@ -606,6 +764,13 @@ interface ObjectState {
   /** Degrees a second it turns; 0 for none. */
   spinSpeed: Float32Array;
   /**
+   * A pickup item's bob: where one unit up in the object's own space goes in
+   * the level (its turn, scale and flips); both 0 for an object that does
+   * not bob.
+   */
+  hoverX: Float32Array;
+  hoverY: Float32Array;
+  /**
    * How far its sprites reach from its position, as a radius, every frame and
    * every turn included: an object further than that outside the view is not
    * settled.
@@ -637,11 +802,40 @@ interface ObjectState {
   dx: Float32Array;
   dy: Float32Array;
   scale: Float32Array;
+  /**
+   * What Enter Rotate (3018) and Enter Scale (3019) do to it this gather: the
+   * extra turn in degrees clockwise (0 for none) and the x and y factors
+   * (1 for none), and, when any is set (`enterOn`), the 2×2 its sprites are
+   * carried through about its position.
+   * [gdp PlayLayer::applyCustomEnterEffect :90861-90895, :90997-91012]
+   */
+  enterTurn: Float32Array;
+  enterKx: Float32Array;
+  enterKy: Float32Array;
+  enterM: Float32Array;
+  enterOn: Uint8Array;
+  /**
+   * 1 while its channel's enter effect is a custom one (3017-3021) and it is
+   * not Don't Enter: the music's scale, set just before, is then replaced
+   * each frame by Enter Scale's factors, or by 1 with no Scale, so the
+   * object does not scale with the music. The old effects keep the music's
+   * scale (+824 and not +825) instead.
+   * [gdp PlayLayer::updateVisibility :96000-96008 (vtable +720, the music's
+   *  scale), :96069-96071; applyCustomEnterEffect :91002-91012 (+712, +716
+   *  with no test of +824); applyEnterEffect :91113-91118 (the test)]
+   */
+  enterOwnsScale: Uint8Array;
   px: Float32Array;
   py: Float32Array;
   angle: Float64Array;
   /** The gather this object was last settled in, to tell an object that came back on screen. */
   seen: Int32Array;
+  /**
+   * A beast tweening to a new clip: the plan frame its limbs are coming
+   * from (-1 when it is not), and how far through it is, 0 to 1.
+   */
+  tweenFrom: Int32Array;
+  tweenT: Float32Array;
   /** The enter effect latched as it started coming in or going out (+864, +866): 0 for none. */
   latchIn: Uint8Array;
   latchOut: Uint8Array;
@@ -670,6 +864,8 @@ function objectState(n: number): ObjectState {
     skel: new Int32Array(size).fill(-1),
     skeletons: [],
     spinSpeed: new Float32Array(size),
+    hoverX: new Float32Array(size),
+    hoverY: new Float32Array(size),
     reach: new Float32Array(size),
     glowLock: new Int32Array(size).fill(-1),
     mainBlend: new Int32Array(size).fill(BLEND_NEVER),
@@ -687,10 +883,18 @@ function objectState(n: number): ObjectState {
     dx: new Float32Array(size),
     dy: new Float32Array(size),
     scale: new Float32Array(size).fill(1),
+    enterTurn: new Float32Array(size),
+    enterKx: new Float32Array(size).fill(1),
+    enterKy: new Float32Array(size).fill(1),
+    enterM: new Float32Array(size * 4),
+    enterOn: new Uint8Array(size),
+    enterOwnsScale: new Uint8Array(size),
     px: new Float32Array(size),
     py: new Float32Array(size),
     angle: new Float64Array(size),
     seen: new Int32Array(size).fill(-2),
+    tweenFrom: new Int32Array(size).fill(-1),
+    tweenT: new Float32Array(size),
     latchIn: new Uint8Array(size),
     latchOut: new Uint8Array(size),
     above: new Uint8Array(size),
@@ -702,6 +906,16 @@ function objectState(n: number): ObjectState {
 
 /** The tint the invisible blocks' and GLOW_BG_IDS' glows take: the background, less saturated and brighter. [updateVisibility :95846-95847] */
 const INVISIBLE_TINT: HsvShift = { h: 0, s: -0.2, v: 0.2, sChecked: true, vChecked: true };
+/**
+ * The colour a beast's glow sprites are given each frame: the background's,
+ * 0.3 less saturated and 0.4 brighter.
+ * [gdp PlayLayer::updateVisibility :95835-95838 (transformColor(the
+ *  background sprite's colour, 0, -0.3, 0.4)), :95989-95990;
+ *  AnimatedGameObject::updateChildSpriteColor :307106-307128]
+ */
+export const BEAST_GLOW_TINT: HsvShift = { h: 0, s: -0.3, v: 0.4, sChecked: true, vChecked: true };
+/** SpriteMeta.glow for a beast's glow sprite: not the object's glow, and coloured by BEAST_GLOW_TINT. */
+export const GLOW_BEAST = 2;
 
 const WHITE: Rgb = { r: 255, g: 255, b: 255 };
 /** What black art is set to when it is made, and keeps. [ccBLACK, unk_983E30 / algn_981693] */
@@ -730,10 +944,26 @@ export class DrawList {
     private readonly objects: ObjectState,
     private readonly level: Level,
     readonly stats: DrawListStats,
+    /** The Link Visible sets, and each set's slots in draw order; null for a level with none. */
+    private readonly links: (LinkSets & { readonly slots: readonly Int32Array[] }) | null = null,
+    /** The Item Counter labels, and the face they are written in. */
+    private readonly labels: readonly CounterLabel[] = [],
+    private readonly font: LevelFont | null = null,
   ) {
+    // A label reads "0" until something says otherwise.
+    // [gdp LabelGameObject::setupCustomSprites :311183-311186]
+    for (const label of labels) this.writeLabel(label, "0");
     this.scratch = new Float32Array(Math.max(1, count) * INSTANCE_FLOATS);
     this.bytes = new Uint8Array(this.scratch.buffer);
+    const n = links ? level.objects.length : 0;
+    this.inView = new Int32Array(n).fill(-1);
+    this.linkShown = new Int32Array(n).fill(-1);
   }
+
+  /** The gather each linked object last passed the view test on, switched on. */
+  private readonly inView: Int32Array;
+  /** The gather each linked object was last shown on by its set, though out of view. */
+  private readonly linkShown: Int32Array;
 
   private readonly scratch: Float32Array;
   private readonly bytes: Uint8Array;
@@ -772,6 +1002,54 @@ export class DrawList {
   /** How many runs the last `visible` call made. */
   runs = 0;
 
+  /**
+   * Writes a counter's text into the sprites kept for it: a sprite a letter,
+   * the rest drawn as nothing.
+   */
+  private writeLabel(label: CounterLabel, text: string): void {
+    label.text = text;
+    const font = this.font;
+    const glyphs = font ? labelSprites(text, font.font, font.pxPerUnit, label.align, label.kerning) : [];
+    const m = label.matrix;
+    const data = this.data;
+    for (let k = 0; k < label.sprites.length; k++) {
+      const i = label.sprites[k];
+      if (i < 0) continue;
+      const f = i * INSTANCE_FLOATS;
+      const glyph = k < glyphs.length ? glyphs[k] : null;
+      if (!glyph) {
+        data.fill(0, f, f + 4);
+        data.fill(0, f + 6, f + 10);
+        continue;
+      }
+      const centre = apply(m, glyph.cx, glyph.cy);
+      data[f] = m.a * glyph.hw;
+      data[f + 1] = m.b * glyph.hw;
+      data[f + 2] = m.c * glyph.hh;
+      data[f + 3] = m.d * glyph.hh;
+      data[f + 4] = centre.x;
+      data[f + 5] = centre.y;
+      data[f + 6] = glyph.u0;
+      data[f + 7] = glyph.v0;
+      data[f + 8] = glyph.du;
+      data[f + 9] = glyph.dv;
+    }
+  }
+
+  /** What each Item Counter label reads, by object index, for a test or a debug page. */
+  labelTexts(): Map<number, string> {
+    return new Map(this.labels.map((l) => [l.object, l.text]));
+  }
+
+  /** How many letters a counter's label is drawing now. */
+  labelGlyphs(object: number): number {
+    const label = this.labels.find((l) => l.object === object);
+    if (!label) return 0;
+    let n = 0;
+    for (const i of label.sprites) if (i >= 0 && this.data[i * INSTANCE_FLOATS + 8] !== 0) n++;
+    return n;
+  }
+
   /** How many instances the last `visible` call selected. */
   get visibleCount(): number {
     return this.lastVisible;
@@ -785,6 +1063,8 @@ export class DrawList {
    */
   reset(): void {
     const os = this.objects;
+    // The port's own tidying: a new attempt starts with no orb mid-bounce.
+    this.bounces.clear();
     os.stamp.fill(-1);
     os.seen.fill(-2);
     os.latchIn.fill(0);
@@ -858,7 +1138,46 @@ export class DrawList {
 
     this.gather++;
     this.stale = false;
+    // Each counter's label takes its text for this frame, written again only
+    // when it has changed. Without a level in play it reads "0".
+    // [gdp GJBaseGameLayer::update :469997-470000 → updateQueuedLabels
+    //  :429556-429587 → LabelGameObject::updateLabelIfDirty :311202-311216]
+    for (const label of this.labels) {
+      const text = live?.triggers.labelText?.(label.object) ?? "0";
+      if (text !== label.text) this.writeLabel(label, text);
+    }
     const levelTime = live && Number.isFinite(live.triggers.levelTime) ? live.triggers.levelTime : seconds;
+
+    // Link Visible: a set with any object in view, switched on, shows every
+    // object of the set that is not switched off, wherever it is. Its slots
+    // join the merge, as its objects may be in no gathered column.
+    // [gdp GJBaseGameLayer::preUpdateVisibility :452794-452798,
+    //  :452838-452839, :452878-452879 (the sets seen), :452888-452921 (their
+    //  objects shown unless +550)]
+    const links = this.links;
+    if (links) {
+      for (let k = 0; k < links.members.length; k++) {
+        const members = links.members[k];
+        let seen = false;
+        for (let m = 0; m < members.length; m++) {
+          const o = members[m];
+          if (this.objects.stamp[o] !== this.gather) this.settle(o, levelTime, seconds, live, view, screen);
+          if (this.inView[o] === this.gather) seen = true;
+        }
+        if (!seen) continue;
+        let forced = false;
+        for (let m = 0; m < members.length; m++) {
+          const o = members[m];
+          if (this.inView[o] === this.gather) continue;
+          this.settle(o, levelTime, seconds, live, view, screen, true);
+          forced = true;
+        }
+        if (forced && links.slots[k].length > 0) {
+          runs.push(links.slots[k]);
+          heads.push(0);
+        }
+      }
+    }
 
     let out = 0;
     let lastIndex = -1;
@@ -869,6 +1188,8 @@ export class DrawList {
     const os = this.objects;
     const moving = live ? live.triggers.hasMotion : false;
     const pulse = live?.pulse ? live.pulse() : null;
+    const bouncing = this.bounces.size > 0;
+    const hover = hoverY(seconds);
     this.layerRunFirst.fill(0);
     this.layerRuns.fill(0);
     let nodeRuns = 0;
@@ -897,6 +1218,11 @@ export class DrawList {
       const o = meta.object[i];
       if (os.stamp[o] !== this.gather) this.settle(o, levelTime, seconds, live, view, screen);
       if (os.hidden[o] === 1) continue;
+      // A checkpoint object shows its lit sprite or its unlit pieces, never
+      // both. [gdp CheckpointGameObject::updateCheckpointSpriteVisibility
+      //  :312136-312150]
+      const lit = meta.lit[i];
+      if (lit !== 0 && (lit === 1) !== (live?.checkpointLit?.(o) === true)) continue;
       // The batch this slot is for is not where the object's halves put it now.
       const mask = slots.mask[s];
       if (mask !== EVERY_STATE && (mask & (1 << os.state[o])) === 0) continue;
@@ -909,43 +1235,67 @@ export class DrawList {
       if (book >= 0) {
         const anim = os.anim[o];
         if (anim >= 0) frameAlpha = this.showLimb(at, this.flipbooks[book], os.frame[o]);
-        else if (os.skel[o] >= 0) frameAlpha = this.showLimb(at, this.flipbooks[book], os.frame[o]);
+        else if (os.skel[o] >= 0) frameAlpha = this.showLimb(at, this.flipbooks[book], os.frame[o], os.tweenFrom[o], os.tweenT[o]);
         else frameAlpha = this.playFrame(at, this.flipbooks[book], seconds);
       } else if (meta.spin[i] >= 0 && os.angle[o] !== 0) {
         this.turn(at, meta.spin[i] * 12, os.angle[o]);
       }
       if (frameAlpha <= 0) continue;
+      // A pickup item bobs: its sprite and the colour sprite inside it, not
+      // its glow. [gdp PlayLayer::updateVisibility :95991-95995;
+      //  EffectGameObject::updateInteractiveHover :310171-310185]
+      if ((os.hoverX[o] !== 0 || os.hoverY[o] !== 0) && meta.glow[i] !== 1) {
+        scratch[at + 4] += os.hoverX[o] * hover;
+        scratch[at + 5] += os.hoverY[o] * hover;
+      }
+      // An object its Link Visible set shows is not culled.
+      const linked = links !== null && this.linkShown[o] === this.gather;
       const uiDraw = live?.triggers.uiOffsetOf?.(o, (screen.x1 - screen.x0) / 2, (screen.y1 - screen.y0) / 2);
       if (uiDraw) {
         scratch[at + 4] = (screen.x0 + screen.x1) / 2 + uiDraw.dx;
         scratch[at + 5] = (screen.y0 + screen.y1) / 2 + uiDraw.dy;
       } else if (moving && live && live.triggers.objectTransform(o, this.m9)) {
-        this.carry(at, this.m9);
+        if (live.triggers.carryOnlyScale?.(o, this.carry2)) {
+          const at0 = this.level.objects[o];
+          this.carryMoved(at, this.m9, this.carry2[0], this.carry2[1], at0.x, at0.y);
+        } else this.carry(at, this.m9);
         if (os.inPlaceOn[o] === 1) this.placeInPlace(at, o);
         const hx = Math.abs(scratch[at]) + Math.abs(scratch[at + 2]);
         const hy = Math.abs(scratch[at + 1]) + Math.abs(scratch[at + 3]);
-        if (scratch[at + 4] + hx < view.x0 || scratch[at + 4] - hx > view.x1) continue;
-        if (scratch[at + 5] + hy < view.y0 || scratch[at + 5] - hy > view.y1) continue;
+        if (!linked && (scratch[at + 4] + hx < view.x0 || scratch[at + 4] - hx > view.x1)) continue;
+        if (!linked && (scratch[at + 5] + hy < view.y0 || scratch[at + 5] - hy > view.y1)) continue;
       } else if (book >= 0 || meta.spin[i] >= 0) {
         // An animated sprite's baked box is one frame's, and a turning one's
         // its resting pose; cull against what is actually being drawn, or a
         // tall frame pops in at the screen edge.
         const hx = Math.abs(scratch[at]) + Math.abs(scratch[at + 2]);
         const hy = Math.abs(scratch[at + 1]) + Math.abs(scratch[at + 3]);
-        if (scratch[at + 4] + hx < view.x0 || scratch[at + 4] - hx > view.x1) continue;
-        if (scratch[at + 5] + hy < view.y0 || scratch[at + 5] - hy > view.y1) continue;
+        if (!linked && (scratch[at + 4] + hx < view.x0 || scratch[at + 4] - hx > view.x1)) continue;
+        if (!linked && (scratch[at + 5] + hy < view.y0 || scratch[at + 5] - hy > view.y1)) continue;
       } else {
         // The column test is on x only, and a wide sprite may be far off screen.
-        if (this.maxX[i] < view.x0 || this.minX[i] > view.x1) continue;
-        if (this.maxY[i] < view.y0 || this.minY[i] > view.y1) continue;
+        if (!linked && (this.maxX[i] < view.x0 || this.minX[i] > view.x1)) continue;
+        if (!linked && (this.maxY[i] < view.y0 || this.minY[i] > view.y1)) continue;
       }
+      if (meta.guide[i] !== GUIDE_NONE && live) this.uprightGuide(at, i, meta.guide[i] === GUIDE_GRAVITY && live.playerFlipped?.() === true);
       let alpha = meta.baseAlpha[i];
       if (live) alpha = this.shade(at, i, o, live);
       alpha *= frameAlpha * (meta.glow[i] === 1 ? os.glowAlpha[o] : os.alpha[o]);
       if (alpha <= 0) continue;
       const pulseKind = meta.pulse[i];
-      if (pulseKind !== PULSE_NONE && pulse !== null) this.pulseSprite(at, o, pulseKind, pulse);
-      if (os.dx[o] !== 0 || os.dy[o] !== 0 || (os.scale[o] !== 1 && pulseKind !== PULSE_OWN)) this.pose(at, o, pulseKind !== PULSE_OWN);
+      // An orb mid-bounce is drawn at the bounce's size, every sprite of it,
+      // and the music pulse leaves it alone until the bounce is over.
+      // [gdp EffectGameObject::playTriggerEffect :308636-308689;
+      //  RingObject::setRScaleX / setRScaleY :298027, :298048 (+1272)]
+      const bounce = bouncing ? this.bounces.get(o) : undefined;
+      if (bounce !== undefined) {
+        this.scaleAbout(at, o, bounce.k);
+      } else if (pulseKind !== PULSE_NONE && pulse !== null && (os.enterOwnsScale[o] === 0 || pulseKind === PULSE_OWN)) {
+        this.pulseSprite(at, o, pulseKind, pulse);
+      }
+      if (os.dx[o] !== 0 || os.dy[o] !== 0 || os.enterOn[o] === 1 || (os.scale[o] !== 1 && pulseKind !== PULSE_OWN)) {
+        this.pose(at, o, pulseKind !== PULSE_OWN);
+      }
       // setGlowColor recolours the glow alone; the object's other sprites
       // keep their channels'. [GameObject::setGlowColor :164902-164915]
       if (os.tint[o] >= 0 && meta.glow[i] === 1) {
@@ -987,6 +1337,8 @@ export class DrawList {
     live: LiveScene | null | undefined,
     view: ViewBox,
     screen: ViewBox,
+    /** Its Link Visible set is on screen: it is shown though it is not in view. */
+    linked = false,
   ): void {
     const os = this.objects;
     os.stamp[o] = this.gather;
@@ -1009,6 +1361,12 @@ export class DrawList {
     let rx = os.reach[o];
     let ry = rx;
     os.inPlaceOn[o] = 0;
+    // The 2×2 its groups have carried it through, for the enter turn and
+    // scale, which act along the object's axes as they are now.
+    let ca = 1;
+    let cb = 0;
+    let cc = 0;
+    let cd = 1;
     if (live && live.triggers.hasMotion && live.triggers.objectTransform(o, this.m9)) {
       const m = this.m9;
       const ox = x;
@@ -1016,6 +1374,19 @@ export class DrawList {
       y = m[1] * ox + m[3] * y + m[5];
       rx *= Math.hypot(m[0], m[2]);
       ry *= Math.hypot(m[1], m[3]);
+      ca = m[0];
+      cb = m[1];
+      cc = m[2];
+      cd = m[3];
+      // An Only Move scale moved it and left its size alone.
+      if (live.triggers.carryOnlyScale?.(o, this.carry2)) {
+        rx /= Math.abs(this.carry2[0]);
+        ry /= Math.abs(this.carry2[1]);
+        ca /= this.carry2[0];
+        cb /= this.carry2[1];
+        cc /= this.carry2[0];
+        cd /= this.carry2[1];
+      }
       // An untouched 2×2 with a turn or scale on its groups: they turned or
       // scaled it where it stands (TriggerRuntime.groupPose).
       if (m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && live.triggers.groupPose?.(o, this.m9)) {
@@ -1034,8 +1405,11 @@ export class DrawList {
     // Off screen, nothing of it shows and nothing it carries moves on: it is
     // not marked seen, so a latched enter effect lapses as the game's does.
     if (x + rx < view.x0 || x - rx > view.x1 || y + ry < view.y0 || y - ry > view.y1) {
-      os.hidden[o] = 1;
-      return;
+      if (!linked) {
+        os.hidden[o] = 1;
+        return;
+      }
+      this.linkShown[o] = this.gather;
     }
     // The game only shows an object whose groups are all on: a Toggle trigger
     // hides it as well as stopping it colliding. [GJBaseGameLayer::
@@ -1045,6 +1419,7 @@ export class DrawList {
       os.seen[o] = this.gather;
       return;
     }
+    if (this.links !== null && !linked) this.inView[o] = this.gather;
     // An animated object between plays, or waiting on its trigger, is still
     // in the visible list — its enter effect runs on — but shows nothing
     // (+658, opacity 0). [EnhancedGameObject::waitForAnimationTrigger
@@ -1067,13 +1442,40 @@ export class DrawList {
       //  :307645-307681]
       const entry = os.skeletons[skel];
       const { plan, clock } = entry;
-      if (os.seen[o] !== this.gather - 1 || seconds < clock.began) startSkeleton(plan, clock, seconds, o);
+      // Whether it was on screen a frame ago, which is what an Animate
+      // trigger finds it as. [gdp AnimatedGameObject::playAnimation :307663
+      //  (+657)]
+      const active = os.seen[o] === this.gather - 1;
+      if (skeletonRewound(clock, seconds)) {
+        // A restart: no clip has been played on it any more.
+        // [resetObject :307243-307246]
+        clock.played = false;
+        startSkeleton(plan, clock, seconds, o);
+      } else if (os.seen[o] !== this.gather - 1) {
+        // Back on screen. Once an Animate trigger has played on it, the clip
+        // it was on when it left starts over from its first frame, with no
+        // roll; otherwise its first clip, part-way in.
+        // [gdp AnimatedGameObject::deactivateObject :301875-301884 (+1284 =
+        //  the manager's current clip); updateObjectAnimation :307163-307176
+        //  against :307178-307186]
+        if (clock.played) replaySkeleton(clock, seconds);
+        else startSkeleton(plan, clock, seconds, o);
+      }
       const cmd = live?.triggers.skeletonAnimOf?.(o) ?? null;
       if (cmd && cmd.gen !== entry.appliedGen) {
         const name = animationForID(this.level.objects[o].id, cmd.id);
-        if (name && switchSkeleton(plan, clock, name, seconds)) entry.appliedGen = cmd.gen;
+        // On screen it moves its limbs to the clip's first frame for 0.05 s
+        // first. [gdp AnimatedGameObject::getTweenTime :307504-307507;
+        //  CCAnimatedSprite::tweenToAnimation :30779-30823]
+        if (name && switchSkeleton(plan, clock, name, seconds, active, os.frame[o])) {
+          entry.appliedGen = cmd.gen;
+          clock.played = true;
+        }
       }
       os.frame[o] = skeletonFrame(plan, clock, seconds, o);
+      const tween = skeletonTween(clock, seconds);
+      os.tweenFrom[o] = tween >= 0 ? clock.tweenFrom : -1;
+      os.tweenT[o] = tween;
     }
     // The turn, from the sim's clock. The game turns an object only while it
     // is in the visible part of the level, from 0 at each reset; that pause
@@ -1086,6 +1488,16 @@ export class DrawList {
     os.px[o] = x;
     os.py[o] = y;
     this.enterAndFade(o, x, y, live, screen);
+    os.enterOn[o] = 0;
+    if (os.enterTurn[o] !== 0 || os.enterKx[o] !== 1 || os.enterKy[o] !== 1) {
+      if (os.inPlaceOn[o] === 1) {
+        ca = os.inPlace[o * 4];
+        cb = os.inPlace[o * 4 + 1];
+        cc = os.inPlace[o * 4 + 2];
+        cd = os.inPlace[o * 4 + 3];
+      }
+      this.setEnterPose(o, ca, cb, cc, cd);
+    }
     os.seen[o] = this.gather;
     if (anim >= 0 && os.frame[o] < 0) os.hidden[o] = 1;
     if (live?.destroyed?.(o)) os.hidden[o] = 1;
@@ -1119,6 +1531,85 @@ export class DrawList {
     os.inPlace[at + 3] = b * s0 + d * c0;
     os.inPlaceOn[o] = 1;
     return Math.max(1, Math.abs(sx), Math.abs(sy));
+  }
+
+  /**
+   * The 2×2 object `o`'s sprites are carried through, about its position, for
+   * its Enter Scale factors and Enter Rotate turn. The game sets the node's
+   * x and y scale to flip · factor · its own scale and its rotation to its
+   * own plus the turn, and a node scales along its own axes before it turns:
+   * R(turn) · A · K · A⁻¹, where A is the object's axes as they are now (its
+   * own angle, carried by `carried`, what its groups have done to it) and K
+   * the two factors.
+   * [gdp GameObject::setRRotation :163388-163413; setRScaleX :163470-163481;
+   *  setRScaleY :163496-163507; cocos2d::CCNode::nodeToParentTransform
+   *  :788575-788617]
+   */
+  private setEnterPose(o: number, ca: number, cb: number, cc: number, cd: number): void {
+    const os = this.objects;
+    const r = (-this.level.objects[o].rotation * Math.PI) / 180;
+    const c0 = Math.cos(r);
+    const s0 = Math.sin(r);
+    // A = carried · R(own angle); with nothing left of it, the own angle alone.
+    let a = ca * c0 + cc * s0;
+    let b = cb * c0 + cd * s0;
+    let c = ca * -s0 + cc * c0;
+    let d = cb * -s0 + cd * c0;
+    let det = a * d - b * c;
+    if (det === 0 || !Number.isFinite(det)) {
+      a = c0;
+      b = s0;
+      c = -s0;
+      d = c0;
+      det = 1;
+    }
+    const kx = os.enterKx[o];
+    const ky = os.enterKy[o];
+    // A · K · A⁻¹
+    const ma = (a * kx * d - c * ky * b) / det;
+    const mb = (b * kx * d - d * ky * b) / det;
+    const mc = (-a * kx * c + c * ky * a) / det;
+    const md = (-b * kx * c + d * ky * a) / det;
+    const t = (-os.enterTurn[o] * Math.PI) / 180;
+    const ct = Math.cos(t);
+    const st = Math.sin(t);
+    const at = o * 4;
+    os.enterM[at] = ct * ma - st * mb;
+    os.enterM[at + 1] = st * ma + ct * mb;
+    os.enterM[at + 2] = ct * mc - st * md;
+    os.enterM[at + 3] = st * mc + ct * md;
+    os.enterOn[o] = 1;
+  }
+
+  /**
+   * updateGuideArt: a guide icon's rotation is set each frame to minus its
+   * object's, so whatever turn the object has taken since the bake (a Rotate
+   * trigger's carry, a spin where it stands) is taken off the sprite again,
+   * about its own centre; where it sits still goes round with the object.
+   * The blue orb's arrow is at 180 less the rotation while player 1 is upside
+   * down (`turned`): a further half turn.
+   * [gdp GJBaseGameLayer::updateGuideArt :433095-433133, each frame from
+   *  GJBaseGameLayer::update :469736, :470070]
+   */
+  private uprightGuide(at: number, i: number, turned: boolean): void {
+    const s = this.scratch;
+    const f = i * INSTANCE_FLOATS;
+    const ax0 = this.data[f];
+    const bx0 = this.data[f + 1];
+    const ax = s[at];
+    const bx = s[at + 1];
+    // The turn from the baked x axis to the carried one.
+    const cross = ax0 * bx - bx0 * ax;
+    if (cross === 0 && !turned && ax0 * ax + bx0 * bx >= 0) return;
+    const back = -Math.atan2(cross, ax0 * ax + bx0 * bx) + (turned ? Math.PI : 0);
+    const cos = Math.cos(back);
+    const sin = Math.sin(back);
+    const cx = s[at + 2];
+    const dx = s[at + 3];
+    s[at] = cos * ax - sin * bx;
+    s[at + 1] = sin * ax + cos * bx;
+    s[at + 2] = cos * cx - sin * dx;
+    s[at + 3] = sin * cx + cos * dx;
   }
 
   /** Carries a gathered sprite through its object's in-place turn and scale, about where the object is. */
@@ -1157,7 +1648,7 @@ export class DrawList {
     const state = this.objects.state[o];
     for (let s = 0; s < slots.sprite.length; s++) {
       const i = slots.sprite[s];
-      if (meta.object[i] !== o || meta.main[i] !== 1 || meta.glow[i] === 1) continue;
+      if (meta.object[i] !== o || meta.main[i] !== 1 || meta.glow[i] !== 0) continue;
       const mask = slots.mask[s];
       if (mask !== EVERY_STATE && (mask & (1 << state)) === 0) continue;
       const bc = meta.blendChannel[i];
@@ -1241,11 +1732,18 @@ export class DrawList {
     os.dx[o] = 0;
     os.dy[o] = 0;
     os.scale[o] = 1;
-    // Custom enter (3017-3021): Fade and Tint from the channel's list; Move /
-    // Rotate / Scale are not drawn, so the object rests.
+    os.enterTurn[o] = 0;
+    os.enterKx[o] = 1;
+    os.enterKy[o] = 1;
+    os.enterOwnsScale[o] = 0;
+    // Custom enter (3017-3021): Fade, Tint, Rotate and Scale from the
+    // channel's list; Move is not drawn, so the object stays where it is.
     // [gdp applyCustomEnterEffect :90645-91026]
     if (code === ENTER.custom) {
-      if ((flags & O_KEEP_POSE) === 0) this.applyCustomEnter(o, x, entering, live, screen);
+      if ((flags & O_KEEP_POSE) === 0) {
+        os.enterOwnsScale[o] = 1;
+        this.applyCustomEnter(o, x, entering, live, screen);
+      }
       return;
     }
     const progress = enterProgress(entering ? screen.x1 - x : x - screen.x0);
@@ -1278,10 +1776,25 @@ export class DrawList {
   }
 
   /**
-   * Enter Fade (3020) and Enter Tint (3021) for one object. Progress is the
-   * distance inside the screen edge over key 222, eased by keys 242/243;
-   * Fade multiplies opacity by that, Tint blends like Area Tint.
-   * [gdp PlayLayer::applyCustomEnterEffect :90899-90958]
+   * Enter Rotate (3018), Enter Scale (3019), Enter Fade (3020) and Enter Tint
+   * (3021) for one object. Progress is the distance inside the screen edge
+   * over key 222, eased by keys 242/243; Fade multiplies opacity by that,
+   * Tint blends like Area Tint.
+   *
+   * Rotate adds its angle (key 270, ± key 271) times what is left of the
+   * eased progress to a turn that starts at 1.0, not 0: an object any Rotate
+   * is turning is drawn a degree further round than the sum, and one none is
+   * turning gets no turn at all. No direction sign goes on the angle (only
+   * Enter Move takes one). Scale multiplies an x and a y factor by
+   * (target − 1) · (1 − eased) + 1, from keys 233 ± 234 and 235 ± 236, and
+   * does nothing when both targets are 0; with one of them 0, that axis
+   * shrinks to nothing at the edge. The orbs and the other objects that
+   * scale with the music take these factors in place of the music's scale
+   * (`enterOwnsScale`). Neither touches the hitbox.
+   * [gdp PlayLayer::applyCustomEnterEffect :90757 (the turn's 1.0),
+   *  :90861-90876 (Rotate), :90878-90895 (Scale), :90899-90958,
+   *  :90997-91012 → GameObject::setRRotation :163388-163413, setRScaleX
+   *  :163470-163481, setRScaleY :163496-163507]
    */
   private applyCustomEnter(
     o: number,
@@ -1296,6 +1809,10 @@ export class DrawList {
     const edge = entering ? screen.x1 : screen.x0;
     let alpha = 1;
     let tints: AreaTint[] | null = null;
+    let turn = 1;
+    let turned = false;
+    let kx = 1;
+    let ky = 1;
     for (const e of effects) {
       const length = e.length + e.lengthPm * (live?.triggers.areaVariance(o, 223) ?? 0);
       const offset = e.offset + e.offsetPm * (live?.triggers.areaVariance(o, 221) ?? 0);
@@ -1306,8 +1823,25 @@ export class DrawList {
         alpha *= areaEase(at, e.easing, e.rate);
       } else if (e.id === 3021 && e.tint) {
         (tints ??= []).push({ ...e.tint, value: at, percent: e.percent });
+      } else if (e.id === 3018) {
+        const deg = e.rotation + e.rotationPm * (live?.triggers.areaVariance(o, 271) ?? 0);
+        if (deg !== 0) {
+          turned = true;
+          turn += deg * (1 - areaEase(at, e.easing, e.rate));
+        }
+      } else if (e.id === 3019) {
+        const tx = e.scaleX + e.scaleXPm * (live?.triggers.areaVariance(o, 234) ?? 0);
+        const ty = e.scaleY + e.scaleYPm * (live?.triggers.areaVariance(o, 236) ?? 0);
+        if (tx !== 0 || ty !== 0) {
+          const left = 1 - areaEase(at, e.easing, e.rate);
+          kx *= (tx - 1) * left + 1;
+          ky *= (ty - 1) * left + 1;
+        }
       }
     }
+    os.enterTurn[o] = turned ? turn : 0;
+    os.enterKx[o] = kx;
+    os.enterKy[o] = ky;
     os.alpha[o] *= alpha;
     os.glowAlpha[o] = os.alpha[o];
     os.enterTints[o] = tints;
@@ -1378,7 +1912,12 @@ export class DrawList {
     return blendChannel >= 0 && live ? live.colors.get(blendChannel).blending : false;
   }
 
-  /** Moves and scales a sprite with its object's enter pose, about the object's position. */
+  /**
+   * Moves, scales and turns a sprite with its object's enter pose, about the
+   * object's position: the scale first, then Enter Rotate's turn, then the
+   * move. A sprite that is an object of its own on this one's list
+   * (`scales` false) keeps its size and goes round with the turn.
+   */
   private pose(at: number, o: number, scales: boolean): void {
     const os = this.objects;
     const s = this.scratch;
@@ -1393,8 +1932,99 @@ export class DrawList {
       s[at + 4] = ox + (s[at + 4] - ox) * k;
       s[at + 5] = oy + (s[at + 5] - oy) * k;
     }
+    if (os.enterOn[o] === 1) {
+      const ox = os.px[o];
+      const oy = os.py[o];
+      const px = s[at + 4] - ox;
+      const py = s[at + 5] - oy;
+      if (scales) {
+        const m = o * 4;
+        const a = os.enterM[m];
+        const b = os.enterM[m + 1];
+        const c = os.enterM[m + 2];
+        const d = os.enterM[m + 3];
+        const xa = s[at];
+        const xb = s[at + 1];
+        const xc = s[at + 2];
+        const xd = s[at + 3];
+        s[at] = a * xa + c * xb;
+        s[at + 1] = b * xa + d * xb;
+        s[at + 2] = a * xc + c * xd;
+        s[at + 3] = b * xc + d * xd;
+        s[at + 4] = ox + a * px + c * py;
+        s[at + 5] = oy + b * px + d * py;
+      } else if (os.enterTurn[o] !== 0) {
+        const t = (-os.enterTurn[o] * Math.PI) / 180;
+        const ct = Math.cos(t);
+        const st = Math.sin(t);
+        s[at + 4] = ox + ct * px - st * py;
+        s[at + 5] = oy + st * px + ct * py;
+      }
+    }
     s[at + 4] += os.dx[o];
     s[at + 5] += os.dy[o];
+  }
+
+  /** The orbs mid-bounce, by object index. */
+  private readonly bounces = new Map<number, OrbBounce>();
+
+  /**
+   * A player took the orb `o`: it bounces, from the size it is drawn at now
+   * (a bounce already running, else the music pulse's `pulse`, else 1). The
+   * caller has asked orbBounces first.
+   * [gdp PlayerObject::ringJump LABEL_153 :159956-159958;
+   *  EffectGameObject::playTriggerEffect :308620-308689]
+   */
+  orbHit(o: number, pulse: number | null): void {
+    const object = this.level.objects[o];
+    if (!object) return;
+    const running = this.bounces.get(o);
+    const kind = pulseKindOf(object);
+    let from = 1;
+    if (running) from = running.k;
+    else if (pulse !== null && this.objects.enterOwnsScale[o] === 0) {
+      if (kind === PULSE_RING) from = pulseScale("ring", pulse);
+      else if (kind === PULSE_RANGED) from = pulseScale("ranged", pulse);
+      else if (kind === PULSE_PLAIN) from = pulseScale("plain", pulse);
+    }
+    from = Math.abs(from);
+    this.bounces.set(o, {
+      from,
+      triggerOrb: object.id === BOUNCE_TRIGGER_ORB_ID,
+      noAudioScale: objectFlag(object, OBJECT_KEY.noAudioScale),
+      t: 0,
+      k: from,
+    });
+  }
+
+  /** Moves the orb bounces on by `dt` seconds. */
+  stepBounces(dt: number): void {
+    if (this.bounces.size === 0) return;
+    for (const [o, b] of this.bounces) {
+      b.t += dt;
+      const k = orbBounceScale(b.from, b.triggerOrb, b.noAudioScale, b.t);
+      if (k === null) this.bounces.delete(o);
+      else b.k = k;
+    }
+  }
+
+  /** The size the orb `o` is drawn at mid-bounce, over its own scale; null when it is not bouncing. */
+  bounceOf(o: number): number | null {
+    return this.bounces.get(o)?.k ?? null;
+  }
+
+  /** Scales a sprite about its object's position. */
+  private scaleAbout(at: number, o: number, k: number): void {
+    if (k === 1) return;
+    const s = this.scratch;
+    s[at] *= k;
+    s[at + 1] *= k;
+    s[at + 2] *= k;
+    s[at + 3] *= k;
+    const ox = this.objects.px[o];
+    const oy = this.objects.py[o];
+    s[at + 4] = ox + (s[at + 4] - ox) * k;
+    s[at + 5] = oy + (s[at + 5] - oy) * k;
   }
 
   /** Scales a sprite with the music pulse, about its object's position or, for PULSE_OWN, its own centre. */
@@ -1468,9 +2098,38 @@ export class DrawList {
   }
 
   /** Writes frame `k` of a skeletal limb over the copied instance, and returns that frame's alpha. */
-  private showLimb(at: number, book: Flipbook, k: number): number {
+  private showLimb(at: number, book: Flipbook, k: number, from = -1, t = 0): number {
     this.showFrame(at, book, k);
-    return book.alpha[Math.min(Math.max(0, k), book.frames - 1)];
+    const to = Math.min(Math.max(0, k), book.frames - 1);
+    const alpha = book.alpha[to];
+    // Tweening to a clip's first frame: the limb has that frame's picture
+    // already, and its place, scale and turn go there in a straight line,
+    // the turn the short way round. A limb the frame has no use for is
+    // hidden at once; one that was not showing is simply there.
+    // [gdp CCPartAnimSprite::tweenToFrame :36295-36375 (markAsNotBeingUsed,
+    //  hideInactive); tweenSpriteTo :36238-36279 (MoveTo, ScaleTo, RotateTo,
+    //  the display frame set at once)]
+    const limb = book.limb;
+    if (limb && alpha > 0 && from >= 0 && from < book.frames && from !== to && book.alpha[from] > 0) {
+      const p = limb.pose;
+      const a = from * 9;
+      const b = to * 9;
+      const start = p[a + 2] % 360;
+      let turn = p[b + 2] - start;
+      if (turn > 180) turn -= 360;
+      if (turn < -180) turn += 360;
+      const mix = (j: number): number => p[a + j] + (p[b + j] - p[a + j]) * t;
+      const m = compose(limb.parent, affine(mix(0), mix(1), start + turn * t, mix(3), mix(4)));
+      const centre = apply(m, p[b + 7], p[b + 8]);
+      const s = this.scratch;
+      s[at] = m.a * p[b + 5];
+      s[at + 1] = m.b * p[b + 5];
+      s[at + 2] = m.c * p[b + 6];
+      s[at + 3] = m.d * p[b + 6];
+      s[at + 4] = centre.x;
+      s[at + 5] = centre.y;
+    }
+    return alpha;
   }
 
   /** Carries a sprite's baked transform through its group's affine. */
@@ -1490,6 +2149,36 @@ export class DrawList {
     s[at + 5] = m[1] * px + m[3] * py + m[5];
   }
 
+  private readonly carry2 = new Float64Array(2);
+
+  /**
+   * carry for an object an Only Move scale has moved: the object's own point
+   * goes where the affine takes it, and the sprite keeps the shape it would
+   * have without that scale (`kx`, `ky`, what the scale spread the group
+   * by). Exact while no turn is mixed in with the scale.
+   * [gdp GJBaseGameLayer::processTransformActions :440453-440459: with +288
+   *  the object is moved, and its scale is not added to]
+   */
+  private carryMoved(at: number, m: Float64Array, kx: number, ky: number, ox: number, oy: number): void {
+    const s = this.scratch;
+    const a = m[0] / kx;
+    const b = m[1] / ky;
+    const c = m[2] / kx;
+    const d = m[3] / ky;
+    const xa = s[at];
+    const xb = s[at + 1];
+    const xc = s[at + 2];
+    const xd = s[at + 3];
+    const px = s[at + 4] - ox;
+    const py = s[at + 5] - oy;
+    s[at] = a * xa + c * xb;
+    s[at + 1] = b * xa + d * xb;
+    s[at + 2] = a * xc + c * xd;
+    s[at + 3] = b * xc + d * xd;
+    s[at + 4] = m[0] * ox + m[2] * oy + m[4] + a * px + c * py;
+    s[at + 5] = m[1] * ox + m[3] * oy + m[5] + b * px + d * py;
+  }
+
   /**
    * One half's colour as the object wears it: its channel, then each pulse on
    * each of its groups that reaches that half, then its own hue shift.
@@ -1499,7 +2188,9 @@ export class DrawList {
   private worn(object: LevelObject, base: Rgb, isMain: boolean, shift: HsvShift | null, colours: ColorSource): Rgb {
     let rgb = base;
     if (colours.pulsesForGroup) {
-      for (const g of object.groups) {
+      // In ascending group id, each once. [gdp PlayLayer::optimizeColorGroups
+      //  :96556-96595; GameObject::addToColorGroup :169721-169745]
+      for (const g of colourGroups(object)) {
         const pulses = colours.pulsesForGroup(g);
         if (!pulses) continue;
         for (const p of pulses) {
@@ -1533,12 +2224,16 @@ export class DrawList {
       const main = this.worn(object, colours.get(meta.mainChannel[i]), true, object.baseHsv, colours);
       rgb = applyHsv(lighterColor(main), meta.shift[i]);
     } else {
-      rgb = this.worn(object, channel, isMain, meta.shift[i], colours);
+      // A colour object's one colour is the detail one to a pulse.
+      // [gdp GameObject::colorForMode :173051-173063; isColorObject
+      //  :172527-172536]
+      rgb = this.worn(object, channel, meta.pulseMain[i] === 1, meta.shift[i], colours);
     }
     // The channel's opacity as the game rounds it for the object's sprites.
     // [channelOpacityMod; GameObject::setOpacity :167631-167636, :167683-167687]
     let alpha = meta.ownAlpha[i] * channelOpacityMod(channel.a);
-    for (const g of object.groups) alpha *= live.triggers.groupAlphaOf(g);
+    // Each group once. [gdp GameObject::groupOpacityMod :170163-170182; addToOpacityGroup :169834-169841]
+    for (const g of opacityGroups(object)) alpha *= live.triggers.groupAlphaOf(g);
     const area = live.triggers.areaVisualOf?.(o);
     if (area) {
       if (area.opacity !== undefined) alpha *= area.opacity;
@@ -1549,6 +2244,10 @@ export class DrawList {
     // The special animations' first-frame flash. [flashHalves]
     const flash = this.objects.flash[o];
     if (flash !== 0 && meta.glow[i] === 0 && (flash & (isMain ? 1 : 2)) !== 0) rgb = WHITE;
+    // A beast's glow is set to the background's colour, lightened, every
+    // frame, after anything else has coloured it.
+    // [gdp PlayLayer::updateVisibility :95835-95838, :95989-95990]
+    if (meta.glow[i] === GLOW_BEAST) rgb = applyHsv(colours.get(CHANNEL.BG), BEAST_GLOW_TINT);
     const b = at * 4;
     this.bytes[b + 40] = rgb.r;
     this.bytes[b + 41] = rgb.g;
@@ -1571,8 +2270,12 @@ export class DrawList {
     font?: LevelFont | null,
     /** Orb / portal colourblind guides. Defaults match a fresh save: orbs off, portals on. */
     guides?: { orb?: boolean; portal?: boolean },
+    /** Objects that move though no moving group holds them (TriggerIndex.carriedObjects). */
+    movingObjects?: ReadonlySet<number>,
+    /** The coins the player already has, by object index (coins.ts ownedCoins): drawn dull. */
+    ownedCoins?: ReadonlySet<number>,
   ): DrawList {
-    return buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides);
+    return buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides, movingObjects, ownedCoins);
   }
 }
 
@@ -1712,6 +2415,8 @@ interface Pending {
   blendChannel: number;
   shift: HsvShift | null;
   main: number;
+  /** See SpriteMeta.pulseMain. */
+  pulseMain: number;
   glow: number;
   /**
    * 1 for black art (a "K" sprite): set black when it is made and never
@@ -1731,6 +2436,12 @@ interface Pending {
   pulse?: number;
   /** What its corners make (SHAPE): a piece of a cut sprite can be a triangle. */
   shape?: number;
+  /** A guide icon the layer keeps upright (GUIDE_*). */
+  guide?: number;
+  /** A checkpoint object's sprite: 1 shown only while lit, 2 only while not. */
+  lit?: number;
+  /** Which letter of its object's counter label this is kept for (pushLabel). */
+  label?: { slot: number; matrix: Affine; align: number; kerning: number };
 }
 
 /**
@@ -1750,7 +2461,9 @@ function fadeHalfOf(object: LevelObject, record: ObjectRecord, atlas: AtlasSet):
   if (size) {
     [w, h] = size;
   } else {
-    const found = record.f ? atlas.frame(record.f) : undefined;
+    // A smart block's rect is its shown frame's. [gdp SmartGameObject::updateSmartFrame :305727-305733]
+    const f = smartFrame(object, record);
+    const found = f ? atlas.frame(f) : undefined;
     if (!found) return 0;
     const src = frameSourceSize(found.frame);
     w = src.w / atlas.pxPerUnit;
@@ -1774,6 +2487,8 @@ function buildDrawList(
   entities?: ReadonlyMap<string, AnimEntity>,
   font?: LevelFont | null,
   guides?: { orb?: boolean; portal?: boolean },
+  movingObjects?: ReadonlySet<number>,
+  ownedCoins?: ReadonlySet<number>,
 ): DrawList {
   const orbGuide = guides?.orb === true;
   const portalGuide = guides?.portal !== false;
@@ -1863,8 +2578,12 @@ function buildDrawList(
       objects.spinSpeed[i] = speed;
       stats.spinning++;
     }
+    if (itemHovers(object)) {
+      objects.hoverX[i] = root.c;
+      objects.hoverY[i] = root.d;
+    }
     const first = pending.length;
-    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide);
+    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide, ownedCoins?.has(i) === true);
     const pulse = pulseKindOf(object);
     for (let p = first; p < pending.length; p++) pending[p].pulse ??= pulse;
   }
@@ -1962,11 +2681,14 @@ function buildDrawList(
     ownAlpha: new Float32Array(Math.max(1, count)),
     baseAdditive: new Uint8Array(Math.max(1, count)),
     main: new Uint8Array(Math.max(1, count)),
+    pulseMain: new Uint8Array(Math.max(1, count)),
     glow: new Uint8Array(Math.max(1, count)),
     black: new Uint8Array(Math.max(1, count)),
     pulse: new Uint8Array(Math.max(1, count)),
     flip: new Int32Array(Math.max(1, count)).fill(-1),
     spin: new Int32Array(Math.max(1, count)).fill(-1),
+    guide: new Uint8Array(Math.max(1, count)),
+    lit: new Uint8Array(Math.max(1, count)),
   };
   const flipbooks: Flipbook[] = [];
   const spinning = pending.filter((p) => p.spin !== null).length;
@@ -2004,9 +2726,12 @@ function buildDrawList(
     meta.ownAlpha[i] = p.own;
     meta.baseAdditive[i] = p.ownAdditive;
     meta.main[i] = p.main;
+    meta.pulseMain[i] = p.pulseMain;
     meta.glow[i] = p.glow;
     meta.black[i] = p.black;
     meta.pulse[i] = p.pulse ?? PULSE_NONE;
+    meta.guide[i] = p.guide ?? GUIDE_NONE;
+    meta.lit[i] = p.lit ?? 0;
     if (p.book || p.anim) {
       const book = p.book ?? bakeFlipbook(p, atlas);
       if (book) {
@@ -2093,6 +2818,15 @@ function buildDrawList(
       }
     }
   }
+  // What an Advanced Follow's leader carries moves with it, in a moving
+  // group or not.
+  if (movingObjects && movingObjects.size > 0) {
+    for (let i = 0; i < count; i++) {
+      if (isDynamic[i] === 1 || !movingObjects.has(meta.object[i])) continue;
+      isDynamic[i] = 1;
+      dynamicSprites++;
+    }
+  }
   stats.dynamic = dynamicSprites;
 
   // The buckets hold slots, by their sprite's box, in draw order.
@@ -2132,6 +2866,40 @@ function buildDrawList(
     }
   }
 
+  // The Item Counter labels: which sprite holds each letter.
+  const labels: CounterLabel[] = [];
+  const labelOf = new Map<number, CounterLabel>();
+  for (let i = 0; i < count; i++) {
+    const kept = pending[i].label;
+    if (!kept) continue;
+    let label = labelOf.get(meta.object[i]);
+    if (!label) {
+      label = {
+        object: meta.object[i],
+        sprites: new Int32Array(LABEL_GLYPHS).fill(-1),
+        matrix: kept.matrix,
+        align: kept.align,
+        kerning: kept.kerning,
+        text: "",
+      };
+      labelOf.set(label.object, label);
+      labels.push(label);
+    }
+    label.sprites[kept.slot] = i;
+  }
+
+  // Link Visible: each set's slots, in draw order, for the gather to merge.
+  const linkSets = buildLinkSets(level);
+  let links: (LinkSets & { slots: Int32Array[] }) | null = null;
+  if (linkSets) {
+    const perSet: number[][] = linkSets.members.map(() => []);
+    for (let s = 0; s < slotCount; s++) {
+      const k = linkSets.setOf[meta.object[slots.sprite[s]]];
+      if (k >= 0) perSet[k].push(s);
+    }
+    links = { ...linkSets, slots: perSet.map((list) => Int32Array.from(list)) };
+  }
+
   return new DrawList(
     count,
     floats,
@@ -2151,6 +2919,9 @@ function buildDrawList(
     objects,
     level,
     stats,
+    links,
+    labels,
+    font ?? null,
   );
 }
 
@@ -2242,6 +3013,60 @@ function hasDetail(record: ObjectRecord): boolean {
   return known;
 }
 const detailArt = new WeakMap<ObjectRecord, boolean>();
+
+/**
+ * The colour objects the table's swap flag does not cover: it stops short of
+ * the later objects. By the game's own test, each of these has a default main
+ * channel that is neither the Object colour nor none (1, 2 or 1011), no
+ * colour sprite, and the type flag +1104 off. The pixel art would pass too,
+ * and customSetup sets +1104 on it to keep it out, bar the three it leaves
+ * the flag off for (2635, 3542, 3543).
+ * [gdp GameObject::isColorObject :172527-172536; +1104 set at customSetup
+ *  :177504, :178447, :178517, :179801 and written 0 for 3542-3543 at
+ *  :178571-178577; the default
+ *  main channel, the colour sprite and +1104 traced for every id through
+ *  customSetup, addColorSprite and setupCustomSprites by
+ *  tools/ref-trace-ida-customsetup.py]
+ */
+const LATER_COLOUR_OBJECTS: ReadonlyArray<readonly [number, number]> = [
+  [1615, 1615], [1927, 1927], [1964, 1964], [2041, 2042], [2635, 2635], [2708, 2731], [2733, 2734], [2736, 2737],
+  [2739, 2740], [2742, 2743], [2753, 2754], [2756, 2757], [2759, 2760], [2762, 2763], [2777, 2778], [2780, 2781],
+  [2783, 2784], [2786, 2795], [2797, 2798], [2800, 2801], [2803, 2804], [2806, 2807], [2850, 2863], [2868, 2868],
+  [2870, 2870], [2895, 2897], [2927, 2943], [2952, 2952], [2961, 2972], [2987, 2998], [3038, 3049], [3051, 3051],
+  [3053, 3053], [3067, 3079], [3087, 3087], [3089, 3089], [3091, 3091], [3542, 3543], [3610, 3611], [3621, 3639],
+  [3646, 3654], [3656, 3659], [3801, 3999],
+];
+
+function isLaterColourObject(id: number): boolean {
+  if (id < 1615 || id > 3999) return false;
+  for (const [from, to] of LATER_COLOUR_OBJECTS) if (id >= from && id <= to) return true;
+  return false;
+}
+
+/**
+ * Whether the object is a colour object (+894): one colour, on art that is
+ * the detail kind. A group pulse takes its main colour as the detail one, so
+ * a Main Only pulse misses it and a Detail Only one reaches it.
+ *
+ * Key 497 (+896) decides first: 1 is never one; any other value set is one
+ * when the object has no colour sprite and its default main channel is
+ * neither the Object colour nor none. With no key 497 the type's own flag
+ * (+1104) joins that test, and the table's swap flag `sw` is its outcome
+ * for the objects the table covers, LATER_COLOUR_OBJECTS for the rest. A
+ * beast's table entry describes its still frame, so it is never one.
+ * [gdp GameObject::isColorObject :172527-172536; getRelativeSpriteColor
+ *  :172553-172569; +894 set by setupCustomSprites :614811-614812 and
+ *  updateCustomColorType :172875-172881; key 497 objectFromVector
+ *  :184183-184186; used by colorForMode :173051-173063]
+ */
+export function isColourObject(object: LevelObject, record: ObjectRecord): boolean {
+  if (record.ent) return false;
+  // atoi into 16 bits. [:184183-184186]
+  const forced = (Number.parseInt(object.props[497] ?? "0", 10) || 0) & 0xffff;
+  if (forced === 1) return false;
+  if (forced !== 0) return !hasDetail(record) && record.bc !== undefined && record.bc !== 0 && record.bc !== CHANNEL.OBJECT;
+  return record.sw === 1 || isLaterColourObject(object.id);
+}
 
 /**
  * The channels an object's base and detail art follow: keys 21 and 22 over
@@ -2435,6 +3260,26 @@ function isGuideFrame(frame: string | undefined): boolean {
   return frame !== undefined && frame.includes("_extra");
 }
 
+/**
+ * The guide icons the layer keeps in its guide array (+11168) and turns
+ * upright every frame: an orb's `_extra` child and a portal's `_extra_2`
+ * child; a portal's plain `_extra` bubble turns with the portal. The blue
+ * gravity orb's (id 84) points the other way while player 1 is upside down.
+ * [gdp GJBaseGameLayer::addGuideArt :432887-433064; updateGuideArt
+ *  :433081-433135]
+ */
+export const GUIDE_NONE = 0;
+export const GUIDE_UPRIGHT = 1;
+export const GUIDE_GRAVITY = 2;
+const GRAVITY_ORB_ID = 84;
+
+export function guideKind(kind: string | undefined, objectId: number, frame: string | undefined): number {
+  if (!isGuideFrame(frame)) return GUIDE_NONE;
+  if (kind === "orb") return objectId === GRAVITY_ORB_ID ? GUIDE_GRAVITY : GUIDE_UPRIGHT;
+  if (kind === "portal" && (frame as string).includes("_extra_2")) return GUIDE_UPRIGHT;
+  return GUIDE_NONE;
+}
+
 function emit(
   object: LevelObject,
   record: ObjectRecord,
@@ -2452,6 +3297,8 @@ function emit(
   font?: LevelFont | null,
   orbGuide = false,
   portalGuide = true,
+  /** A coin the player already has. */
+  owned = false,
 ): void {
   // What push draws with. A portal's back half and a linked teleport's exit
   // are objects of their own in the game, with batches, a place and a colour
@@ -2499,7 +3346,7 @@ function emit(
 
   // The object's own animation, from the game's table, on a clock of its own.
   // A text object or a beast draws something else, and has none.
-  const animation = record.txt || record.ent ? null : objectAnimationFor(object.id, (name) => atlas.has(name));
+  const animation = record.txt || record.ent ? null : objectAnimationFor(object.id, (name) => atlas.has(name), owned);
   let animTiming: AnimTiming | null = null;
   if (animation) {
     animTiming = animTimingFor(object, animation);
@@ -2551,7 +3398,7 @@ function emit(
   const colourMoves = hasColour && !(stays && inFront);
   const node: NodeInfo = {
     order,
-    zl: effectiveZLayer(object.zLayer, record.zl),
+    zl: objectZLayer(object, record.zl),
     zo: effectiveZOrder(object.zOrder, PORTAL_BACK.has(object.id) ? PORTAL_FRONT_ORDER : record.zo),
     mode: parentMode(object.id),
     hasColour,
@@ -2589,6 +3436,10 @@ function emit(
    * is known. Called in draw order: each call is the next place in the
    * object's tree.
    */
+  /** The guide kind of the child being pushed (GUIDE_*). */
+  let guideNow = GUIDE_NONE;
+  /** Whether the child being pushed shows only while its checkpoint is lit (1) or unlit (2). */
+  let litNow = 0;
   const push = (
     frame: string | undefined,
     slot: "B" | "D" | "K",
@@ -2683,9 +3534,12 @@ function emit(
       blendChannel,
       shift,
       main: slot === "D" ? 0 : 1,
+      pulseMain: slot === "D" || isColourObject(object, record) ? 0 : 1,
       glow: glow ? 1 : 0,
       black: tone.black ? 1 : 0,
     };
+    if (guideNow !== GUIDE_NONE) entry.guide = guideNow;
+    if (litNow !== 0) entry.lit = litNow;
     // An animated sprite's frames replace its geometry each gather, so a cut
     // would not hold; none of the cut sprites animates.
     if (!cut || entry.anim) {
@@ -2712,14 +3566,32 @@ function emit(
       return;
     }
     stats.texts++;
-    pushText(text, font, slotOf(record, record.ct), objectAlpha, transform);
+    // Key 488 spaces its letters out. [gdp TextGameObject::customObjectSetup
+    //  :184527-184531; updateTextObject :184465]
+    pushText(text, font, slotOf(record, record.ct), objectAlpha, transform, textKerningOf(object));
+    return;
+  }
+
+  // An Item Counter draws its number in the level's face, in the object's
+  // main colour, and no art of its own. The sprites for its letters are kept
+  // here and written when the text is known.
+  // [gdp LabelGameObject::setupCustomSprites :311178-311186 → createLabel
+  //  :311102-311140; setObjectColor :298176-298186 (the label takes the
+  //  object's colour); customObjectSetup :310946-310956 (keys 488, 391)]
+  if (record.cnt) {
+    if (!font) {
+      stats.skippedNoFont++;
+      return;
+    }
+    stats.texts++;
+    pushLabel(font, objectAlpha, transform);
     return;
   }
 
   if (plan && entityColour) {
     stats.skeletons++;
     objects.skel[order] = objects.skeletons.length;
-    objects.skeletons.push({ plan, clock: { clip: 0, began: 0, rolls: 0 }, appliedGen: 0 });
+    objects.skeletons.push({ plan, clock: { clip: 0, began: 0, rolls: 0, played: false, tweenFrom: -1, tweenAt: 0 }, appliedGen: 0 });
     // A beast is black because its main colour defaults to 1010, which key 21
     // overrides like any other object's; its art is not black art, whatever
     // colour type the table gives it. [customSetup setDefaultMainColorMode
@@ -2727,6 +3599,18 @@ function emit(
     //  :179229 (919), traced for every id; setObjectColor colours them]
     const body = ENTITY_BODY_SLOT;
     const detail = ENTITY_COLOUR_SLOT;
+    // The glows first: their container is under every limb. With the
+    // object's no-glow flag they are there at no opacity, so not drawn.
+    // [gdp AnimatedGameObject::setupChildSprites :306876-307090 (z -1);
+    //  setOpacity :301992-302008 (+876); displayFrameChanged :303416-303446]
+    if (glows) {
+      for (const glow of entityColour.glows) {
+        const limb = plan.slots.find((s) => s.tag === glow.tag);
+        if (!limb) continue;
+        const under: SkeletonSlot = { ...limb, frames: glowFrames(limb.frames, glow, (f) => atlas.has(f)) };
+        pushSkeletonSlot(under, plan.clips[0].interval, plan.frames, body, objectAlpha, transform, PART_MAIN, true);
+      }
+    }
     for (let i = 0; i < plan.slots.length; i++) {
       const limb = plan.slots[i];
       const isColour = entityColour.detailTags.has(limb.tag);
@@ -2743,7 +3627,7 @@ function emit(
   // `rnd` picks one frame for good when the object is placed: the spike
   // variants (id 9) are the only user, and a row of them looks wrong if they
   // all pick the same one.
-  const mainFrame = record.rnd && record.rnd.length > 0 ? randomFrameFor(record.rnd, object.index) : record.f;
+  const mainFrame = record.rnd && record.rnd.length > 0 ? randomFrameFor(record.rnd, object.index) : smartFrame(object, record);
   const mainFrames = framesOf(mainFrame, mainSlot === "D");
   // The object's own sprite with everything hung on it, in tree order. A
   // don't-draw main sprite still carries its glow and children. [ObjectRecord.dd]
@@ -2858,14 +3742,14 @@ function emit(
   }
 
   /** A text object's glyphs, each an ordinary sprite on the font's own unit. */
-  function pushText(text: string, levelFont: LevelFont, colourSlot: "B" | "D" | "K", alpha: number, matrix: Affine): void {
+  function pushText(text: string, levelFont: LevelFont, colourSlot: "B" | "D" | "K", alpha: number, matrix: Affine, kerning = 0): void {
     const tone = toneOf(colourSlot, false);
     const channelId = tone.channelId;
     const blendChannel = blendOf(PART_MAIN);
     const channel = colors.get(channelId);
     const shift = tone.shift;
     const final = bakedRgb(tone);
-    const glyphs = textSprites(text, levelFont.font, levelFont.pxPerUnit);
+    const glyphs = textSprites(text, levelFont.font, levelFont.pxPerUnit, kerning);
     for (let i = 0; i < glyphs.length; i++) {
       const glyph = glyphs[i];
       const centre = apply(matrix, glyph.cx, glyph.cy);
@@ -2905,8 +3789,67 @@ function emit(
         blendChannel,
         shift,
         main: colourSlot === "D" ? 0 : 1,
+        pulseMain: colourSlot === "D" || isColourObject(object, record) ? 0 : 1,
         glow: 0,
         black: tone.black ? 1 : 0,
+      });
+    }
+  }
+
+  /**
+   * The sprites kept for an Item Counter's letters. Each is baked as the box
+   * the whole label can reach, which is what it is culled by; DrawList.
+   * writeLabel gives it its letter.
+   */
+  function pushLabel(levelFont: LevelFont, alpha: number, matrix: Affine): void {
+    const tone = toneOf("B", false);
+    const channelId = tone.channelId;
+    const blendChannel = blendOf(PART_MAIN);
+    const channel = colors.get(channelId);
+    const final = bakedRgb(tone);
+    const align = Math.trunc(Number(object.props[391] ?? 0)) || 0;
+    const kerning = Math.trunc(Number(object.props[488] ?? 0)) || 0;
+    const reach = labelReach(levelFont.font, levelFont.pxPerUnit, kerning);
+    const centre = apply(matrix, 0, 0);
+    for (let slot = 0; slot < LABEL_GLYPHS; slot++) {
+      out.push({
+        node: current,
+        part: PART_MAIN,
+        intra: rank++,
+        xa: matrix.a * reach.hw,
+        xb: matrix.b * reach.hw,
+        xc: matrix.c * reach.hh,
+        xd: matrix.d * reach.hh,
+        px: centre.x,
+        py: centre.y,
+        u0: 0,
+        v0: 0,
+        du: 0,
+        dv: 0,
+        r: final.r,
+        g: final.g,
+        b: final.b,
+        a: Math.min(1, Math.max(0, channelOpacityMod(channel.a) * alpha)),
+        own: Math.min(1, Math.max(0, alpha)),
+        sheet: levelFont.unit,
+        rotated: 0,
+        additive: record.bl === 1 || blendsNow(blendChannel) ? 1 : 0,
+        ownAdditive: record.bl === 1 ? 1 : 0,
+        matrix,
+        anim: null,
+        animAbout: null,
+        book: null,
+        spin: null,
+        object: object.index,
+        channel: channelId,
+        mainChannel,
+        blendChannel,
+        shift: tone.shift,
+        main: 1,
+        pulseMain: isColourObject(object, record) ? 0 : 1,
+        glow: 0,
+        black: 0,
+        label: { slot, matrix, align, kerning },
       });
     }
   }
@@ -2924,11 +3867,13 @@ function emit(
     alpha: number,
     parent: Affine,
     part: number,
+    beastGlow = false,
   ): void {
     const data = new Float32Array(frames * 10);
     const sheet = new Uint8Array(frames);
     const rotated = new Uint8Array(frames);
     const frameAlpha = new Float32Array(frames);
+    const pose = new Float32Array(frames * 9);
     let resting = -1;
     for (let k = 0; k < frames; k++) {
       const piece = slot.frames[k];
@@ -2955,19 +3900,27 @@ function emit(
       sheet[k] = found.atlasIndex;
       rotated[k] = quad.rotated ? 1 : 0;
       frameAlpha[k] = 1;
+      pose.set([piece.x, piece.y, piece.rot, piece.sx, piece.sy, quad.hw, quad.hh, quad.cx, quad.cy], k * 9);
       if (resting < 0) resting = k;
     }
     if (resting < 0) return;
-    const book: Flipbook = { interval, frames, data, sheet, rotated, alpha: frameAlpha };
+    const book: Flipbook = { interval, frames, data, sheet, rotated, alpha: frameAlpha, limb: { parent, pose } };
     // The instance the sort and the cull see is the first frame the limb is in;
     // the gather replaces it before either reads the geometry.
     const at = resting * 10;
+    // A beast's glow is a sprite of its own, not one of a batch: it never
+    // adds, and its colour is the background's, lightened, whatever its
+    // object's is; its opacity is the object's own sprite's.
+    // [gdp PlayLayer::updateVisibility :95835-95838, :95989-95990;
+    //  AnimatedGameObject::updateChildSpriteColor :307106-307128; setOpacity
+    //  :301992-302008]
     const tone = toneOf(colourSlot, false);
     const channelId = tone.channelId;
-    const blendChannel = blendOf(part);
+    const blendChannel = beastGlow ? BLEND_NEVER : blendOf(part);
     const channel = colors.get(channelId);
     const shift = tone.shift;
-    const final = bakedRgb(tone);
+    const final = beastGlow ? applyHsv(colors.get(CHANNEL.BG), BEAST_GLOW_TINT) : bakedRgb(tone);
+    const adds = !beastGlow && (record.bl === 1 || blendsNow(blendChannel));
     out.push({
       node: current,
       part,
@@ -2989,8 +3942,8 @@ function emit(
       own: Math.min(1, Math.max(0, alpha)),
       sheet: sheet[resting],
       rotated: rotated[resting],
-      additive: record.bl === 1 || blendsNow(blendChannel) ? 1 : 0,
-      ownAdditive: record.bl === 1 ? 1 : 0,
+      additive: adds ? 1 : 0,
+      ownAdditive: !beastGlow && record.bl === 1 ? 1 : 0,
       matrix: parent,
       anim: null,
       animAbout: null,
@@ -3002,8 +3955,9 @@ function emit(
       blendChannel,
       shift,
       main: colourSlot === "D" ? 0 : 1,
-      glow: 0,
-      black: tone.black ? 1 : 0,
+      pulseMain: colourSlot === "D" || isColourObject(object, record) ? 0 : 1,
+      glow: beastGlow ? GLOW_BEAST : 0,
+      black: beastGlow ? 0 : tone.black ? 1 : 0,
     });
   }
 
@@ -3023,7 +3977,11 @@ function emit(
   }
 
   function child(c: ChildRecord, parent: Affine, alpha: number, part: number): void {
-    const local = compose(parent, affine(c.dx, c.dy, c.rot ?? 0, c.sx ?? 1, c.sy ?? 1));
+    // A guide icon's own rotation is minus its object's, so it stands
+    // upright; the gather keeps it so as the object turns (uprightGuide).
+    // [gdp GJBaseGameLayer::updateGuideArt :433113-433130]
+    const guide = guideKind(record.k, object.id, c.f);
+    const local = compose(parent, affine(c.dx, c.dy, guide !== GUIDE_NONE ? -object.rotation : (c.rot ?? 0), c.sx ?? 1, c.sy ?? 1));
     const anchor: ChildAnchor | null =
       c.ax || c.ay || c.fx || c.fy ? { ax: c.ax ?? 0, ay: c.ay ?? 0, fx: c.fx ? -1 : 1, fy: c.fy ? -1 : 1 } : null;
     const childAlpha = alpha * (c.a ?? 1);
@@ -3032,7 +3990,14 @@ function emit(
     // A don't-draw sprite still carries its children. [ChildRecord.dd]
     tree(c.ch ?? [], local, childAlpha, own, () => {
       if (c.dd) return;
+      guideNow = guide;
+      // A checkpoint object's lit sprite, or one of its unlit pieces.
+      // [gdp CheckpointGameObject::updateCheckpointSpriteVisibility
+      //  :312136-312150]
+      litNow = c.lit === 1 ? 1 : c.lit === 0 ? 2 : 0;
       push(c.f, slot, childAlpha, c.bl === 1, local, own, framesOf(c.f, slot === "D"), anchor, false, c.cut);
+      guideNow = GUIDE_NONE;
+      litNow = 0;
     });
     if (glows && c.g) push(c.g, slot, childAlpha, true, local, PART_GLOW, null, anchor, true);
   }

@@ -8,12 +8,13 @@
 
 import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL } from "../engine/gl/spriteBatch";
 import { uploadTexture } from "../engine/gl/texture";
-import type { Scenery } from "../assets/scenery";
+import { middlegroundArtId, type Scenery } from "../assets/scenery";
 import type { SceneryImage } from "../assets/miscTypes";
 import type { LevelHeader } from "../level/types";
 import type { Camera } from "./camera";
 import { CHANNEL, type ColorTable, type ResolvedChannel } from "./colors";
 import { VIEW_UNITS_HIGH, VIEW_UNITS_WIDE } from "../ui/viewport";
+import { flashColour } from "./lightning";
 
 /**
  * How far the background and the middleground move across the screen for
@@ -104,6 +105,48 @@ export class BackdropDrift {
 }
 
 /**
+ * The middleground's drift, which also remembers the scale it was last given
+ * and how much of its own width then covered the window. The game keeps the
+ * tiles' x in the layer's own units, and the layer scales about the screen's
+ * bottom left; when the scale changes, the tiles move across by half of what
+ * the covered width (window width / scale + 10) changed by, so the point at
+ * the middle of the screen stays put. A new layer starts with both at 0, so
+ * its first step moves it by half the whole covered width.
+ * [gdp GJMGLayer::scaleGround :383203-383223 (the scale +360, returns the
+ *  change in +336); GJMGLayer::updateGroundWidth :383172-383175 (+336 =
+ *  window width / scale + 10); GJBaseGameLayer::updateCameraBGArt
+ *  :431129-431133 (only when the scale differs, half the change added to the
+ *  move), :431158-431166 (added to the tiles' x and wrapped by a tile);
+ *  GJMGLayer::create :383068-383074 (both start at 0)]
+ */
+export class MiddlegroundDrift extends BackdropDrift {
+  /** The scale last given (GJMGLayer +360); 0 on a new layer. */
+  scale = 0;
+  /** The width covered at that scale, in the layer's units (+336); 0 on a new layer. */
+  cover = 0;
+
+  override reset(): void {
+    super.reset();
+    this.scale = 0;
+    this.cover = 0;
+  }
+
+  /**
+   * Takes the scale `s` for a window `windowWide` across. x is kept in screen
+   * units, the layer's x times the scale.
+   */
+  rescale(s: number, windowWide: number): void {
+    if (s === this.scale || s === 0) return;
+    const cover = windowWide / s + 10;
+    let layerX = this.scale ? this.x / this.scale : 0;
+    layerX += (cover - this.cover) / 2;
+    this.x = layerX * s;
+    this.scale = s;
+    this.cover = cover;
+  }
+}
+
+/**
  * How much the background is scaled up on the screen: by the larger of the
  * window's two scale factors against the 480 × 320 design, so it covers a
  * wide window. 1.185 at 16:9. [gdp createBackground :418123-418126 →
@@ -153,8 +196,37 @@ export interface GroundLine {
   unit: number;
   /** Height in units, before the index-3 doubling. */
   height: number;
+  /** The art's own width in units. */
+  width: number;
+  /**
+   * Whether the line is stretched across the screen (indexes 2 and 3) rather
+   * than kept at its art's width on the screen whatever the zoom (index 1).
+   */
+  stretch: boolean;
   rotated: boolean;
   scaleY: number;
+}
+
+/**
+ * How far past the screen's width a stretched line reaches, in screen units.
+ * [gdp GJGroundLayer::createLine :382050-382053; updateGroundWidth
+ *  :382329-382358 (2209 :754549-754556: (winWidth + 10) / scale over the
+ *  art's width)]
+ */
+export const GROUND_LINE_OVERHANG = 10;
+
+/**
+ * Half the line's width in the level's units at `zoom`, on a screen
+ * `unitsWide` level units across. The ground layer is scaled by the zoom and
+ * the line inside it by what undoes that: the first line by 1 / zoom, so it
+ * stays its art's width on the screen; the other two to the screen's width
+ * and 10 more. Its middle is the middle of the screen (the layer's width
+ * over 2, less 5).
+ * [gdp GJGroundLayer::updateGroundWidth :382329-382358; 2209 :754549-754562;
+ *  createLine :382050-382053 (only an index over 1 is scaled when made)]
+ */
+export function groundLineHalfWidth(line: Pick<GroundLine, "width" | "stretch">, zoom: number, unitsWide: number): number {
+  return line.stretch ? (unitsWide + GROUND_LINE_OVERHANG / zoom) / 2 : line.width / 2 / zoom;
 }
 
 /** Which frame a header's ground-line index asks for. */
@@ -177,6 +249,249 @@ export function groundLineScale(index: number): number {
 export function backgroundRepeats(id: number): boolean {
   const n = Math.min(id, 59);
   return n === 16 || n === 35 || n === 37 || (n >= 40 && n <= 51) || (n >= 53 && n <= 59);
+}
+
+/**
+ * The ground line a ground layer is made with: the index kept in 1..3. A
+ * level's own ground is made with its header's index; the one a Change
+ * Ground trigger loads is made with 0, which is the thin first line whatever
+ * the header says. [gdp GJGroundLayer::createLine :382007-382015;
+ *  GJBaseGameLayer::asyncGLoaded :418864-418868 (createGroundLayer(id, 0));
+ *  syncBGTextures :430724-430726 and PlayLayer::setupHasCompleted
+ *  :106246-106249 (the header's, +336)]
+ */
+export function groundLineIndex(index: number): number {
+  return Math.min(3, Math.max(1, Math.round(index)));
+}
+/** The line index a Change Ground trigger's ground is made with. */
+export const TRIGGER_GROUND_LINE = 0;
+
+/**
+ * The dark shadow at each end of a ground layer: one sprite hanging from the
+ * line at the screen's left edge and its mirror image at the right, 0.7 wide,
+ * at an opacity of 100 and multiplying what is under them (GL_DST_COLOR /
+ * GL_ONE_MINUS_SRC_ALPHA). They are the layer's topmost children, over the
+ * tiles and the line, and nothing ever hides them (hideShadows has no
+ * caller). [gdp GJGroundLayer::init :382138-382171]
+ */
+export const GROUND_SHADOW_FRAME = "groundSquareShadow_001.png";
+export const GROUND_SHADOW_SCALE_X = 0.7;
+export const GROUND_SHADOW_OPACITY = 100;
+
+export interface GroundShadowArt {
+  u0: number;
+  v0: number;
+  du: number;
+  dv: number;
+  unit: number;
+  rotated: boolean;
+  /** The trimmed art's centre from the sprite's, and its half size, in units. */
+  cx: number;
+  cy: number;
+  hw: number;
+  hh: number;
+  /** The sprite's untrimmed size in units, before the 0.7. */
+  width: number;
+  height: number;
+}
+
+/** cocos2d::ccpIntersectPoint: where the lines a-b and c-d cross, or 0, 0. [gdp :872416-872470, :872519-872550] */
+function intersectPoint(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): [number, number] {
+  const f = Math.fround;
+  if ((ax === bx && ay === by) || (cx === dx && cy === dy)) return [0, 0];
+  const v12 = f(dx - cx);
+  const v13 = f(by - ay);
+  const v14 = f(dy - cy);
+  const v15 = f(ay - cy);
+  const v16 = f(bx - ax);
+  const v17 = f(ax - cx);
+  const denom = f(f(v14 * v16) - f(v12 * v13));
+  let s = f(f(v12 * v15) - f(v14 * v17));
+  const t = f(f(v16 * v15) - f(v13 * v17));
+  if (denom === 0) {
+    if (s !== 0 && t !== 0) return [0, 0];
+  } else {
+    s = f(s / denom);
+  }
+  return [f(ax + f(s * f(bx - ax))), f(ay + f(s * f(by - ay)))];
+}
+
+/**
+ * Where a turned view puts the ground's edge shadows: the x the floor
+ * layer's and the ceiling layer's two shadows are given (updateShadowXPos's
+ * arguments, in the layer's own units), or null when the ground line does
+ * not cross exactly two edges of the screen, which leaves them where they
+ * were.
+ *
+ * The screen, `wide` × `high`, is taken as a box turned `turn` degrees about
+ * its centre, and each of its four edges is crossed with the ground line at
+ * `lineY` (the floor layer's y on the screen). The left crossing moves out
+ * by its distance from the next corner when it lies under the edge after
+ * it, the right one likewise from its own corner under the edge before it;
+ * a span narrower than 180 × zoom is widened about its middle; and the
+ * ceiling's is the floor's mirrored across the screen.
+ * [gdp GJBaseGameLayer::updateGroundShadows :418328-418662;
+ *  OBB2D::calculateWithCenter :49580-49612 (the corners' order)]
+ */
+export function turnedGroundShadows(
+  turn: number,
+  zoom: number,
+  wide: number,
+  high: number,
+  lineY: number,
+): { floor: [number, number]; ceiling: [number, number] } | null {
+  const f = Math.fround;
+  const r = f(turn * 0.017453);
+  const c = f(Math.cos(r));
+  const s = f(Math.sin(r));
+  const mx = f(wide * 0.5);
+  const my = f(high * 0.5);
+  const ux = f(c * mx);
+  const uy = f(s * mx);
+  const vx = f(-s * my);
+  const vy = f(c * my);
+  // Bottom left, bottom right, top right, top left, as the box stood unturned.
+  const corner: Array<[number, number]> = [
+    [f(f(mx - ux) - vx), f(f(my - uy) - vy)],
+    [f(f(mx + ux) - vx), f(f(my + uy) - vy)],
+    [f(f(mx + ux) + vx), f(f(my + uy) + vy)],
+    [f(f(mx - ux) + vx), f(f(my - uy) + vy)],
+  ];
+  const y = f(lineY);
+  const hit: Array<[number, number]> = [];
+  const hits: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const a = corner[i];
+    const b = corner[(i + 1) % 4];
+    const p = intersectPoint(a[0], a[1], b[0], b[1], 0, y, f(wide), y);
+    hit.push(p);
+    // On the edge: inside the box its two corners span. [:418448-418527]
+    if (p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0]) && p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1])) hits.push(i);
+  }
+  if (hits.length !== 2) return null;
+  let [a, b] = hits;
+  if (hit[a][0] > hit[b][0]) [a, b] = [b, a];
+  let left = hit[a][0];
+  let right = hit[b][0];
+  const a1 = corner[(a + 1) % 4][0];
+  const a2 = corner[(a + 2) % 4][0];
+  if (left > Math.min(a1, a2) && left < Math.max(a1, a2)) left = f(left - Math.abs(f(hit[a][0] - a1)));
+  const b0 = corner[b][0];
+  const b3 = corner[(b + 3) % 4][0];
+  if (right > Math.min(b0, b3) && right < Math.max(b0, b3)) right = f(right + Math.abs(f(hit[b][0] - b0)));
+  // The ceiling's shift, from the span before it is widened. [:418625, :418634]
+  let shift = f(f(f(wide) - left) - right);
+  const least = f(zoom * 180);
+  if (f(right - left) < least) {
+    const grow = f(f(least - f(right - left)) * 0.5);
+    left = f(left - grow);
+    right = f(right + grow);
+  }
+  if (zoom !== 1) {
+    const inv = f(1 / zoom);
+    left = f(left * inv);
+    shift = f(shift * inv);
+    right = f(right * inv);
+  }
+  return { floor: [left, right], ceiling: [f(shift + left), f(shift + right)] };
+}
+
+/**
+ * Where the two ground layers' shadows are, in the layers' own units from
+ * the screen's left edge: each left shadow's left edge and each right
+ * shadow's right edge. Both start a unit outside the screen. A turned view
+ * moves them each frame it is turned (turnedGroundShadows) and they go back
+ * to the edges on the first frame it is not; a change of zoom, or of
+ * whether the view is turned, rescales the layers, which puts the right ones
+ * back at the screen's edge and leaves the left ones alone.
+ * [gdp GJBaseGameLayer::preUpdateVisibility :452627-452661 (the turned
+ *  flag +10936; the layers rescaled when +356 changes); updateCameraBGArt
+ *  :431172-431180 (rescaled when the zoom changes); GJGroundLayer::
+ *  scaleGround :382478-382497 → updateShadows :382440-382460 (the right one
+ *  to width / scale + 1); updateShadowXPos :382513-382540 (left − 1,
+ *  right + 1); resetLevelVariables :463021-463028]
+ */
+export class GroundShadows {
+  floorLeft = -1;
+  floorRight = Number.NaN;
+  ceilingLeft = -1;
+  ceilingRight = Number.NaN;
+  private zoom = Number.NaN;
+  private wide = Number.NaN;
+  private turned = false;
+  private placed = false;
+
+  /** A level's start or restart: both layers' shadows back at the edges. */
+  reset(): void {
+    this.floorLeft = this.ceilingLeft = -1;
+    this.floorRight = this.ceilingRight = Number.NaN;
+    this.zoom = this.wide = Number.NaN;
+    this.turned = this.placed = false;
+  }
+
+  /**
+   * One frame: the view turned `turn` degrees at `zoom`, on a screen `wide`
+   * × `high`, the floor layer `lineY` up it.
+   */
+  update(turn: number, zoom: number, wide: number, high: number, lineY: number): void {
+    const edge = wide / zoom + 1;
+    const turned = turn !== 0;
+    if (zoom !== this.zoom || wide !== this.wide || turned !== this.turned) {
+      this.zoom = zoom;
+      this.wide = wide;
+      this.turned = turned;
+      this.floorRight = this.ceilingRight = edge;
+    }
+    // What the turn adds to the screen's width; without it the game treats
+    // the view as unturned. [:452619-452624, :452640]
+    const r = Math.fround(turn * 0.017453);
+    const pad = turned ? Math.fround(Math.fround(wide * Math.abs(Math.cos(r)) + high * Math.abs(Math.sin(r))) - Math.fround(wide)) : 0;
+    if (turned && pad !== 0) {
+      this.placed = true;
+      const at = turnedGroundShadows(turn, zoom, wide, high, lineY);
+      if (!at) return;
+      this.floorLeft = at.floor[0] - 1;
+      this.floorRight = at.floor[1] + 1;
+      this.ceilingLeft = at.ceiling[0] - 1;
+      this.ceilingRight = at.ceiling[1] + 1;
+    } else if (this.placed) {
+      this.placed = false;
+      this.floorLeft = this.ceilingLeft = -1;
+      this.floorRight = this.ceilingRight = edge;
+    }
+  }
+}
+
+/**
+ * A channel's opacity as the byte the ground line and the middleground are
+ * given: the game keeps it as a float out of 255, reads it back as a share
+ * of 1 and cuts the product with 255 down, never rounding up. The background
+ * and ground tiles share the writer; the game sets no opacity on those.
+ * [gdp GJEffectManager::activeOpacityForIndex :473676-473680;
+ *  GJBaseGameLayer::updateLevelColors :418747 (the line), :418774-418777
+ *  (the middleground)]
+ */
+export function opacityByte(opacity: number): number {
+  const stored = Math.fround(Math.fround(opacity) * 255);
+  const byte = Math.trunc(Math.fround(Math.fround(stored / 255) * 255));
+  return byte < 0 ? 0 : byte > 255 ? 255 : byte;
+}
+
+/**
+ * How far under its line a ground layer's first image ends, in units: the
+ * image's top is this less its own height under the line.
+ * [gdp GJGroundLayer::init :382193]
+ */
+export const GROUND_BAND = 128;
+
+/** `tint`'s colour at full opacity, written into `out`. */
+function solid(tint: ResolvedChannel, out: ResolvedChannel): ResolvedChannel {
+  out.r = tint.r;
+  out.g = tint.g;
+  out.b = tint.b;
+  out.a = 1;
+  out.blending = tint.blending;
+  return out;
 }
 
 interface Tile {
@@ -221,6 +536,14 @@ export function backdropPlacement(
 
 export class SceneryRenderer {
   private line: GroundLine | null = null;
+  private shadow: GroundShadowArt | null = null;
+  /** Where the ground's edge shadows are, and the level x of the screen's left edge this frame. */
+  readonly shadows = new GroundShadows();
+  /** The lightning's flash is showing: the background and ground wear their flash colours. */
+  flash = false;
+  private shadowOrigin = 0;
+  /** The level x of the middle of the screen this frame, the shake included; null before a frame is placed. */
+  private screenCentre: number | null = null;
   private background: Tile | null = null;
   /** Whether the background's rows past the placed one are drawn mirrored. */
   private backgroundMirrors = true;
@@ -240,6 +563,9 @@ export class SceneryRenderer {
   } | null = null;
   private ground: Tile | null = null;
   private groundDetail: Tile | null = null;
+  /** The two ground images' tints for the frame, kept so none is made each frame. */
+  private readonly groundTint: ResolvedChannel = { r: 255, g: 255, b: 255, a: 1, blending: false };
+  private readonly ground2Tint: ResolvedChannel = { r: 255, g: 255, b: 255, a: 1, blending: false };
   private scratch = new Float32Array(256 * INSTANCE_FLOATS);
   private bytes = new Uint8Array(this.scratch.buffer);
   count = 0;
@@ -294,6 +620,9 @@ export class SceneryRenderer {
   async setMiddleground(scenery: Scenery, index: number, unit: number): Promise<void> {
     this.middleground = null;
     if (!(index >= 1)) return;
+    // Any index past the third is the third, for its art and its height.
+    // [gdp GJBaseGameLayer::createMiddleground :418223-418236]
+    index = middlegroundArtId(index);
     const entry = scenery.foreground(index);
     if (!entry) return;
     const ppu = scenery.pxPerUnit;
@@ -344,7 +673,14 @@ export class SceneryRenderer {
     const width = mg.width * scale;
     const height = (detail ? mg.detailHeight : mg.height) * scale;
     const x = left + drift.x / zoom;
-    const foot = bottom + middlegroundFoot(mg.baseY, offsetY, zoom, bottom + GAME_FLOOR, speedY) / zoom;
+    // The second image's row is put up by how much shorter it is than the
+    // first, in the layer's own units: the two rows share a top, not a foot.
+    // [gdp GJMGLayer::init :383004-383025 (the first texture's height less
+    //  the second's, set as the second batch's y); loadGroundSprites
+    //  :382804-382816 (each tile at its index times the width, y 0, from its
+    //  bottom left)]
+    const lift = detail ? (mg.height - mg.detailHeight) * scale : 0;
+    const foot = bottom + middlegroundFoot(mg.baseY, offsetY, zoom, bottom + GAME_FLOOR, speedY) / zoom + lift;
     const first = Math.floor((view.x0 - x) / width);
     const last = Math.ceil((view.x1 - x) / width);
     const tint = colors.get(detail ? CHANNEL.MIDDLEGROUND_2 : CHANNEL.MIDDLEGROUND);
@@ -362,21 +698,95 @@ export class SceneryRenderer {
     this.line = line;
   }
 
+  /** The ground's edge shadow art, or null when it is missing. */
+  setShadow(art: GroundShadowArt | null): void {
+    this.shadow = art;
+  }
+
   /**
-   * One stretched strip of the line art, along `y`. `up` is which way the
-   * ground it belongs to grows, so the ceiling's copy hangs the other way.
+   * Places the ground's edge shadows for this frame; buildGround and
+   * buildCeiling then draw them. `floorY` is the floor layer's line in the
+   * level and `centreX` the middle of the screen there, the shake included:
+   * the layers stand on the screen, not in the level. The layer's y on the
+   * screen is a unit over its line (corridorArt).
+   * [gdp GJBaseGameLayer::preUpdateVisibility :452627-452661]
    */
-  private writeLine(at: number, view: { x0: number; x1: number }, y: number, up: boolean, tint: ResolvedChannel): number {
+  placeShadows(camera: Camera, floorY: number, alpha = 1, centreX: number = camera.centre(alpha).x): void {
+    const zoom = camera.zoomAt(alpha);
+    const wide = camera.unitsWideAt(alpha);
+    const high = camera.unitsHighAt(alpha);
+    const bottom = camera.centre(alpha).y - high / 2;
+    this.shadowOrigin = centreX - wide / 2;
+    this.screenCentre = centreX;
+    this.shadows.update(camera.rotationAt(alpha), zoom, wide * zoom, high * zoom, (floorY - bottom) * zoom + 1);
+  }
+
+  /**
+   * A ground layer's two shadows, hanging from the line at `y` (`up`: the
+   * floor's; the ceiling's layer is the floor's turned over, so its shadows
+   * stand on its line). The layer is scaled by the zoom, so in the level
+   * its units are the level's. [gdp GJGroundLayer::init :382138-382171]
+   */
+  private writeShadows(at: number, y: number, up: boolean): number {
+    const art = this.shadow;
+    if (!art) return at;
+    const left = up ? this.shadows.floorLeft : this.shadows.ceilingLeft;
+    const right = up ? this.shadows.floorRight : this.shadows.ceilingRight;
+    if (!Number.isFinite(left) || !Number.isFinite(right)) return at;
+    const half = (art.width * GROUND_SHADOW_SCALE_X) / 2;
+    const sy = up ? 1 : -1;
+    const cy = y - sy * (art.height / 2) + sy * art.cy;
+    const hw = art.hw * GROUND_SHADOW_SCALE_X;
+    const cx = art.cx * GROUND_SHADOW_SCALE_X;
+    // The left one as the art is, from its left edge; the right one flipped, from its right edge.
+    this.writeShadow(at++, this.shadowOrigin + left + half + cx, cy, hw, sy * art.hh);
+    this.writeShadow(at++, this.shadowOrigin + right - half - cx, cy, -hw, sy * art.hh);
+    return at;
+  }
+
+  private writeShadow(at: number, cx: number, cy: number, hw: number, hh: number): void {
+    const art = this.shadow!;
+    const f = at * INSTANCE_FLOATS;
+    const s = this.scratch;
+    s[f] = hw;
+    s[f + 1] = 0;
+    s[f + 2] = 0;
+    s[f + 3] = hh;
+    s[f + 4] = cx;
+    s[f + 5] = cy;
+    s[f + 6] = art.u0;
+    s[f + 7] = art.v0;
+    s[f + 8] = art.du;
+    s[f + 9] = art.dv;
+    const o = at * INSTANCE_BYTES;
+    this.bytes[o + 40] = 255;
+    this.bytes[o + 41] = 255;
+    this.bytes[o + 42] = 255;
+    this.bytes[o + 43] = GROUND_SHADOW_OPACITY;
+    this.bytes[o + 44] = art.unit;
+    this.bytes[o + 45] = art.rotated ? 1 : 0;
+    this.bytes[o + 46] = BLEND.MULTIPLY;
+    this.bytes[o + 47] = 0;
+  }
+
+  /**
+   * The line art, along `y`, about the middle of the screen: the first line
+   * at its own width on the screen, the others stretched across it. `up` is
+   * which way the ground it belongs to grows, so the ceiling's copy hangs the
+   * other way.
+   * [gdp GJGroundLayer::updateGroundWidth :382329-382358; 2209 :754549-754562]
+   */
+  private writeLine(at: number, camera: Camera, alpha: number, y: number, up: boolean, tint: ResolvedChannel): number {
     const line = this.line;
     if (!line) return at;
     const height = line.height * line.scaleY;
     const f = at * INSTANCE_FLOATS;
     const s = this.scratch;
-    s[f] = (view.x1 - view.x0) / 2 + 2;
+    s[f] = groundLineHalfWidth(line, camera.zoomAt(alpha), camera.unitsWideAt(alpha));
     s[f + 1] = 0;
     s[f + 2] = 0;
     s[f + 3] = up ? height / 2 : -height / 2;
-    s[f + 4] = (view.x0 + view.x1) / 2;
+    s[f + 4] = this.screenCentre ?? camera.centre(alpha).x;
     // The art hangs from the line rather than straddling it, which is what puts
     // the bright edge on the ground instead of in the air above it.
     s[f + 5] = up ? y - height / 2 : y + height / 2;
@@ -388,7 +798,7 @@ export class SceneryRenderer {
     this.bytes[o + 40] = tint.r;
     this.bytes[o + 41] = tint.g;
     this.bytes[o + 42] = tint.b;
-    this.bytes[o + 43] = Math.round(tint.a * 255);
+    this.bytes[o + 43] = opacityByte(tint.a);
     this.bytes[o + 44] = line.unit;
     this.bytes[o + 45] = line.rotated ? 1 : 0;
     this.bytes[o + 46] = sceneryBlend(tint);
@@ -422,7 +832,7 @@ export class SceneryRenderer {
     this.bytes[o + 40] = tint.r;
     this.bytes[o + 41] = tint.g;
     this.bytes[o + 42] = tint.b;
-    this.bytes[o + 43] = Math.round(tint.a * 255);
+    this.bytes[o + 43] = opacityByte(tint.a);
     this.bytes[o + 44] = unit;
     this.bytes[o + 45] = 0;
     this.bytes[o + 46] = blend;
@@ -469,7 +879,8 @@ export class SceneryRenderer {
     const last = Math.ceil((view.x1 - place.x) / place.width);
     const below = Math.max(0, Math.ceil((place.y - view.y0) / place.height));
     const above = Math.max(0, Math.ceil((view.y1 - place.y - place.height) / place.height));
-    const tint = colors.get(CHANNEL.BG);
+    // [gdp GJBaseGameLayer::visitWithColorFlash :433481-433513]
+    const tint = this.flash ? flashColour(colors.get(CHANNEL.BG), false) : colors.get(CHANNEL.BG);
     this.ensure((last - first + 2) * (below + above + 1));
     let at = 0;
     for (let row = -below; row <= above; row++) {
@@ -489,56 +900,17 @@ export class SceneryRenderer {
    * `floorY` is the play area's floor, not the level's: a flying corridor can
    * sit well above the ground — 57 of the 113 corridor portals in the official
    * levels lift it — and the art has to be where the player actually lands or
-   * it appears to be standing on nothing. A turned view gets the columns and
-   * rows its corners reach. [gdp GJBaseGameLayer::preUpdateVisibility
+   * it appears to be standing on nothing. A turned view gets the columns its
+   * corners reach. [gdp GJBaseGameLayer::preUpdateVisibility
    * :452627-452638; updateCameraBGArt :431165-431214]
+   *
+   * The ground is one row of tiles and no more: the first image's foot is
+   * GROUND_BAND under the line whatever its height, the second image's top is
+   * on the line, and under the row there is only what is behind it.
+   * [gdp GJGroundLayer::init :382193; loadGroundSprites :381836-381852]
    */
   buildGround(camera: Camera, colors: ColorTable, floorY = FLOOR_Y, alpha = 1): number {
-    const tile = this.ground;
-    this.count = 0;
-    if (!tile) return 0;
-    const view = camera.coverBounds(0, alpha);
-    const first = Math.floor(view.x0 / tile.width);
-    const last = Math.ceil(view.x1 / tile.width);
-    // Enough rows to reach the bottom of the view, however far the camera sinks.
-    const depth = Math.max(1, Math.ceil((floorY - view.y0) / tile.height));
-    const base = colors.get(CHANNEL.GROUND);
-    const detailTint = colors.get(CHANNEL.GROUND_2);
-    this.ensure((last - first + 1) * (depth + 1) + 8);
-    let at = 0;
-    for (let row = 0; row < depth; row++) {
-      for (let col = first; col <= last; col++) {
-        this.write(
-          at++,
-          (col + 0.5) * tile.width,
-          floorY - (row + 0.5) * tile.height,
-          tile.width / 2,
-          tile.height / 2,
-          tile.unit,
-          base,
-          BLEND.NORMAL,
-        );
-      }
-    }
-    // The second image, where the ground has one, sits on top of the first.
-    if (this.groundDetail) {
-      const detail = this.groundDetail;
-      for (let col = first; col <= last; col++) {
-        this.write(
-          at++,
-          (col + 0.5) * detail.width,
-          floorY - detail.height / 2,
-          detail.width / 2,
-          detail.height / 2,
-          detail.unit,
-          detailTint,
-          BLEND.NORMAL,
-        );
-      }
-    }
-    at = this.writeLine(at, view, floorY, true, colors.get(CHANNEL.LINE));
-    this.count = at;
-    return at;
+    return this.buildGroundRow(camera, colors, floorY, alpha, true);
   }
 
   /**
@@ -554,52 +926,54 @@ export class SceneryRenderer {
    *
    * Mirroring is a negative half-height: the shader takes the texture
    * coordinate from the corner index and the geometry from the transform, so
-   * flipping one leaves the other alone.
+   * flipping one leaves the other alone. It is the floor's one row turned
+   * over. [gdp GJBaseGameLayer::createGroundLayer :418312]
    */
   buildCeiling(camera: Camera, colors: ColorTable, ceilingY: number, alpha = 1): number {
+    this.count = 0;
+    if (!this.ground || !Number.isFinite(ceilingY)) return 0;
+    // Nothing to draw when the corridor's top is above the view.
+    if (ceilingY > camera.coverBounds(0, alpha).y1) return 0;
+    return this.buildGroundRow(camera, colors, ceilingY, alpha, false);
+  }
+
+  /** One ground layer at the line `y`: the floor's (`up`) or the ceiling's, which is the floor's turned over. */
+  private buildGroundRow(camera: Camera, colors: ColorTable, y: number, alpha: number, up: boolean): number {
     const tile = this.ground;
     this.count = 0;
-    if (!tile || !Number.isFinite(ceilingY)) return 0;
+    if (!tile) return 0;
     const view = camera.coverBounds(0, alpha);
-    // Nothing to draw when the corridor's top is above the view.
-    if (ceilingY > view.y1) return 0;
+    const sy = up ? 1 : -1;
+    // The tiles take the channel's colour and never its opacity: they stay solid.
+    // [gdp GJGroundLayer::updateGround01Color :381902-381922;
+    //  GJBaseGameLayer::updateLevelColors :418722-418725, :418740-418753]
+    // [gdp GJBaseGameLayer::visitWithColorFlash :433492-433518]
+    const base = solid(this.flash ? flashColour(colors.get(CHANNEL.GROUND), true) : colors.get(CHANNEL.GROUND), this.groundTint);
+    // [gdp GJGroundLayer::updateGround02Color :381941-381965;
+    //  GJBaseGameLayer::updateLevelColors :418726-418732]
+    const detailTint = solid(this.flash ? flashColour(colors.get(CHANNEL.GROUND_2), true) : colors.get(CHANNEL.GROUND_2), this.ground2Tint);
+    const detail = this.groundDetail;
     const first = Math.floor(view.x0 / tile.width);
     const last = Math.ceil(view.x1 / tile.width);
-    const height = Math.max(1, Math.ceil((view.y1 - ceilingY) / tile.height));
-    const base = colors.get(CHANNEL.GROUND);
-    const detailTint = colors.get(CHANNEL.GROUND_2);
-    this.ensure((last - first + 1) * (height + 1) + 8);
+    const detailFirst = detail ? Math.floor(view.x0 / detail.width) : 0;
+    const detailLast = detail ? Math.ceil(view.x1 / detail.width) : -1;
+    this.ensure(last - first + 1 + Math.max(0, detailLast - detailFirst + 1) + 8);
     let at = 0;
-    for (let row = 0; row < height; row++) {
-      for (let col = first; col <= last; col++) {
-        this.write(
-          at++,
-          (col + 0.5) * tile.width,
-          ceilingY + (row + 0.5) * tile.height,
-          tile.width / 2,
-          -tile.height / 2,
-          tile.unit,
-          base,
-          BLEND.NORMAL,
-        );
+    // The first image: its top is (GROUND_BAND - its height) under the line.
+    // [gdp GJGroundLayer::loadGroundSprites :381840-381851]
+    const baseY = y - sy * (GROUND_BAND - tile.height) - sy * (tile.height / 2);
+    for (let col = first; col <= last; col++) {
+      this.write(at++, (col + 0.5) * tile.width, baseY, tile.width / 2, (sy * tile.height) / 2, tile.unit, base, BLEND.NORMAL);
+    }
+    // The second image, where the ground has one, sits on top of the first
+    // with its top on the line.
+    if (detail) {
+      for (let col = detailFirst; col <= detailLast; col++) {
+        this.write(at++, (col + 0.5) * detail.width, y - sy * (detail.height / 2), detail.width / 2, (sy * detail.height) / 2, detail.unit, detailTint, BLEND.NORMAL);
       }
     }
-    if (this.groundDetail) {
-      const detail = this.groundDetail;
-      for (let col = first; col <= last; col++) {
-        this.write(
-          at++,
-          (col + 0.5) * detail.width,
-          ceilingY + detail.height / 2,
-          detail.width / 2,
-          -detail.height / 2,
-          detail.unit,
-          detailTint,
-          BLEND.NORMAL,
-        );
-      }
-    }
-    at = this.writeLine(at, view, ceilingY, false, colors.get(CHANNEL.LINE));
+    at = this.writeLine(at, camera, alpha, y, up, colors.get(CHANNEL.LINE));
+    at = this.writeShadows(at, y, up);
     this.count = at;
     return at;
   }

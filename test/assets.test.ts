@@ -77,7 +77,8 @@ test("every object the official levels use has art", { skip: SKIP }, () => {
     // Three kinds of object legitimately have no sprite frame: a trigger is
     // invisible in play and its only art is the editor icon this build leaves
     // out, a text object draws a string instead, and a beast draws a skeleton.
-    if (rec.k === "trigger" || rec.txt || rec.ent) continue;
+    // An Item Counter draws its number. [gdp LabelGameObject::setupCustomSprites :311178-311186]
+    if (rec.k === "trigger" || rec.txt || rec.ent || rec.cnt) continue;
     if (!rec.f) missing.push(id);
   }
   assert.deepEqual(missing, [], "object ids used by the levels with no frame");
@@ -393,7 +394,7 @@ test("the portals and orbs carry the particle systems customSetup hangs on them"
   // [customSetup :177390-177409 (1331); :182290-182300 (1022); :177420 (35);
   //  :177544 (1583); traced into data/ref/customSetup_particles_2206.json]
   const objects = readObjects().objects;
-  assert.deepEqual(objects["1331"].pt, { e: "portalEffect02", pos: 2, z: 4, s: [0.784314, 0, 1, 1], en: [0.784314, 0, 1, 1], o: [-5, 0] });
+  assert.deepEqual(objects["1331"].pt, { e: "portalEffect02", pos: 2, k: 33, z: 4, s: [0.784314, 0, 1, 1], en: [0.784314, 0, 1, 1], o: [-5, 0] });
   assert.equal(objects["12"].pt?.e, "portalEffect03");
   assert.equal(objects["12"].pt?.z, 4);
   assert.equal(objects["1022"].pt?.e, "ringEffect");

@@ -354,6 +354,8 @@ test("an emitter on screen reads its object's colours every frame, group pulses 
   const level = emptyLevel([{ id: CUSTOM_PARTICLE_ID, x: 300, y: 100, props: { 145: customString({ 58: 1 }), 147: "1" } }]);
   const object = level.objects[level.objects.length - 1];
   object.baseColor = 10;
+  // The same channel on the detail half: with none it is white (1011).
+  object.detailColor = 10;
   object.groups = [5];
   let channel10 = RED;
   let pulses: PulseAction[] = [];
@@ -377,6 +379,7 @@ test("an emitter on screen reads its object's colours every frame, group pulses 
     animateHsv: false,
   }];
   object.baseHsv = { h: 180, s: 1, v: 1, sChecked: false, vChecked: false };
+  object.detailHsv = object.baseHsv;
   assert.deepEqual(rgb(2 / 60), [0, 0, 255], "the pulse's yellow, then turned half way round the hue circle");
 });
 
@@ -471,14 +474,18 @@ test("a Spawn Particle trigger's system is a one-shot copy, even of a hidden obj
 
 test("an emitter in a group a toggle switched off hands its system back", () => {
   // [GJBaseGameLayer::preUpdateVisibility :452902]
-  const level = emptyLevel([{ id: CUSTOM_PARTICLE_ID, x: 300, y: 100, props: { 145: customString() } }]);
+  const level = emptyLevel([{ id: CUSTOM_PARTICLE_ID, x: 300, y: 100, props: { 145: customString({ 2: 0.5 }) } }]);
   const index = level.objects.length - 1;
   const field = new ParticleField(level, particleAtlas());
   const view = { x0: 0, y0: -400, x1: 900, y1: 400 };
   const on = field.update(1 / 60, view, { levelTime: 0, colors: null, animationsOf: () => 0 });
   assert.equal(on.count, 1);
-  const off = field.update(1 / 60, view, { levelTime: 0, colors: null, animationsOf: () => 0, objectDisabled: (i) => i === index });
-  assert.equal(off.count, 0);
+  // Its system is stopped, not cleared: the particle out lives out its 0.5 s
+  // (particlesToggleOff.test.ts). [gdp unclaimCustomParticle :416039-416068]
+  const scene = { levelTime: 0, colors: null, animationsOf: () => 0, objectDisabled: (i: number) => i === index };
+  assert.equal(field.update(1 / 60, view, scene).count, 1);
+  for (let i = 0; i < 6; i++) field.update(1 / 10, view, scene);
+  assert.equal(field.update(1 / 60, view, scene).count, 0);
 });
 
 test("an emitter on its object's colours adds while the object blends, once its blending changes", () => {
@@ -823,19 +830,45 @@ test("at opacity 0 the system's node is hidden: particles out are not drawn", ()
   assert.equal(field.update(1 / 30, ON_SCREEN, scene(0)).count, 0, "opacity 0 hides them at once");
 });
 
-test("off screen, particles already out finish instead of the system resetting", () => {
-  // [GJBaseGameLayer::preUpdateVisibility :452902]
+test("off screen, an object's own system is handed back at once and starts empty when it returns", () => {
+  // A hidden object unclaims its particle system: the layer hides it and
+  // takes it off its parent, so nothing of it is drawn from that frame, and
+  // showing the object again claims a system and resets it.
+  // [GameObject::setVisible :164674-164682; GameObject::unclaimParticle
+  //  :164724-164738; GJBaseGameLayer::unclaimParticle :431743-431746;
+  //  deactivateObject :164776-164794]
+  const scene = { levelTime: 0, colors: null, animationsOf: () => 0 };
   const field = portalField();
-  for (let i = 0; i < 15; i++) field.update(1 / 30, ON_SCREEN, { levelTime: 0, colors: null, animationsOf: () => 0 });
-  const out = field.update(1 / 30, ON_SCREEN, { levelTime: 0, colors: null, animationsOf: () => 0 }).count;
-  assert.ok(out > 0, "on screen first");
+  for (let i = 0; i < 15; i++) field.update(1 / 30, ON_SCREEN, scene);
+  const out = field.update(1 / 30, ON_SCREEN, scene).count;
+  assert.ok(out > 1, "on screen first");
+  assert.ok(field.claimedParticles > 0, "its system is in use");
   // Emitter at x 300; view far left so 300 is past the 240-unit margin.
   const off = { x0: -2000, y0: -400, x1: -1500, y1: 400 };
-  const still = field.update(1 / 30, off, { levelTime: 0, colors: null, animationsOf: () => 0 }).count;
+  assert.equal(field.update(1 / 30, off, scene).count, 0, "its particles are gone the frame it is hidden");
+  field.update(1 / 30, off, scene);
+  assert.equal(field.claimedParticles, 0, "and the system is back in the pool");
+  // Back before the old particles would have died (they live 0.6 s): a
+  // fresh system, not the old particles carried on.
+  const back = field.update(1 / 30, ON_SCREEN, scene).count;
+  assert.ok(back < out, `it starts over: ${back} particles, not the ${out} that were out`);
+});
+
+test("off screen, a Custom Particles system is stopped and the particles out finish", () => {
+  // [ParticleGameObject::unclaimParticle :302840-302857 →
+  //  GJBaseGameLayer::unclaimCustomParticle :416039-416065 (stopSystem)]
+  const level = emptyLevel([{ id: CUSTOM_PARTICLE_ID, x: 300, y: 100, props: { 145: customString({ 0: 20, 2: 0.5, 4: 40 }) } }]);
+  const field = new ParticleField(level, particleAtlas());
+  const scene = { levelTime: 0, colors: null, animationsOf: () => 0 };
+  for (let i = 0; i < 15; i++) field.update(1 / 30, ON_SCREEN, scene);
+  const out = field.update(1 / 30, ON_SCREEN, scene).count;
+  assert.ok(out > 0, "on screen first");
+  const off = { x0: -2000, y0: -400, x1: -1500, y1: 400 };
+  const still = field.update(1 / 30, off, scene).count;
   assert.ok(still > 0, "particles out keep drawing off screen");
   assert.ok(still <= out, "but nothing new is spawned");
-  for (let i = 0; i < 60; i++) field.update(1 / 30, off, { levelTime: 0, colors: null, animationsOf: () => 0 });
-  assert.equal(field.update(1 / 30, off, { levelTime: 0, colors: null, animationsOf: () => 0 }).count, 0, "then they finish");
+  for (let i = 0; i < 60; i++) field.update(1 / 30, off, scene);
+  assert.equal(field.update(1 / 30, off, scene).count, 0, "then they finish");
 });
 
 test("keys 116 and 507 skip an object's own particle system", () => {

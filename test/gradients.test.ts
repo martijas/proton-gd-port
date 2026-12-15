@@ -207,6 +207,8 @@ test("a Gradient trigger keeps its layer by id, and keys 208 and 508 take layers
     { id: 2903, x: 300, y: 300, props: { 208: "1", 209: "1" } },
     { id: 2903, x: 450, y: 300, props: { 508: "1" } },
   ]);
+  // The kit does not decode keys 21 and 22 into the object's channels.
+  for (const o of level.objects) if (o.props[21]) o.baseColor = Number(o.props[21]);
   const sim = makeSim(level, undefined, { visuals: true, start: { x: 15, y: 45 } });
   const layers = () => sim.triggers.visual.gradients.map((g) => [g.id, g.layer, g.start]);
   while (sim.state.x < 200) sim.step(NO_INPUT);

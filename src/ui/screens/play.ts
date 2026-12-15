@@ -21,23 +21,71 @@
 //     `RetryLevelLayer::customSetup`: the green table a drop-down hangs in,
 //     230 tall, 5 over the centre.
 
-import type { Game } from "../../game/game";
-import type { Settings } from "../../save/schema";
+import type { Game, LevelRun } from "../../game/game";
+import { attemptLabelHidden, gvOn, setGv, type Settings } from "../../save/schema";
 import { FRAMES } from "../art";
 import { clock, label, NO_ART, sizeOf, spriteButton, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Tint } from "../draw";
 import { NewBestPopup, OrbReward } from "../newBest";
+import { infoLabelText, type InfoLabelValues } from "../infoLabel";
 import { notInPort } from "../notInPort";
 import { picture, type Picture } from "../pictures";
 import { trackCompletion, trackDeath, trackPause } from "../../deathTracker/play";
 import { deathMarkerWidgets } from "../../render/deathMarkers";
+import { visualizerScreenRects } from "../../render/levelVisualizer";
 import { UI_COLOURS } from "../render";
 import type { Screen } from "../screen";
 import { rect, type UiViewport } from "../viewport";
 import { shifted, sliderValueAt, type Widget } from "../widgets";
 
-/** How long the death overlay waits before retrying by itself. [meas] */
+/** How long a death waits before the level starts over by itself. [gdp PlayLayer::destroyPlayer :93329] */
 const AUTO_RETRY_SECONDS = 1;
+/** The same with Faster Reset on, and the least the death screen waits. [gdp PlayLayer::destroyPlayer :93308-93313, :93330-93333] */
+const FAST_RETRY_SECONDS = 0.5;
+
+/**
+ * Whether a death starts the level over by itself: with Auto-Retry on, and
+ * always in practice. [gdp PlayLayer::destroyPlayer :93302-93303, :93327-93328]
+ */
+export function retriesAlone(autoRetry: boolean, practice: boolean): boolean {
+  return autoRetry || practice;
+}
+
+/**
+ * How long a death waits before the level starts over by itself: 1 s, 0.5 s
+ * with Faster Reset, and never less than the level's own respawn time
+ * (`levelTime`, 0 when the level sets none).
+ * [gdp PlayLayer::destroyPlayer :93327-93335]
+ */
+export function autoRetryDelay(fasterReset: boolean, levelTime: number): number {
+  return Math.max(fasterReset ? FAST_RETRY_SECONDS : AUTO_RETRY_SECONDS, levelTime);
+}
+
+/**
+ * How long a death waits before the death screen comes up: half a second,
+ * or the level's own respawn time when that is longer.
+ * [gdp PlayLayer::destroyPlayer :93308-93320]
+ */
+export function retryScreenDelay(levelTime: number): number {
+  return Math.max(FAST_RETRY_SECONDS, levelTime);
+}
+/**
+ * Whether a finish is thrown away as too quick: a rated level that is not an
+ * official one, finished outside practice, from the start, with no cheat on,
+ * in under 10 seconds. The time is the attempt's own play time, or a
+ * platformer's level time. The game then leaves the level as the pause
+ * menu's quit does, with no completion. `kept` is "not from a start
+ * position", `saves` stands for the ignore-damage flag (+11738): a run a
+ * cheat was on in keeps nothing either way.
+ * [gdp PlayLayer::levelComplete :92665-92674 (+760 type != 1, +10908
+ *  practice, +10956 start position, +11738, stars; +10734 ? double 1412 :
+ *  double 1499), :92694, :92765-92768 (onQuit); updateAttemptTime
+ *  :90501-90512 (+11992 += the step's time)]
+ */
+export function finishTooQuick(f: { official: boolean; practice: boolean; kept: boolean; saves: boolean; stars: number; seconds: number }): boolean {
+  return !f.official && !f.practice && f.kept && f.saves && f.stars > 0 && f.seconds < 10;
+}
+
 /** A death that shows the new-best pop-up waits at least this long. [gdp PlayLayer::destroyPlayer :93351-93352] */
 const NEW_BEST_RETRY_SECONDS = 1.4;
 
@@ -53,8 +101,6 @@ const STARTPOS_Y = 22;
 const STARTPOS_ARROW_GAP = 50;
 const STARTPOS_ARROW_SCALE = 0.5;
 
-/** The simulation's steps a second, for the platformer's clock. */
-const TICKS_PER_SECOND = 240;
 
 /**
  * The whole percentage the game reads off player 1's progress, in its float
@@ -102,10 +148,36 @@ export function runTime(ms: number): string {
   return `${s % 60}.${milli}`;
 }
 
-/** How long the run has been going, for a platformer's clock: its simulation time. */
-function playMillis(game: Game): number {
-  const tick = game.sim?.tick ?? 0;
-  return (tick * 1000) / TICKS_PER_SECOND;
+/**
+ * How long the run has been going, for a platformer's clock: the level's play
+ * time in whole milliseconds, cut not rounded. That clock keeps counting
+ * through a respawn at a checkpoint and stops when the level is finished.
+ * [gdp GJBaseGameLayer::getPlayTimerMilli :430263-430266; the clock
+ *  :469828-469831, zeroed only without a checkpoint :105893-105896]
+ */
+export function playMillis(game: { sim?: { triggers?: { levelTime: number } } | null }): number {
+  return Math.trunc((game.sim?.triggers?.levelTime ?? 0) * 1000);
+}
+
+/**
+ * What a platformer finish outside practice keeps: first its points, when a
+ * collectible or an Item Edit touched them, less the run's time in ms unless
+ * the level's kA43 is on; then always its time in ms, even 0.
+ * [gdp PlayLayer::levelComplete :92786-92804 (inside the start-position and
+ *  test-run guard :92772); GJGameLevel::saveNewScore :287569-287600]
+ */
+export function recordPlatformerScore(
+  game: { recordScore(run: LevelRun, value: number, points: boolean): void },
+  run: LevelRun,
+  ms: number,
+  score: { points: number; touched: boolean } | null,
+): void {
+  if (run.practice || !run.level.header.platformer) return;
+  if (score?.touched) {
+    const pts = run.level.header.pointsKeepTime ? score.points : (score.points - ms) | 0;
+    game.recordScore(run, pts, true);
+  }
+  game.recordScore(run, ms, false);
 }
 
 /**
@@ -461,6 +533,59 @@ export function showsPracticeHint(practice: boolean, platformer: boolean): boole
   return !practice && !platformer && !practiceUsed;
 }
 
+/**
+ * The two-player guide: "Player 1" over the left quarter and "Player 2"
+ * over the right (the other way round with Flip 2-Player Controls, gv 0010),
+ * and the floor line stood on end down the middle, 1.2 screens long and
+ * additive, all at opacity `alpha` (0 to 1). On the play layer at z 3, under
+ * the interface.
+ * [gdp PlayLayer::showTwoPlayerGuide :87117-87156]
+ */
+export function twoPlayerGuideWidgets(art: ArtLookup, w: number, h: number, alpha: number, flipped: boolean): Widget[] {
+  if (!(alpha > 0)) return [];
+  const left = w * 0.5 - w * 0.25;
+  const right = w * 0.25 + w * 0.5;
+  const out: Widget[] = [
+    label(art, "Player 1", flipped ? right : left, h * 0.5, { scale: 0.8, alpha }),
+    label(art, "Player 2", flipped ? left : right, h * 0.5, { scale: 0.8, alpha }),
+  ];
+  // Scaled whole, so that its length is 1.2 screens high. [:87141]
+  const line = sizeOf(art, FRAMES.floorLine).w;
+  if (line > 0) {
+    out.push({ kind: "sprite", x: w * 0.5, y: h * 0.5, frame: FRAMES.floorLine, scale: (h * 1.2) / line, rotation: 90, tint: { r: 255, g: 255, b: 255, additive: true }, alpha });
+  }
+  return out;
+}
+
+/** A one-time hint's words, size and hold. */
+export interface LevelHint {
+  text: string;
+  scale: number;
+  hold: number;
+}
+
+/**
+ * The hint a death brings up in the first levels, once a visit, from the
+ * second attempt on: in level 1 until player 1 has jumped, in level 3 until
+ * it has jumped off an orb. Null for none.
+ * [gdp PlayLayer::destroyPlayer :93177-93189 (+11841, level id 1/1001 and
+ *  +2120, or 3/1003 and +2121; attempts +10708 > 1); showHint :91724-91753]
+ */
+export function levelHint(h: { id: number; official: boolean; attempt: number; shown: boolean; jumped: boolean; ringJumped: boolean }): LevelHint | null {
+  if (h.shown || !h.official || h.attempt <= 1) return null;
+  if ((h.id === 1 || h.id === 1001) && !h.jumped) return { text: "Tap to jump over the spikes", scale: 0.7, hold: 3 };
+  if ((h.id === 3 || h.id === 1003) && !h.ringJumped) return { text: "Tap while touching a ring to jump mid air", scale: 0.6, hold: 4 };
+  return null;
+}
+
+/** The hint's opacity (0 to 1) `t` seconds in: in over 0.5 s, held, out over 0.5 s; null once gone. [gdp PlayLayer::showHint :91764-91770] */
+export function levelHintAlpha(t: number, hold: number): number | null {
+  if (t < 0.5) return Math.max(0, t / 0.5);
+  if (t < 0.5 + hold) return 1;
+  if (t < 1 + hold) return 1 - (t - 0.5 - hold) / 0.5;
+  return null;
+}
+
 export class PlayScreen implements Screen {
   readonly name = "play";
   /**
@@ -474,10 +599,15 @@ export class PlayScreen implements Screen {
   private finished = false;
   private retryShown = false;
   private retryDelay = AUTO_RETRY_SECONDS;
+  private retryScreenDelay = FAST_RETRY_SECONDS;
   /** The death is waiting for its orbs to land before it starts over. */
   private orbsPending = false;
   private popup: NewBestPopup | null = null;
   private reward: OrbReward | null = null;
+  /** The first levels' hint on screen, and how long it has been up. [gdp PlayLayer::showHint :91708-91771] */
+  private hint: (LevelHint & { t: number }) | null = null;
+  /** The hint has come up this visit. [gdp PlayLayer +11841] */
+  private hintShown = false;
   /** Where the attempt label falls in the frame, refilled each build. */
   private readonly labelAt: [number, number] = [0, 0];
 
@@ -501,6 +631,10 @@ export class PlayScreen implements Screen {
     if (this.reward) {
       this.reward.update(dt);
       if (this.reward.done) this.reward = null;
+    }
+    if (this.hint) {
+      this.hint.t += dt;
+      if (levelHintAlpha(this.hint.t, this.hint.hold) === null) this.hint = null;
     }
   }
 
@@ -544,12 +678,24 @@ export class PlayScreen implements Screen {
     if (!sim.state.finished) this.finished = false;
     if (sim.state.finished && !this.finished) {
       this.finished = true;
+      // The attempt's time is its real play time (a time warp above 1 adds
+      // steps that each count a warp's share); a platformer's is the level
+      // time, which the End trigger stops.
+      // [gdp PlayLayer::levelComplete :92672; updateAttemptTime :90501-90512;
+      //  GJBaseGameLayer::update :469724, :469831]
+      const seconds = run.level.header.platformer ? (sim.triggers?.levelTime ?? 0) : (sim.attemptTime ?? sim.tick / 240);
+      const official = !run.online && !run.demo;
+      if (!official && finishTooQuick({ official, practice: run.practice, kept, saves, stars: this.game.runStars(run), seconds })) {
+        quitToMenu(this.game);
+        return;
+      }
       this.game.commitJumps();
       const progress = this.game.runProgress(run);
       const before = progress.best;
       // Stars come with the first completion only. [2209 EndLevelLayer::customSetup, PlayLayer +0x395c]
       const firstClear = progress.completions === 0;
       const improved = saves && this.game.recordRun(run, kept ? 100 : 0, kept ? sim.coinsTaken() : []);
+      if (kept && saves && run.level.header.platformer) recordPlatformerScore(this.game, run, playMillis(this.game), sim.triggers?.pointsScore?.() ?? null);
       trackCompletion(this.game);
       const orbs = kept && saves ? this.game.awardOrbs(run, before, 100) : 0;
       const stars = kept && saves && firstClear && !run.practice ? this.game.runStars(run) : 0;
@@ -564,6 +710,12 @@ export class PlayScreen implements Screen {
     }
     if (this.deadFor === 0) {
       this.game.commitJumps();
+      // [gdp PlayLayer::destroyPlayer :93177-93189]
+      const hint = levelHint({ id: run.id, official: !run.online && !run.demo, attempt: run.attempt, shown: this.hintShown, jumped: run.p1Jumped === true, ringJumped: run.p1RingJumped === true });
+      if (hint) {
+        this.hintShown = true;
+        this.hint = { ...hint, t: 0 };
+      }
       // The game keeps the percentage the attempt died at, whole and short of
       // 100 — not the furthest it got — and a platformer's deaths keep none.
       // [gdp PlayLayer::destroyPlayer :93198-93216, :93277-93281;
@@ -582,16 +734,20 @@ export class PlayScreen implements Screen {
       // Starting over by itself, the level shows the pop-up for a new best or
       // for orbs; with the death screen, only for orbs.
       // [gdp PlayLayer::destroyPlayer :93302-93352]
-      const auto = this.game.save.get().settings.autoRetry;
+      const settings = this.game.save.get().settings;
+      // Practice starts over by itself whatever Auto-Retry says.
+      // [gdp PlayLayer::destroyPlayer :93302-93303, :93327-93328]
+      const auto = retriesAlone(settings.autoRetry, run.practice);
       const mods = this.game.mods;
-      // Mods override; else an Options trigger's edit (key 573/574), else 1 s.
-      // [gdp processOptionsTrigger :429863-429882; PlayLayer +1040]
+      // Mods override; else 1 s, or 0.5 s with Faster Reset, and no less than
+      // an Options trigger's edit (key 573/574).
+      // [gdp PlayLayer::destroyPlayer :93327-93335; processOptionsTrigger
+      //  :429863-429882; PlayLayer +1040]
       const opt = sim.triggers?.visual.options;
-      this.retryDelay = mods.on("respawnTime")
-        ? mods.value("respawnTime")
-        : opt?.editRespawnTime
-          ? opt.respawnTime
-          : AUTO_RETRY_SECONDS;
+      const levelTime = opt?.editRespawnTime ? opt.respawnTime : 0;
+      this.retryDelay = mods.on("respawnTime") ? mods.value("respawnTime") : autoRetryDelay(gvOn(settings, "0052"), levelTime);
+      // [gdp PlayLayer::destroyPlayer :93308-93320]
+      this.retryScreenDelay = retryScreenDelay(levelTime);
       // The death tracker records the death and may bring up the death
       // markers, whose hold replaces the respawn delay.
       // [2209 PlayLayer::destroyPlayer, tryShowDeathMarkers]
@@ -604,12 +760,14 @@ export class PlayScreen implements Screen {
       }
     }
     this.deadFor += dt;
-    if (this.game.save.get().settings.autoRetry) {
+    // The wait only starts the level over while it is still waiting to.
+    // [gdp PlayLayer::delayedResetLevel :107313-107318]
+    if (retriesAlone(this.game.save.get().settings.autoRetry, run.practice)) {
       if (!this.orbsPending && this.deadFor >= this.retryDelay) {
         this.deadFor = 0;
         this.retry();
       }
-    } else if (!this.retryShown && this.deadFor >= AUTO_RETRY_SECONDS) {
+    } else if (!this.retryShown && this.deadFor >= this.retryScreenDelay) {
       this.retryShown = true;
       this.game.stack.push(new RetryScreen(this.game));
     }
@@ -650,15 +808,40 @@ export class PlayScreen implements Screen {
     const mods = this.game.mods;
     const hud = !mods.on("hideHud");
     const at = this.labelAt;
-    scene.viewPoint(run.attemptLabel.x, run.attemptLabel.y, at);
+    // A mirror portal's flip, once it is done, carries the label to the
+    // other side with the level; its text still reads the right way round.
+    // [gdp PlayLayer::flipArt :86786-86796]
+    scene.viewPoint(run.attemptLabel.x, run.attemptLabel.y, at, true);
     const sx = at[0] * w;
     const sy = at[1] * h;
-    if (sx > -200 && sx < w + 200 && !mods.on("hideAttempts") && !sim.triggers?.visual.options.hideAttempts) {
+    // Hidden by the level's Options trigger or either Hide Attempts option.
+    // [gdp PlayLayer::updateAttempts :92488-92492; toggleHideAttempts :87711-87716]
+    const hidden = attemptLabelHidden(settings, sim.triggers?.visual.options.hideAttempts === true, run.practice);
+    if (sx > -200 && sx < w + 200 && !mods.on("hideAttempts") && !hidden) {
       const scale = scene.camera.zoomAt(scene.drawnAlpha);
-      out.push(label(art, `Attempt ${run.attempt}`, sx, sy, { scale, alpha: sim.startPosition >= 0 || sim.spoofedStart ? TEST_LABEL_ALPHA : undefined }));
+      // In the level's own face. [gdp setupHasCompleted :106295-106298 (getFontFile)]
+      out.push(label(art, `Attempt ${run.attempt}`, sx, sy, { scale, face: this.game.levelFace ?? undefined, alpha: sim.startPosition >= 0 || sim.spoofedStart ? TEST_LABEL_ALPHA : undefined }));
     }
     // The death markers stand in the level. [2209 DeathMarkerLayer]
     out.push(...deathMarkerWidgets(this.game, view));
+    // The Audio Visualizer's two meters at the left edge, music then sound
+    // effects, fed from the engine every frame.
+    // [gdp GJBaseGameLayer::updateAudioVisualizer :434226-434243]
+    const tap = this.game.levelTap;
+    if (this.game.visualizer?.shown && tap) {
+      const now = tap.time;
+      const reading = (m: typeof tap.music) => ({ level: m.smoothed, peak: m.peak, age: m.peakAge(now) });
+      for (const r of visualizerScreenRects(h, reading(tap.music), reading(tap.sfx))) {
+        out.push({ kind: "fill", rect: { x: r.x, y: r.y, w: r.w, h: r.h }, tint: { r: r.r, g: r.g, b: r.b }, alpha: r.a });
+      }
+    }
+    // A two-player level's guide, while it shows. [gdp PlayLayer::showTwoPlayerGuide :87084-87174]
+    // The hint, 60 above the middle of the screen, over the level.
+    // [gdp PlayLayer::showHint :91754-91763 (bigFont, z 3)]
+    const hintAlpha = this.hint ? levelHintAlpha(this.hint.t, this.hint.hold) : null;
+    if (this.hint && hintAlpha !== null && hintAlpha > 0) out.push(label(art, this.hint.text, w * 0.5, h * 0.5 + 60, { scale: this.hint.scale, alpha: hintAlpha }));
+    const guide = this.game.twoPlayerGuide;
+    if (guide > 0) out.push(...twoPlayerGuideWidgets(art, w, h, guide, gvOn(settings, "0010")));
 
     // A platformer shows no bar, and its label only as the time, with Show
     // Time: left-aligned 5 per letter left of the centre. Elsewhere the
@@ -720,6 +903,14 @@ export class PlayScreen implements Screen {
       out.push(...spriteButton(art, "checkpoint", row.check, centre.y, FRAMES.checkpoint, { sizeMult: 1.5, alpha }));
       out.push(...spriteButton(art, "uncheckpoint", row.remove, centre.y, FRAMES.removeCheckpoint, { sizeMult: 1.5, alpha }));
     }
+    // The info label, top left, rebuilt every frame while Show Info Label
+    // is on. [gdp PlayLayer::toggleInfoLabel :103021-103023 ("0109");
+    //  updateInfoLabel :102898-102991; setupHasCompleted :106303-106318
+    //  (chatFont, anchor (0, 1), (5, top - 10), opacity 150, scale 0.5)]
+    if (gvOn(settings, "0109")) {
+      const text = infoLabelText(infoLabelValues(this.game));
+      out.push(label(art, text, 5, h - 10, { font: "chatFont", scale: 0.5, anchorX: 0, anchorY: 1, alpha: INFO_LABEL_ALPHA }));
+    }
     return out.concat(this.overlayWidgets(view));
   }
 
@@ -732,13 +923,24 @@ export class PlayScreen implements Screen {
     return out;
   }
 
+  /**
+   * The pause menu stays shut once the level is complete, and while the end
+   * screen or the retry screen is up. [gdp PlayLayer::canPauseGame
+   * :93417-93423 (+11304 set by levelComplete :92676; +11929 by showEndLayer
+   * :87296, showRetryLayer :87325; both cleared by resetLevel :105804-105805)]
+   */
+  canPause(): boolean {
+    const st = this.game.stack;
+    return !this.game.sim?.state.finished && st.has?.("complete") !== true && st.has?.("retry") !== true;
+  }
+
   onPress(id: string): boolean {
     if (id === "pause") {
-      this.game.stack.push(new PauseScreen(this.game));
+      if (this.canPause()) this.game.stack.push(new PauseScreen(this.game));
       return true;
     }
     if (id === "checkpoint") {
-      this.game.placeCheckpoint();
+      this.game.queueCheckpoint();
       return true;
     }
     if (id === "uncheckpoint") {
@@ -755,8 +957,19 @@ export class PlayScreen implements Screen {
   onKey(code: string, down: boolean): boolean {
     if (!down) return false;
     if (code === "Escape" && this.game.mods.on("ignoreEscape")) return true;
-    if (code === "Escape" || code === "KeyP") {
-      this.game.stack.push(new PauseScreen(this.game));
+    // P shows or hides the hitboxes instead, in practice mode with game
+    // variable 0163 on. [gdp :85120-85136 (key 80: 0163, +10908, then
+    //  toggleGameVariable("0166") and PlayLayer::toggleDebugDraw)]
+    if (code === "KeyP" && this.game.run?.practice && gvOn(this.game.save.get().settings, "0163")) {
+      this.game.save.set((s) => setGv(s.settings, "0166", !gvOn(s.settings, "0166")));
+      return true;
+    }
+    // P is not a pause key in the game: only Escape pauses, and P is the
+    // hitbox key above. [gdp UILayer::handleKeypress :85117-85136 (key 80)]
+    if (code === "KeyP") return true;
+    if (code === "Escape") {
+      // [gdp UILayer::handleKeypress :85173 → PlayLayer::canPauseGame :93417-93423]
+      if (this.canPause()) this.game.stack.push(new PauseScreen(this.game));
       return true;
     }
     if (code === "KeyR") {
@@ -765,7 +978,7 @@ export class PlayScreen implements Screen {
     }
     // The game's own practice keys.
     if (code === "KeyZ" && this.game.run?.practice) {
-      this.game.placeCheckpoint();
+      this.game.queueCheckpoint();
       return true;
     }
     if (code === "KeyX" && this.game.run?.practice) {
@@ -774,6 +987,38 @@ export class PlayScreen implements Screen {
     }
     return false;
   }
+}
+
+/** The info label's opacity. [gdp PlayLayer::setupHasCompleted :106303-106318 (150)] */
+const INFO_LABEL_ALPHA = 150 / 255;
+
+/**
+ * What the info label shows now. The port does not count the game's active
+ * objects or gradients, nor its playing songs and sound effects: those read 0.
+ * [gdp PlayLayer::updateInfoLabel :102903-102950]
+ */
+export function infoLabelValues(game: Game): InfoLabelValues {
+  const sim = game.sim;
+  const run = game.run;
+  const p1 = sim?.state;
+  const p2 = sim?.state2 ?? null;
+  return {
+    levelId: run?.id ?? 0,
+    time: sim ? (sim.attemptTime ?? sim.tick / 240) : 0,
+    attempt: run?.attempt ?? 0,
+    taps: run?.taps ?? 0,
+    timeWarp: sim?.triggers?.timeWarp ?? 1,
+    gravity: p1?.gravityMod ?? 1,
+    gravity2: p2 ? (p2.gravityMod ?? 1) : null,
+    x: p1?.x ?? 0,
+    // Port y + 90 is the game's y.
+    y: (p1?.y ?? 0) + 90,
+    active: 0,
+    gradients: 0,
+    particles: game.scene?.claimedParticles ?? 0,
+    songs: 0,
+    sfx: 0,
+  };
 }
 
 /**
@@ -875,7 +1120,9 @@ export class PauseScreen implements Screen {
   }
 
   exit(): void {
-    this.game.audio.resumeLevel();
+    // The sound comes back two frames on, with the level's first step.
+    // [gdp PlayLayer::resume :93522-93534; GJBaseGameLayer::tryResumeAudio :430193-430207]
+    this.game.resumeFromPause();
   }
 
   build(view: UiViewport): Widget[] {

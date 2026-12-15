@@ -14,7 +14,8 @@ export { OnlineError };
 
 export type OnlineSong =
   | { kind: "official"; index: number }
-  | { kind: "custom"; id: number; name: string; artist: string; available: boolean };
+  /** `unknown`: the server sent no song info, so the name is a stand-in. */
+  | { kind: "custom"; id: number; name: string; artist: string; available: boolean; unknown?: boolean };
 
 export interface OnlineLevel {
   id: number;
@@ -49,6 +50,26 @@ export interface OnlineLevel {
    * [2209 GJGameLevel::m_originalLevel, key 30; InfoLayer::init "Original"]
    */
   original?: number;
+  /**
+   * The daily, weekly or event number when this copy was served as one (key
+   * 41); left out for an ordinary level. Such a copy keeps its own progress.
+   * [gdp GJGameLevel::setDailyID :261129-261140; GJGameLevel::create
+   *  :270505-270510; GameStatsManager::getLevelKey :353650-353657;
+   *  getCurrencyKey :342926-342928]
+   */
+  dailyId?: number;
+}
+
+/**
+ * Where an online level's progress is kept: by its id, or for a copy served
+ * as a daily, weekly or event level by "d" and that number, so it is tracked
+ * and paid apart from the ordinary level. (The game keys the completion "d_"
+ * + level id and the orbs by the daily number; one key here does for both.)
+ * [gdp GameStatsManager::getLevelKey :353581-353620, :353650-353657;
+ *  getCurrencyKey :342926-342928]
+ */
+export function progressKey(level: Pick<OnlineLevel, "id" | "dailyId">): string {
+  return level.dailyId !== undefined && level.dailyId > 0 ? `d${level.dailyId}` : String(level.id);
 }
 
 export interface LevelPage {
@@ -282,8 +303,9 @@ export function faceFrame(face: number): string {
 
 const LENGTH_NAMES = ["Tiny", "Short", "Medium", "Long", "XL", "Plat."];
 
+/** Anything past the six names reads "XL". [gdp GJGameLevel::lengthKeyToString :269836-269869] */
 export function lengthName(length: number): string {
-  return LENGTH_NAMES[length] ?? "Tiny";
+  return LENGTH_NAMES[length] ?? "XL";
 }
 
 /** 1234567 as "1.2M", the way the browser rows fit their numbers. */

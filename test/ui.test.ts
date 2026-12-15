@@ -25,6 +25,7 @@ import {
 import { CompleteScreen, PauseScreen, PlayScreen } from "../src/ui/screens/play";
 import { designSize, pointerToUi, viewportFor, VIEW_UNITS_HIGH, VIEW_UNITS_WIDE } from "../src/ui/viewport";
 import { Game } from "../src/game/game";
+import { ResumeHold } from "../src/game/resumeHold";
 import { Mods } from "../src/mods/index";
 import { Camera } from "../src/render/camera";
 import { defaultSave } from "../src/save/schema";
@@ -405,6 +406,7 @@ test("what a death and a finish record", () => {
       recordRun: (r: typeof run, percent: number, coins: readonly number[] = []) => (calls.push([r.id, percent, r.practice, [...coins]]), false),
       runProgress: () => ({ best: 100 }),
       awardOrbs: () => 0,
+      recordScore: () => {},
       save: {
         get: () => ({ settings: { autoRetry: false } }),
       },
@@ -547,6 +549,7 @@ test("the attempt label, and the end screen's replay starting the visit over", (
       input: { setPlayers: () => undefined },
       mods: noMods(),
       checkpoints: [],
+      resume: new ResumeHold(),
       restart(this: Game) {
         restarts.push({ attempt: run.attempt, jumps: run.jumps, practice: run.practice });
         Game.prototype.restart.call(this);
@@ -644,12 +647,19 @@ function stubGame(level: ReturnType<typeof emptyLevel>) {
     audio,
     mods: noMods(),
     checkpoints: [],
+    resume: new ResumeHold(),
     stack: { ticks: true },
     input: { input: () => NO_INPUT, setPlayers: () => undefined },
     loading: false,
   }) as unknown as Game;
-  const tick = () => (game as unknown as { tick(): void }).tick();
-  return { game, run, audio, tick };
+  const hidden = game as unknown as { tick(): void; endFrame(): void };
+  const tick = () => hidden.tick();
+  /** A drawn frame with one tick in it: the tick, then what follows a frame's steps. */
+  const frame = () => {
+    hidden.tick();
+    hidden.endFrame();
+  };
+  return { game, run, audio, tick, frame };
 }
 
 test("a start position's warm-up is decided once a visit, and later attempts load it back", () => {
@@ -701,34 +711,67 @@ test("a start position's warm-up is decided once a visit, and later attempts loa
 });
 
 test("a platformer's restart holds still 0.2 s before it runs and its music starts", () => {
-  // The first attempt of a visit and a classic level's restarts start at
-  // once; a platformer's restart, and its replay, wait 48 ticks. A
-  // checkpoint starts at once. [gdp PlayLayer::resetLevel :105994-105996,
-  //  :106036-106050 (CCDelayTime 0.2 → startGameDelayed :105470-105474)]
+  // A classic level's restarts hold only the two frames every reset does; a
+  // platformer's restart, and its replay, wait 48 ticks first. The first
+  // attempt of a visit waits a second of its own. Once the wait is over two
+  // frames pass with no step, and the music starts on the third, with the
+  // first step.
+  // [gdp PlayLayer::resetLevel :105779 (preResumeGame), :105994-105996,
+  //  :106036-106050 (CCDelayTime 0.2 → startGameDelayed :105470-105474),
+  //  :106055 (+11602); setupHasCompleted :106326, :106465-106474 (CCDelayTime
+  //  1.0 → startGame :105444-105453); GJBaseGameLayer::tryResumeAudio
+  //  :430193-430207; getModifiedDelta :430227-430232]
   const platformer = stubGame(emptyLevel([], makeHeader({ platformer: true })));
   platformer.game.restart();
-  assert.equal(platformer.audio.starts, 1, "the first attempt starts at once");
   const sim = platformer.game.sim as Sim;
-  platformer.tick();
-  assert.equal(sim.tick, 1, "and steps");
+  assert.equal(platformer.audio.starts, 0, "the first attempt's music waits");
+  for (let i = 0; i < 239; i++) platformer.frame();
+  assert.equal(sim.tick, 0, "nothing steps for the first second");
+  assert.equal(platformer.audio.starts, 0);
+  // The game starts on the 240th tick; that frame and the next step nothing.
+  platformer.frame();
+  platformer.frame();
+  assert.equal(platformer.audio.starts, 0, "the music waits out the two frames");
+  assert.equal(sim.tick, 0);
+  platformer.frame();
+  assert.equal(platformer.audio.starts, 1, "the music starts on the third frame");
+  assert.equal(sim.tick, 1, "with the level's first step");
   platformer.game.restart();
   const held = platformer.game.sim as Sim;
   assert.equal(platformer.audio.starts, 1, "the restart's music waits");
-  for (let i = 0; i < 47; i++) platformer.tick();
+  for (let i = 0; i < 47; i++) platformer.frame();
   assert.equal(held.tick, 0, "nothing steps while it holds");
+  platformer.frame();
+  platformer.frame();
   assert.equal(platformer.audio.starts, 1);
-  platformer.tick();
-  assert.equal(platformer.audio.starts, 2, "the music starts on the 48th tick");
   assert.equal(held.tick, 0);
-  platformer.tick();
-  assert.equal(held.tick, 1, "and the level runs from the next");
+  platformer.frame();
+  assert.equal(platformer.audio.starts, 2, "the music starts two frames after the 48th tick");
+  assert.equal(held.tick, 1, "with the level's first step");
   platformer.game.fullReset();
   assert.equal(platformer.audio.starts, 2, "the replay waits too");
 
   const classic = stubGame(emptyLevel([]));
   classic.game.restart();
-  classic.game.restart();
-  assert.equal(classic.audio.starts, 2, "a classic restart starts at once");
-  classic.tick();
+  assert.equal(classic.audio.starts, 0, "a classic level's first attempt waits its second too");
+  for (let i = 0; i < 241; i++) classic.frame();
+  assert.equal(classic.audio.starts, 0);
+  assert.equal((classic.game.sim as Sim).tick, 0);
+  classic.frame();
+  assert.equal(classic.audio.starts, 1);
   assert.equal((classic.game.sim as Sim).tick, 1);
+  classic.game.restart();
+  assert.equal(classic.audio.starts, 1, "a classic restart holds its two frames");
+  classic.frame();
+  classic.frame();
+  assert.equal(classic.audio.starts, 1);
+  assert.equal((classic.game.sim as Sim).tick, 0);
+  classic.frame();
+  assert.equal(classic.audio.starts, 2, "and its music starts with the first step");
+  assert.equal((classic.game.sim as Sim).tick, 1);
+  // Several ticks in one frame: the hold is frames, not ticks.
+  classic.game.restart();
+  for (let i = 0; i < 8; i++) classic.tick();
+  assert.equal((classic.game.sim as Sim).tick, 0, "a frame of the hold steps nothing, however long");
+  assert.equal(classic.audio.starts, 2);
 });

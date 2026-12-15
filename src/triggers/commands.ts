@@ -54,6 +54,25 @@ export interface Command {
    *  processTransformActions :440246 (v94), :440455-440482]
    */
   onlyMove: boolean;
+  /**
+   * Scale: Relative Rotation (key 452). The scale's axes turn with the
+   * centre group's main object, read each step.
+   * [gdp TransformTriggerGameObject::customObjectSetup :303272-303275
+   *  (+1655); createTransformCommand :489688 (command +290);
+   *  processTransformActions :440247, :440326-440329]
+   */
+  relativeRotation: boolean;
+  /**
+   * The command has an eased value: a rotate, a scale, and a move with an
+   * offset on an axis that is not locked to the player or the camera. Such a
+   * command runs on a float clock that sits out its first step and ends once
+   * that clock is past 0 and at the duration; any other ends on the plain
+   * clock, which runs from the first step.
+   * [gdp GroupCommandObject2::runMoveCommand :716141-716176 (+400/+404),
+   *  runRotateCommand :716218-716219, runTransformCommand :716247; step
+   *  :716507-716536]
+   */
+  eased: boolean;
   /** Scale targets, reached at progress 1. */
   scaleX: number;
   scaleY: number;
@@ -94,6 +113,14 @@ export interface Command {
   /** Aim: degrees added to the angle from the pivot to the target. */
   angleOffset: number;
   /**
+   * A dynamic aim's objects, found once as the trigger fires: the centre,
+   * the target and the aim object (−1 player 1, −2 player 2), then the four
+   * limit objects (−1 for none), and 1 for aim mode or 0 for follow mode.
+   * [gdp GJBaseGameLayer::triggerDynamicRotateCommand :443698-443704, the
+   *  DynamicObjectAction's +4, +12, +8 and +16..+28]
+   */
+  aimObjects: readonly number[] | null;
+  /**
    * Keyframe: the path (never changed once made, so copies share it), the
    * pose last handed over, this step's turn and move waiting for their
    * passes, the nodes whose spawn has gone, and the chain it spawns with.
@@ -107,6 +134,15 @@ export interface Command {
   dueRotation: number;
   dueX: number;
   dueY: number;
+  /**
+   * Keyframe: the main object of the trigger's Parent ID group (-1 for
+   * none), and whether this step's move is to be turned and scaled the way
+   * that object has been: so when the step began with it turned or scaled.
+   * [gdp GJEffectManager::createKeyframeCommand :489929 (+456);
+   *  prepareMoveActions :486387-486389, :486597-486601]
+   */
+  anchor: number;
+  dynamicMove: boolean;
   spawned: readonly number[];
   remap: readonly number[];
   /** The trigger that made it, for the spawn guard. */
@@ -137,6 +173,8 @@ export function newCommand(kind: CommandKind, group: number): Command {
     appliedAngle: 0,
     lockRotation: false,
     onlyMove: false,
+    relativeRotation: false,
+    eased: false,
     scaleX: 1,
     scaleY: 1,
     appliedScaleX: 0,
@@ -159,6 +197,7 @@ export function newCommand(kind: CommandKind, group: number): Command {
     lingering: false,
     dynamic: false,
     angleOffset: 0,
+    aimObjects: null,
     path: null,
     poseX: 0,
     poseY: 0,
@@ -168,6 +207,8 @@ export function newCommand(kind: CommandKind, group: number): Command {
     dueRotation: 0,
     dueX: 0,
     dueY: 0,
+    anchor: -1,
+    dynamicMove: false,
     spawned: [],
     remap: [],
     trigger: -1,
@@ -176,7 +217,9 @@ export function newCommand(kind: CommandKind, group: number): Command {
 
 /** Progress through the command, eased. */
 export function commandProgress(c: Command): number {
-  const d = Math.max(c.duration, MIN_DURATION);
+  // An eased command's duration is the trigger's float.
+  // [gdp GroupCommandObject2::updateAction :716445-716477]
+  const d = Math.max(c.eased ? Math.fround(c.duration) : c.duration, MIN_DURATION);
   const t = Math.min(1, Math.max(0, c.elapsed / d));
   return easedValue(t, c.easing, c.easingRate);
 }
@@ -187,8 +230,25 @@ export function commandProgress(c: Command): number {
  */
 export function stepCommand(c: Command, dt: number): void {
   if (c.finished || c.paused) return;
+  if (c.eased) {
+    // The eased clock is a float, held for the first step, and it ends the
+    // command whatever the duration: one of -1 is over on the second step.
+    // [gdp GroupCommandObject2::step :716512-716528 (+432 the hold, +428)]
+    if (c.fresh) c.fresh = false;
+    else c.elapsed = Math.fround(c.elapsed + Math.fround(dt));
+    if (c.elapsed > 0 && c.elapsed >= Math.fround(c.duration)) c.finished = true;
+    return;
+  }
+  // With no eased value it is the plain clock that ends it, and -1 never
+  // does. [gdp GroupCommandObject2::step :716509-716510, :716530-716534]
+  // A move with nothing eased counts float steps on that plain clock, up to
+  // the trigger's float duration.
+  // [gdp GroupCommandObject2::step :716509-716510 (float step into the
+  //  double +32); GJEffectManager::createMoveCommand :489557, :489585-489589
+  //  (float duration)]
+  const lockedMove = c.kind === "move" && !c.dynamic;
   if (c.fresh) c.fresh = false;
-  else c.elapsed += dt;
+  else c.elapsed += lockedMove ? Math.fround(dt) : dt;
   if (c.duration === -1) return; // a follow with no end
-  if (c.elapsed > 0 && c.elapsed >= c.duration) c.finished = true;
+  if (c.elapsed > 0 && c.elapsed >= (lockedMove ? Math.fround(c.duration) : c.duration)) c.finished = true;
 }

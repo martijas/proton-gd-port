@@ -88,6 +88,11 @@ export interface Font {
   chars: Record<number, FontChar>;
   /** "first,second" → how much to move the pen. */
   kernings?: Record<string, number>;
+  /**
+   * Texture pixels per unit for this face's page, when it was baked at
+   * another resolution than the file's (the gjFonts come at hd).
+   */
+  pxPerUnit?: number;
 }
 
 export interface FontFile {

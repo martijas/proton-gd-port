@@ -168,7 +168,7 @@ const SMALL_COIN = 1614;
  * name is in the atlas: a family with a frame missing is not played, and
  * the sprites that would have played it hold still.
  */
-export function objectAnimationFor(id: number, exists: (frame: string) => boolean): ObjectAnimation | null {
+export function objectAnimationFor(id: number, exists: (frame: string) => boolean, owned = false): ObjectAnimation | null {
   const valid = (list: AnimFrame[] | null): AnimFrame[] | null => (list && list.every((a) => exists(a.f)) ? list : null);
   if (LAVA_IDS.has(id)) return lavaAnimation(valid);
   if (RING_IDS.has(id)) {
@@ -217,8 +217,11 @@ export function objectAnimationFor(id: number, exists: (frame: string) => boolea
       },
     };
   }
-  const entry = GAME_ANIMATIONS.get(id);
-  if (!entry || entry.frames <= 1) return null;
+  // A coin the player already has plays the dull sheet, filed under minus
+  // its id. [gdp EnhancedGameObject::updateSyncedAnimation :621138 (+1258)]
+  const resting = GAME_ANIMATIONS.get(id);
+  const entry = (owned ? GAME_ANIMATIONS.get(-id) : undefined) ?? resting;
+  if (!entry || !resting || entry.frames <= 1) return null;
 
   const plain = (stem: string, which: "main" | "color"): AnimFrame[] => familyFrames(entry, stem, which).map((f) => ({ f, flip: false }));
   let main: AnimFrame[] | null = plain(entry.name, "main");
@@ -268,8 +271,8 @@ export function objectAnimationFor(id: number, exists: (frame: string) => boolea
   }
   main = valid(main);
   colour = valid(colour);
-  const name = entry.name;
-  const color = entry.color;
+  const name = resting.name;
+  const color = resting.color;
   return {
     frames: entry.frames,
     time: entry.time,
@@ -893,7 +896,30 @@ export interface SkeletonClock {
   clip: number;
   began: number;
   rolls: number;
+  /**
+   * An Animate trigger has played a clip on it since the last reset (+1281):
+   * coming back on screen it starts the clip it was on over, with no roll.
+   * [gdp AnimatedGameObject::playAnimation :307660-307662; resetObject
+   *  :307243-307245; updateObjectAnimation :307163-307176]
+   */
+  played: boolean;
+  /**
+   * The plan frame it was showing when a clip was last tweened to, and when
+   * that tween began; -1 while no tween is running. For SKELETON_TWEEN
+   * seconds its limbs move from that pose to the new clip's first frame, and
+   * the clip starts when they get there (`began` is that moment).
+   * [gdp CCAnimatedSprite::tweenToAnimation :30779-30823 (+512, action tag 1)]
+   */
+  tweenFrom: number;
+  tweenAt: number;
 }
+
+/**
+ * How long a beast on screen takes to move its limbs to a new clip's first
+ * frame: 0.05 s for every object and clip.
+ * [gdp AnimatedGameObject::getTweenTime :307504-307507 (0x3D4CCCCD)]
+ */
+export const SKELETON_TWEEN = 0.05;
 
 /**
  * Starts an object on its first clip, part-way through by one roll, as the
@@ -905,19 +931,72 @@ export function startSkeleton(plan: SkeletonPlan, clock: SkeletonClock, seconds:
   const clip = plan.clips[0];
   clock.clip = 0;
   clock.began = seconds - hash01(seed, clock.rolls++) * clip.frames * clip.interval;
+  clock.tweenFrom = -1;
 }
 
 /**
- * Starts a named clip from its first frame, as runAnimationForced does when
- * an Animate trigger reaches a beast. Returns false when the plan has no
- * such clip. [gdp AnimatedGameObject::playAnimation :307645-307681 →
- *  CCAnimatedSprite::runAnimationForced]
+ * Starts the clip an Animate trigger left it on over from its first frame,
+ * as a beast does coming back on screen; a tween it left during is dropped.
+ * [gdp AnimatedGameObject::updateObjectAnimation :307163-307176]
  */
-export function switchSkeleton(plan: SkeletonPlan, clock: SkeletonClock, clipName: string, seconds: number): boolean {
+export function replaySkeleton(clock: SkeletonClock, seconds: number): void {
+  clock.began = seconds;
+  clock.tweenFrom = -1;
+}
+
+/**
+ * True when the clock has gone back to before the object's clip (or the
+ * tween to it) began: a restart.
+ */
+export function skeletonRewound(clock: SkeletonClock, seconds: number): boolean {
+  return seconds < (clock.tweenFrom >= 0 ? clock.tweenAt : clock.began);
+}
+
+/**
+ * How far through its tween to a new clip an object is at `seconds`, 0 to 1;
+ * -1 when it is not in one.
+ */
+export function skeletonTween(clock: SkeletonClock, seconds: number): number {
+  if (clock.tweenFrom < 0 || seconds >= clock.tweenAt + SKELETON_TWEEN || seconds < clock.tweenAt) return -1;
+  return (seconds - clock.tweenAt) / SKELETON_TWEEN;
+}
+
+/**
+ * Switches to a named clip when an Animate trigger reaches a beast. Returns
+ * false when the plan has no such clip.
+ *
+ * One that is not on screen (`active` false) starts the clip at once from
+ * its first frame. One that is on screen stops where it is, moves its limbs
+ * to the clip's first frame over SKELETON_TWEEN seconds from the pose it was
+ * showing (`showing`, a plan frame), and starts the clip then; asked for the
+ * clip it is already tweening to, it carries on.
+ * [gdp AnimatedGameObject::playAnimation :307663-307676 (+657: tween, else
+ *  runAnimationForced); getTweenTime :307504-307507; CCAnimatedSprite::
+ *  tweenToAnimation :30779-30823 (same name and action 1 pending: nothing;
+ *  stopAnimations; tweenToFrame; Delay + tweenToAnimationFinished
+ *  :30678-30690, which runs the clip and clears the name)]
+ */
+export function switchSkeleton(
+  plan: SkeletonPlan,
+  clock: SkeletonClock,
+  clipName: string,
+  seconds: number,
+  active = false,
+  showing = -1,
+): boolean {
   const at = plan.clips.findIndex((c) => c.name === clipName);
   if (at < 0) return false;
+  if (!active || showing < 0) {
+    clock.clip = at;
+    clock.began = seconds;
+    clock.tweenFrom = -1;
+    return true;
+  }
+  if (skeletonTween(clock, seconds) >= 0 && clock.clip === at) return true;
   clock.clip = at;
-  clock.began = seconds;
+  clock.tweenFrom = showing;
+  clock.tweenAt = seconds;
+  clock.began = seconds + SKELETON_TWEEN;
   return true;
 }
 
@@ -927,6 +1006,12 @@ export function switchSkeleton(plan: SkeletonPlan, clock: SkeletonClock, clipNam
  * last frame.
  */
 export function skeletonFrame(plan: SkeletonPlan, clock: SkeletonClock, seconds: number, seed: number): number {
+  // Tweening to a clip: nothing plays until the limbs are at its first frame.
+  // [gdp CCAnimatedSprite::tweenToAnimation :30790 (stopAnimations)]
+  if (clock.tweenFrom >= 0) {
+    if (seconds < clock.tweenAt + SKELETON_TWEEN) return plan.clips[clock.clip].start;
+    clock.tweenFrom = -1;
+  }
   for (let guard = 0; guard < 64; guard++) {
     const clip = plan.clips[clock.clip];
     const k = Math.floor((seconds - clock.began) / clip.interval);
@@ -971,11 +1056,102 @@ const ENTITY_DETAIL_CHILD: ReadonlyMap<number, { limb: number; tex: string }> = 
   [918, { limb: 1, tex: "GJBeast01_03_001.png" }],
 ]);
 
+/**
+ * The glow sprites a beast carries under its limbs: which limb each one
+ * follows (the index in the texture list) and the frame it is made with.
+ * They sit in a container of their own at z -1 on the animated sprite, so
+ * under every limb, in the order made; each copies its limb's position, turn,
+ * scale and flip, but not whether it is shown. 918 has one for every limb
+ * (limb 1's its own frame, the rest GJBeast01_02's); 1327, 1328 and 2012 have
+ * theirs only when there is more than one limb. 918's limbs are not told to
+ * pass their scale on (+517 stays clear), so its glows keep the scale they
+ * were made with; its limbs stay within 0.2% of full size in every frame,
+ * so the limb's own scale is drawn here.
+ * [gdp CCSpritePlus::setScaleX :61479, setScaleY :61514, setScale :61549;
+ *  AnimatedGameObject::setupChildSprites :306899, :306952, :307018]
+ * [gdp AnimatedGameObject::setupChildSprites :306876-307090 (918 :307043-307061,
+ *  1327 :306881-306889, 1328 :306920-306929, 1584 :307001-307035, 2012
+ *  :306936-306969); CCSpritePlus::addFollower, setPosition :61236ff]
+ */
+const ENTITY_GLOW_LIMBS: ReadonlyMap<number, { limbs: ReadonlyMap<number, string>; rest: string | null; needsTwo: boolean }> = new Map([
+  [918, { limbs: new Map([[1, "GJBeast01_01_glow_001.png"]]), rest: "GJBeast01_02_glow_001.png", needsTwo: false }],
+  [1327, { limbs: new Map([[1, "GJBeast02_01_glow_001.png"]]), rest: null, needsTwo: true }],
+  [1328, { limbs: new Map([[1, "GJBeast03_01_glow_001.png"]]), rest: null, needsTwo: true }],
+  [
+    1584,
+    {
+      limbs: new Map([
+        [1, "GJBeast04_04_glow_001.png"],
+        [2, "GJBeast04_02_glow_001.png"],
+        [3, "GJBeast04_01_glow_001.png"],
+      ]),
+      rest: null,
+      needsTwo: false,
+    },
+  ],
+  [2012, { limbs: new Map([[0, "GJBeast05_02_glow_001.png"]]), rest: null, needsTwo: true }],
+]);
+/**
+ * The limbs that tell the object when their frame changes, whose glow then
+ * takes the new frame's own glow: limb 1 of 1584 and limb 0 of 2012.
+ * [gdp AnimatedGameObject::displayFrameChanged :303416-303446; the delegate
+ *  set at :307034-307035 and :306969]
+ */
+const ENTITY_GLOW_TRACKS: ReadonlyMap<number, number> = new Map([
+  [1584, 1],
+  [2012, 0],
+]);
+
+/** The glow frame for a limb's frame: every "_001.png" made "_glow_001.png". [displayFrameChanged :303431-303445] */
+export function glowFrameName(frame: string): string {
+  return frame.replaceAll("_001.png", "_glow_001.png");
+}
+
+/** One glow sprite of a beast. */
+export interface EntityGlow {
+  /** Part tag of the limb it follows. */
+  tag: number;
+  /** The frame it is made with. */
+  tex: string;
+  /** Whether it takes the glow of each frame its limb changes to. */
+  tracks: boolean;
+}
+
 export interface EntityColours {
   /** Part tags of the limbs that take the detail colour. */
   detailTags: ReadonlySet<number>;
   /** An extra detail-coloured sprite drawn on a limb, centred on it, just above it. */
   child: { tag: number; tex: string } | null;
+  /** The glow sprites under the limbs, in the order they draw. */
+  glows: readonly EntityGlow[];
+}
+
+/**
+ * A glow's frames for its limb's: the limb's own place each frame with the
+ * glow's art. Where the limb is not shown the glow stays as it last was, as
+ * a follower copies everything but that; a tracking glow whose limb changes
+ * to a frame with no glow art keeps the one it had. `has` says whether the
+ * atlas holds a frame.
+ * [gdp CCSpritePlus followers :61236ff; AnimatedGameObject::
+ *  displayFrameChanged :303431-303445]
+ */
+export function glowFrames(limb: readonly (AnimPart | null)[], glow: EntityGlow, has: (frame: string) => boolean): (AnimPart | null)[] {
+  let tex = glow.tex;
+  let held: AnimPart | null = null;
+  const out = limb.map((f) => {
+    if (f) {
+      if (glow.tracks) {
+        const want = glowFrameName(f.tex);
+        if (want !== f.tex && has(want)) tex = want;
+      }
+      held = { ...f, tex };
+    }
+    return held;
+  });
+  // Before the limb first shows, the glow is where the limb starts.
+  const first = out.find((f) => f !== null) ?? null;
+  for (let k = 0; k < out.length && out[k] === null; k++) out[k] = first;
+  return out;
 }
 
 export function entityColours(objectId: number, entity: AnimEntity): EntityColours {
@@ -987,5 +1163,15 @@ export function entityColours(objectId: number, entity: AnimEntity): EntityColou
   }
   const extra = ENTITY_DETAIL_CHILD.get(objectId);
   const tag = extra ? tagOf(extra.limb) : null;
-  return { detailTags, child: extra && tag !== null ? { tag, tex: extra.tex } : null };
+  const glows: EntityGlow[] = [];
+  const table = ENTITY_GLOW_LIMBS.get(objectId);
+  if (table && (!table.needsTwo || entity.textures.length > 1)) {
+    const tracked = ENTITY_GLOW_TRACKS.get(objectId);
+    for (let limb = 0; limb < entity.textures.length; limb++) {
+      const tex = table.limbs.get(limb) ?? table.rest;
+      const limbTag = tagOf(limb);
+      if (tex !== null && limbTag !== null) glows.push({ tag: limbTag, tex, tracks: tracked === limb });
+    }
+  }
+  return { detailTags, child: extra && tag !== null ? { tag, tex: extra.tex } : null, glows };
 }

@@ -110,6 +110,15 @@ interface Band {
   head: Point;
   /** +365: the player is turned around, and the band is laid right to left. */
   reversed: boolean;
+  /** Gameplay was rotated when it was laid; a turn leaves it behind. */
+  rotated: boolean;
+  /**
+   * The music-pulse width a copy was made with, which it keeps; -1 on the
+   * live band, which takes the frame's. [gdp HardStreak::createDuplicate
+   *  :389810 (+360 copied); PlayerObject::update :161151-161153 (written on
+   *  the player's own band only)]
+   */
+  pulse: number;
   /** When it began to fade, or -1 while it is not fading. */
   fadeFrom: number;
   fadeTime: number;
@@ -126,6 +135,13 @@ export interface StreakPlayer {
   /** The wave, alive and shown: the band is laid. */
   laying: boolean;
   reversed: boolean;
+  /** Gameplay is rotated for this player (+1971). */
+  rotated?: boolean;
+  /**
+   * Counts the times leaving dual cut this player's band (PlayerState.
+   * streakCut). Left out, nothing is cut.
+   */
+  cut?: number;
 }
 
 /** The four corners updateStroke hands drawPolygon, in its order: v65, v66, v67, v68. */
@@ -235,6 +251,10 @@ export class HardStreak {
   private dirY = 0;
   private hasDir = false;
   private wasLaying = false;
+  /** The width multiplier the last build drew the live band with. */
+  private lastPulse = bandPulse(0);
+  /** The player's dual-exit count as last seen. */
+  private lastCut = 0;
   data = new Float32Array(64 * INSTANCE_FLOATS);
   private bytes = new Uint8Array(this.data.buffer);
   private count = 0;
@@ -263,6 +283,32 @@ export class HardStreak {
   track(p: StreakPlayer, seconds: number, view: { x0: number; x1: number }, scale: number, additive: boolean, colour: Rgb): void {
     this.dropFaded(seconds);
     const live = this.live;
+    if (p.cut !== undefined && p.cut !== this.lastCut) {
+      this.lastCut = p.cut;
+      // Leaving dual as a wave, when the other player took the portal: a
+      // copy of the band as it stood fades where it was, and the band starts
+      // again where the player now is if it is still a wave. If it is not,
+      // the band is left to fade as any other does.
+      // [gdp GJBaseGameLayer::toggleDualMode :462665-462666
+      //  (createFadeOutDartStreak before copyAttributes), :462697-462701
+      //  (resetStreak, placeStreakPoint); PlayerObject::
+      //  createFadeOutDartStreak :143430-143443; HardStreak::createDuplicate
+      //  :389805-389836]
+      if (live && live.fadeFrom < 0) {
+        this.copies.push({
+          ...live,
+          points: live.points.map((q) => ({ x: q.x, y: q.y })),
+          head: { x: live.head.x, y: live.head.y },
+          fadeFrom: seconds,
+          fadeTime: COPY_FADE_OUT,
+          pulse: this.lastPulse,
+        });
+        if (p.laying) {
+          this.start(p, scale, additive, colour);
+          return;
+        }
+      }
+    }
     if (!p.laying) {
       // Stopped: the band stays where it is and fades, then goes.
       // [deactivateStreak → fadeOutStreak2 → stopStroke]
@@ -286,12 +332,16 @@ export class HardStreak {
       this.start(p, scale, additive, colour);
       return;
     }
-    if (p.reversed !== live.reversed) {
-      // Turning round leaves the band behind, fading, and starts another.
-      // [doReversePlayer :148330-148340]
+    if (p.reversed !== live.reversed || (p.rotated === true) !== live.rotated) {
+      // Turning round, or gameplay turning a quarter, leaves the band
+      // behind, fading at the width it had, and starts another. Both at once
+      // leave one. [doReversePlayer :148330-148340; rotateGameplay
+      //  :152493-152503 (only when +1970 did not change); createDuplicate
+      //  :389810 (+360)]
       live.head = { x: p.x, y: p.y };
       live.fadeFrom = seconds;
       live.fadeTime = COPY_FADE_OUT;
+      live.pulse = this.lastPulse;
       this.copies.push(live);
       this.start(p, scale, additive, colour);
       return;
@@ -328,6 +378,8 @@ export class HardStreak {
       points: [{ x: p.x, y: p.y }],
       head: { x: p.x, y: p.y },
       reversed: p.reversed,
+      rotated: p.rotated === true,
+      pulse: -1,
       fadeFrom: -1,
       fadeTime: 0,
       scale,
@@ -358,8 +410,10 @@ export class HardStreak {
     this.count = 0;
     const live = this.live;
     const k = bandPulse(pulse);
-    if (live) this.buildBand(quad, live, seconds, k, head && live.fadeFrom < 0 ? head : live.head);
-    for (const copy of this.copies) this.buildBand(quad, copy, seconds, k, copy.head);
+    this.lastPulse = k;
+    if (live) this.buildBand(quad, live, seconds, live.pulse >= 0 ? live.pulse : k, head && live.fadeFrom < 0 ? head : live.head);
+    // A copy holds the width it was made with. [createDuplicate :389810]
+    for (const copy of this.copies) this.buildBand(quad, copy, seconds, copy.pulse >= 0 ? copy.pulse : k, copy.head);
     return this.count;
   }
 

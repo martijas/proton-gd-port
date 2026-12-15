@@ -25,7 +25,7 @@ import { modesOf } from "../physics/levelModes";
 import { TICK_RATE, type PlayerInput, type Sim, type SimSnapshot } from "../physics/types";
 import { loadEffectArt } from "../render/effects";
 import { Scene } from "../render/scene";
-import { loadLevelFont } from "../render/text";
+import { levelFontLoader } from "../render/text";
 import { MacroPlayer, parseMacro, type Macro, type MacroInput } from "./macro";
 import { PLAYER_SCREEN_FRACTION, Renderer2D } from "./render2d";
 import { bindSpeedSlider } from "./speed";
@@ -68,6 +68,7 @@ input.attach(glCanvas);
 
 let objectData: ObjectData | null = null;
 let atlas: AtlasSet | null = null;
+let fontFor: ReturnType<typeof levelFontLoader> | null = null;
 let audio: GameAudio | null = null;
 
 let levelId = 0;
@@ -165,6 +166,9 @@ async function loadLevelById(id: number): Promise<void> {
     level = got.level;
     levelName = got.name;
     if (scene && atlas && objectData) {
+      // The level's own face, before its text is baked.
+      // [gdp PlayLayer::prepareCreateObjectsFromSetup :102082-102083]
+      if (fontFor) scene.setFont(await fontFor(got.level.header.font));
       await scene.setLevel(got.level, objectData.render, atlas, null);
     }
     if (audio) {
@@ -207,6 +211,8 @@ async function start(): Promise<void> {
       setMsg(`That run ${next.state.dead ? "dies" : "finishes"} before tick ${from}. Pick an earlier tick.`, "bad");
       return;
     }
+    // A checkpoint flag the saved run went past is behind the start already.
+    next.takePlatformerCheckpoint();
     recording = source.inputs.filter((e) => e.frame < from).map((e) => ({ ...e }));
     for (const e of [...recording].sort((a, b) => a.frame - b.frame)) {
       if (e.player2) continue;
@@ -258,6 +264,20 @@ function addCheckpoint(): void {
   setMsg(`Checkpoint at ${(sim.progress() * 100).toFixed(1)}%.`);
 }
 
+/**
+ * A platformer's own checkpoint (object 2063) just touched becomes one of
+ * the page's checkpoints, so a death comes back to it as it does in the game.
+ * It is kept as the run stood at that step, not where the game would put the
+ * player back, so the recording up to it still plays straight through and
+ * the run saves as one go. [the game's half: Game.update, sim
+ * markPlatformerCheckpoint]
+ */
+function levelCheckpoint(): void {
+  if (!sim || !sim.takePlatformerCheckpoint() || sim.state.dead) return;
+  checkpoints.push({ snap: sim.snapshot(), inputs: recording.length, held: { ...held }, percent: sim.progress() * 100 });
+  setMsg("Checkpoint reached.");
+}
+
 function removeCheckpoint(): void {
   if (checkpoints.length <= 1) return;
   checkpoints.pop();
@@ -304,10 +324,13 @@ function record(frame: number, p: PlayerInput): void {
 
 function tick(): void {
   if (!sim || paused || diedAt !== null || finished) return;
-  const p = input.input(1);
+  // The recording keeps where the button stands and its taps, so the step
+  // works from those alone and plays back as it was played.
+  const p: PlayerInput = { ...input.input(1), buttons: undefined };
   input.input(2);
   record(sim.tick, p);
   sim.step(p, p);
+  levelCheckpoint();
   scene?.tick(sim);
   renderer.recordPosition(sim.state);
   const s = sim.state;
@@ -422,7 +445,8 @@ function unlockSound(): void {
       await scene.loadSheets(atlas);
       scene.useScenery(await Scenery.load());
       await scene.loadPlayer();
-      scene.setFont(await loadLevelFont(scene.gl.gl, "bigFont", SHEET_FONT));
+      fontFor = levelFontLoader(scene.gl.gl, SHEET_FONT);
+      scene.setFont(await fontFor(0));
       scene.setEffects(await loadEffectArt(scene.gl.gl, SHEET_UI));
     }
   } catch (e) {

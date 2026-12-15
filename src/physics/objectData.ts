@@ -268,7 +268,7 @@ export const SOLID_IDS: readonly number[] = [
   96, 116, 117, 118, 119, 121, 122, 146, 147, 160, 161, 162, 163, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
   176, 192, 194, 195, 196, 197, 204, 206, 207, 208, 209, 210, 212, 213, 215, 219, 220, 247, 248, 249, 250, 252, 253, 254,
   255, 256, 257, 258, 260, 261, 263, 264, 265, 267, 268, 269, 270, 271, 272, 274, 275, 328, 329, 369, 370, 661, 662, 663, 664, 1154, 1155, 1156, 1157, 1202, 1203, 1204, 1208, 1209, 1210, 1220, 1221, 1222, 1226,
-  1227, 1340, 1343, 1561, 1562, 1563, 1564, 1565, 1566, 1567, 1568, 1569, 1903, 1904, 1905, 1910,
+  1227, 1340, 1343, 1561, 1562, 1563, 1564, 1565, 1566, 1567, 1568, 1569, 1903, 1904, 1905, 1910, 1911,
   // slope-corner solids (OpenGD _pSolids)
   296, 297, 374,
 ];
@@ -293,6 +293,8 @@ export const SOLID_SIZES: ReadonlyMap<number, RectSize> = new Map<number, RectSi
   [1910, { w: 15, h: 15 }],
   [196, { w: 15, h: 8 }],
   [204, { w: 15, h: 8 }],
+  // [gdp GameObject::setupSpriteSize :174857-174860]
+  [1911, { w: 15, h: 8 }],
   [1202, { w: 30, h: 3 }],
   [1220, { w: 30, h: 6 }],
   [1340, { w: 27, h: 2 }],
@@ -360,8 +362,9 @@ export const HAZARD_RECTS: ReadonlyMap<number, RectWithOffset> = (() => {
   set([244, 1721], 6, 6.8, 5, 0); // wavy pit left edge: bottom-left (+2,−3.4) → centre +5
   // 2.2 damage square: a full block that kills [P]
   set([3610], 30, 30);
-  // 919 black sludge: 30×10 sprite [S]; the goo is a thin strip in the sprite's lower half.
-  set([919], 25, 5);
+  // 919 black sludge: the game sizes it 25 x 6, with no box scale.
+  // [gdp GameObject::setupSpriteSize :175551-175555]
+  set([919], 25, 6);
   return m;
 })();
 

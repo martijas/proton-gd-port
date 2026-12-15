@@ -64,7 +64,22 @@ export interface SfxEditRecord {
   groupVoices: number[];
 }
 
-export type AudioRecord = SongRecord | SongEditRecord | SfxRecord | SfxEditRecord;
+/**
+ * A Stop, Pause or Resume trigger reached an SFX trigger: every sound that
+ * trigger had started is cut off, and it starts its list again.
+ * [gdp GJBaseGameLayer::stopSFXTrigger :446779-446817]
+ */
+export interface SfxStopRecord {
+  kind: "sfxStop";
+  seq: number;
+  at: number;
+  /** The SFX trigger's settings. */
+  p: AudioTriggerParams;
+  /** The voices it cut. */
+  voices: number[];
+}
+
+export type AudioRecord = SongRecord | SongEditRecord | SfxRecord | SfxEditRecord | SfxStopRecord;
 
 /** One music channel, as the game's SongChannelState keeps it. */
 export interface SongChannel {
@@ -230,11 +245,35 @@ export class AudioScript {
     return last;
   }
 
-  /** Voices the SFX triggers in a group have started. [the +1376 map, activateSFXTrigger :447212-447217] */
+  /**
+   * Voices the SFX triggers in a group have started, less those a Stop
+   * trigger has taken off their trigger's list.
+   * [the +1376 map, activateSFXTrigger :447212-447217; emptied by
+   *  stopSFXTrigger :446813-446814]
+   */
   voicesOfTriggerGroup(group: number): number[] {
     const members = new Set(this.triggerGroups.get(group) ?? []);
     const out: number[] = [];
-    for (const r of this.log) if (r.kind === "sfx" && r.voice !== null && members.has(r.p.object)) out.push(r.voice);
+    const taken = new Set<number>();
+    for (const r of this.log) {
+      if (r.kind === "sfx" && r.voice !== null && members.has(r.p.object)) out.push(r.voice);
+      else if (r.kind === "sfxStop") for (const v of r.voices) taken.add(v);
+    }
+    return taken.size > 0 ? out.filter((v) => !taken.has(v)) : out;
+  }
+
+  /**
+   * The voices one SFX trigger has started and no Stop trigger has taken
+   * yet: its list, which a stop cuts and empties.
+   * [gdp activateSFXTrigger :447212-447217; stopSFXTrigger :446792-446814]
+   */
+  voicesOfTrigger(object: number): number[] {
+    let out: number[] = [];
+    for (const r of this.log) {
+      if (r.p.object !== object) continue;
+      if (r.kind === "sfx" && r.voice !== null) out.push(r.voice);
+      else if (r.kind === "sfxStop") out = [];
+    }
     return out;
   }
 
@@ -304,6 +343,9 @@ export class AudioScript {
     for (const e of this.log) {
       if (e.at > t) break;
       if (e.kind === "sfx" && e.replaced === voice) cutAt = Math.min(cutAt, e.at);
+      // A Stop trigger on its SFX trigger: stopped at once, no fade.
+      // [gdp stopSFXTrigger :446802 → FMODAudioEngine::stopChannel :72072-72074]
+      if (e.kind === "sfxStop" && e.voices.includes(voice)) cutAt = Math.min(cutAt, e.at);
       if (e.kind !== "sfxEdit") continue;
       const own = e.voices.includes(voice) || e.unique === voice;
       const group = p.sfxGroup > 0 && e.p.sfxGroup === p.sfxGroup;

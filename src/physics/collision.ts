@@ -5,6 +5,7 @@
 // nothing.
 
 import type { Level, LevelObject } from "../level/types";
+import { clampGroupId } from "../level/decode";
 import type { ObjectDef, ObjectTable, OrbType, PadType } from "./types";
 import {
   HEAD_SNAP_PUSH_VELOCITY,
@@ -81,8 +82,9 @@ export const F_BREAKABLE = 2;
  */
 export const F_MULTI = 4;
 /**
- * One player's touch spends the object for both, as triggerActivated marks it.
- * Only a speed portal sets this so far.
+ * A speed portal's trigger record is one for both players (key 284) instead
+ * of one per player. Only a speed portal sets this.
+ * [gdp GJBaseGameLayer::playerTouchedTrigger :456793-456796]
  */
 export const F_SHARED = 8;
 export const F_UPHILL = 16;
@@ -163,6 +165,32 @@ export const F_HAZARD_SLOPE = 131072;
  */
 export const F_NON_STICK = 262144;
 export const F_EXTRA_STICKY = 524288;
+/**
+ * Key 193 (+1110), Grip Slope: a platformer player does not slide down it,
+ * however steep. Key 137 (+1109), Ice Block: read here for a slope of 40° or
+ * more, which then has no jump.
+ * [gdp objectFromVector, gd-ida-decomp.cpp:184171-184178; read by
+ *  PlayerObject::performSlideCheck :142642 and updateJump :155444]
+ */
+export const F_GRIP_SLOPE = 1048576;
+export const F_ICE = 2097152;
+/**
+ * Key 136 (+1107): a block or slope that does not take a platformer player
+ * along as it moves. Key 356 (+1111), Scale Stick: one whose rescale takes
+ * the player along too.
+ * [gdp objectFromVector, gd-ida-decomp.cpp:184147-184150, 184167-184170;
+ *  read by PlayerObject::postCollision :158859, :158868]
+ */
+export const F_NO_CARRY = 4194304;
+export const F_SCALE_STICK = 8388608;
+/**
+ * A speed portal that is not multi-activate (a classic level without key 99,
+ * a platformer with key 444): once any touch has marked it used (ST_SPENT),
+ * the collision pass skips it for both players.
+ * [gdp GJBaseGameLayer::collisionCheckObjects :463439;
+ *  EnhancedGameObject::hasBeenActivatedByPlayer :165257-165270]
+ */
+export const F_SINGLE = 16777216;
 const HAZARD_SLOPE_IDS = new Set([363, 364, 366, 367, 1717, 1718, 1723, 1724]);
 
 /**
@@ -329,6 +357,16 @@ export const ST_ACT_P2 = 2;
 export const ST_TOUCH_P1 = 4;
 export const ST_TOUCH_P2 = 8;
 export const ST_DESTROYED = 16;
+/**
+ * A speed portal's "used" flags (+1256 and +1257, always set together): any
+ * touch without key 87 sets them, fired or not. A checkpoint does not keep
+ * them for a speed portal, which is not on the game's list of objects whose
+ * flags it saves; the trigger record (ST_ACT_P1/P2) it does keep.
+ * [gdp EffectGameObject::triggerActivated :298093-298099 →
+ *  EnhancedGameObject::triggerActivated :164128-164132;
+ *  EnhancedGameObject::canAllowMultiActivate :163950-164022]
+ */
+export const ST_SPENT = 32;
 
 export class ObjectSet {
   readonly n: number;
@@ -548,17 +586,22 @@ export class ObjectSet {
       if ((parseInt(o.props[496] ?? "0", 10) || 0) !== 0) flags |= F_NO_BOOST_Y;
       if ((parseInt(o.props[289] ?? "0", 10) || 0) !== 0) flags |= F_NON_STICK;
       if ((parseInt(o.props[495] ?? "0", 10) || 0) !== 0) flags |= F_EXTRA_STICKY;
+      if ((parseInt(o.props[136] ?? "0", 10) || 0) !== 0) flags |= F_NO_CARRY;
+      if ((parseInt(o.props[356] ?? "0", 10) || 0) !== 0) flags |= F_SCALE_STICK;
+      if ((parseInt(o.props[193] ?? "0", 10) || 0) !== 0) flags |= F_GRIP_SLOPE;
+      if ((parseInt(o.props[137] ?? "0", 10) || 0) !== 0) flags |= F_ICE;
       if (o.props[117] === "1") flags |= F_REVERSE;
       if (o.flipY) flags |= F_FLIP_Y;
       if (def.portal?.type === "speed") {
         // A speed portal is a Modifier (type 20) and fires through the trigger
         // path. Whichever player touches it, the speed goes to both. Key 87,
         // the multi-trigger box, makes it fire again on each player's fresh
-        // entry. Otherwise triggerActivated marks it used for both players, so
-        // in a classic level one player spends it for both; where
-        // canMultiActivate says yes (a platformer without key 444, a classic
-        // level with key 99) the loop ignores those marks and the trigger's own
-        // record, one per player unless key 284 shares it, decides instead.
+        // entry. Otherwise two gates stand in front of it. triggerActivated
+        // marks it used for both players, and where canMultiActivate says no
+        // (F_SINGLE: a classic level without key 99, a platformer with key
+        // 444) the loop then skips it for both. And the trigger's own record,
+        // one per player unless key 284 shares it (F_SHARED), lets it fire
+        // once.
         // [gdp collisionCheckObjects case 0x14 :463671-463674, loop skip :463439;
         //  playerTouchedTrigger :456781-456825; EffectGameObject::triggerActivated
         //  :298093-298099 → EnhancedGameObject::triggerActivated :164128-164132;
@@ -566,7 +609,10 @@ export class ObjectSet {
         //  284 at :298685-298692]
         const multiActivate = platformer ? o.props[444] !== "1" : o.props[99] === "1";
         if (o.props[87] === "1") flags |= F_MULTI;
-        else if (!multiActivate || o.props[284] === "1") flags |= F_SHARED;
+        else {
+          if (!multiActivate) flags |= F_SINGLE;
+          if (o.props[284] === "1") flags |= F_SHARED;
+        }
       } else if (kind === K_ORB || kind === K_PAD || kind === K_PORTAL) {
         // canMultiActivate: in a platformer every orb, pad and portal fires
         // again on each entry unless key 444 asks for once; elsewhere only key
@@ -700,12 +746,8 @@ export class ObjectSet {
 
       // World AABB.
       if (this.shape[i] === S_OBB) {
-        const ex = Math.abs(this.hw[i] * this.cosR[i]) + Math.abs(this.hh[i] * this.sinR[i]);
-        const ey = Math.abs(this.hw[i] * this.sinR[i]) + Math.abs(this.hh[i] * this.cosR[i]);
-        this.x0[i] = this.cx[i] - ex;
-        this.x1[i] = this.cx[i] + ex;
-        this.y0[i] = this.cy[i] - ey;
-        this.y1[i] = this.cy[i] + ey;
+        // [gdp GameObject::getOuterObjectRect :170928-170934]
+        orientedBoundingRect(this, i);
       } else {
         this.x0[i] = this.cx[i] - this.hw[i];
         this.x1[i] = this.cx[i] + this.hw[i];
@@ -717,7 +759,7 @@ export class ObjectSet {
       switch (kind) {
         case K_ORB:
           this.param[i] = ORB_CODE[def.orb ?? "yellow"];
-          this.param2[i] = Number(o.props[51] ?? 0); // toggle / teleport target group
+          this.param2[i] = clampGroupId(Number(o.props[51] ?? 0)); // toggle / teleport target group [gdp setTargetID :308721-308731]
           if (def.orb === "dash" || def.orb === "dashGravity") {
             // atof and atoi, as customObjectSetup reads them. [:303016-303046]
             this.dashSpeed[i] = parseFloat(o.props[586] ?? "0") || 0;
@@ -743,7 +785,7 @@ export class ObjectSet {
             const off = Number(o.props[54]);
             this.param2[i] = Number.isFinite(off) ? off : 0;
           } else if (this.param[i] === P_TP_TARGET_ENTRY) {
-            this.param2[i] = Number(o.props[51] ?? 0);
+            this.param2[i] = clampGroupId(Number(o.props[51] ?? 0));
           }
           break;
         case K_SPECIAL:
@@ -1117,10 +1159,18 @@ export function collideSolid(
   // A moving object: its last move, toward the feet or away from them. One
   // coming toward the feet widens the threshold by its speed and is recorded
   // as the platform's speed (+1328), world-signed. Moving at more than 5, it
-  // is met even by a player moving away from it. The scale trigger's share of
-  // the move (getScalePosDelta) is not taken out.
-  // [gdp collidedWithObjectInternal, gd-ida-decomp.cpp:151538-151627]
-  const move = p.world.objectRise?.(i, p.axesSwapped) ?? 0;
+  // is met even by a player moving away from it. A rescale this step counts
+  // too: the edge on the player's side of the object's centre moved by
+  // getScalePosDelta more than the centre did, outward when it grew. An
+  // object whose centre stood still has no move at all, whatever its scale.
+  // [gdp collidedWithObjectInternal, gd-ida-decomp.cpp:151538-151627; the
+  //  delta :151557-151573, the unmoved test on the plain positions :151574]
+  let move = p.world.objectRise?.(i, p.axesSwapped) ?? 0;
+  const grown = p.world.objectScaleRise?.(i, p.axesSwapped) ?? 0;
+  if (grown !== 0) {
+    if (move === 0 && (p.world.objectRise?.(i, !p.axesSwapped) ?? 0) === 0) move = 0;
+    else move = Math.fround(p.y) >= Math.fround(o.cy[i]) ? Math.fround(move + grown) : Math.fround(move - grown);
+  }
   let platformVel = 0;
   let toFeet = false;
   let awayFromFeet = false;
@@ -1187,6 +1237,9 @@ export function collideSolid(
       // The squeeze contact: a floor, or a ceiling when canSnap is set because
       // the player crossed a thin block in one step.
       recordSqueezeContact(p, objAboveFeet, breakable || passable, g * objTop, g * objBot, pivotX, pivotY, i);
+      // Any contact but a plain landing ends a platformer's jump squash.
+      // [gdp collidedWithObjectInternal :151960-151983, :152155-152167]
+      if (objAboveFeet && plat) p.exitPlatformerAnimateJump();
       // A floor contact names the ground object and its speed; a flying player
       // that crossed a block coming up takes the platform's speed.
       // [:151964-151971, 151987-151993, 152175-152180, 152201-152206]
@@ -1272,6 +1325,8 @@ export function collideSolid(
           // top as a floor. An F block's flip below clears it again.
           // [flipGravity, gd-ida-decomp.cpp:151146-151147]
           recordSqueezeContact(p, objAboveFeet, breakable || passable, g * objTop, g * objBot, pivotX, pivotY, i);
+          // [:152166-152167, :151982-151983]
+          if (objAboveFeet && plat) p.exitPlatformerAnimateJump();
           // [:152155-152206, as for a landing]
           if (!objAboveFeet) landedOn(p, o, i, platformVel);
           else if (p.isFlying && toFeet) p.setYVelocity(p.platformYVel);
@@ -1327,14 +1382,28 @@ export function collideSolid(
     else if (i === p.wallRightObj) putRight = p.axesSwapped;
     // The block's face the player is put against is a wall for the squeeze
     // test, recorded before the move. [gd-ida-decomp.cpp:152315, 152337]
+    // The speed into the wall ends, unless that direction is held and the
+    // wall's face is itself going that way this step: its move across the
+    // player's path, with a rescale's share (getScalePosDelta) added for a
+    // wall going left and taken off for one going right.
+    // [gd-ida-decomp.cpp:151489-151501 (the held direction, v179/v180),
+    //  152244-152264 (v78, v79), 152320-152321, 152342-152343]
+    const slide = p.world.objectRise?.(i, !p.axesSwapped) ?? 0;
+    const slideGrown = p.world.objectScaleRise?.(i, !p.axesSwapped) ?? 0;
+    const heldLeft = p.leftHeld && (!p.rightHeld || p.leftPressedLast);
+    const heldRight = p.rightHeld && (!p.leftHeld || !p.leftPressedLast);
     if (!putRight) {
       recordWallContact(p, false, x0, pivotX, pivotY, i);
       p.setX(x0 - half);
-      if (p.xVel > 0) p.xVel = 0;
+      if (p.xVel > 0 && !(heldRight && Math.fround(slide - slideGrown) > 0)) p.xVel = 0;
+      // A wall on the side it slides to starts the slide jumps again.
+      // [gd-ida-decomp.cpp:152333, 152355-152358]
+      if (p.slideRight) p.slideJumps = 0;
     } else {
       recordWallContact(p, true, x1, pivotX, pivotY, i);
       p.setX(x1 + half);
-      if (p.xVel < 0) p.xVel = 0;
+      if (p.xVel < 0 && !(heldLeft && Math.fround(slide + slideGrown) < 0)) p.xVel = 0;
+      if (p.slideLeft) p.slideJumps = 0;
     }
     // A wall ends a dash and lets go of the button, unless the orb allows
     // collisions. [gd-ida-decomp.cpp:152324-152331, 152346-152352]
@@ -1699,6 +1768,7 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
 
   // Commit.
   p.slopeIdx = i;
+  p.slopeIce = (flags & F_ICE) !== 0;
   // The slope stood on is also the one last come near, and one of the
   // pass's nearby slopes. [gdp collidedWithSlopeInternal :157750-157756;
   //  2.209 PlayerObject::collidedWithSlopeInternal, +0x678, +0x670, +0x6c8]
@@ -1722,7 +1792,11 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
   p.onSlope = true;
   // m_slopeStartTime: only the first tick of a slope run, so the launch it
   // hands over scales with how long the player actually rode it. [gdp line 215]
-  if (!p.wasOnSlope) p.slopeStartTick = p.clock;
+  if (!p.wasOnSlope) {
+    p.slopeStartTick = p.clock;
+    // +1176, the y velocity it came with. [:157791-157794]
+    p.slopeStartYVel = p.yVel;
+  }
   p.slopeUpsideDown = slopeUpsideDown;
 
   if (!boolI) {
@@ -1741,8 +1815,14 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
       if (g * old > SLOPE_KEEP_RISING_VELOCITY) p.setYVelocity(old);
       if (plat && Math.abs(angle / DEG) > SLOPE_PLATFORMER_ICE_ANGLE && old < -5 && p.xVel > 0) p.xVel /= 2;
       p.updateCollideBottom(p.y - g * radius, pivotX, pivotY, i);
-      // The slope it stands on. [:157837]
+      // The slope it stands on, with its angle and whether it rises to the
+      // right — the other way round while gameplay is turned. One that does,
+      // at a radian or more, counts as three slide jumps taken: none is
+      // left. [:157837-157846]
       p.groundSlope = i;
+      p.groundSlopeAngle = Math.fround(angle);
+      p.groundSlopeUphill = uphill !== p.axesSwapped;
+      if (p.groundSlopeUphill && p.groundSlopeAngle >= 1) p.slideJumps = 3;
       // A slope moving up under it gives its speed as the platform's. Upside
       // down the game reads the move's x, not its y, and neither way looks at
       // rotated gameplay. [:157846-157866]
@@ -1871,6 +1951,49 @@ export function reflectObject(src: ObjectSet, dst: ObjectSet, i: number): void {
  * centre and the bounds, by the same arithmetic. The caller keeps track of
  * which objects qualify.
  */
+/**
+ * The upright box around an oriented object, as the game works it out from
+ * the oriented box's four corners, in the game's own space (its y is 90
+ * above ours) and in single floats. Both far edges start at 0, so a box
+ * wholly left of x = 0 has its right edge at 0 (and one wholly under the
+ * game's y = 0 its top there); and a near edge of exactly 0 counts as not
+ * yet set, so the next corner replaces it whichever side it is on.
+ * [gdp OBB2D::getBoundingRect :49800-49837; the corners c-u-v, c+u-v, c+u+v,
+ *  c-u+v, OBB2D::calculateWithCenter :49586-49608, with the angle the
+ *  object's turn negated, GameObject::updateOrientedBox :170894]
+ */
+export function orientedBoundingRect(o: ObjectSet, i: number): void {
+  const f = Math.fround;
+  const cx = f(o.cx[i]);
+  const cy = f(o.cy[i] + 90);
+  const cos = o.cosR[i];
+  const sin = o.sinR[i];
+  const ux = f(cos * o.hw[i]);
+  const uy = f(-sin * o.hw[i]);
+  const vx = f(sin * o.hh[i]);
+  const vy = f(cos * o.hh[i]);
+  let maxX = 0;
+  let maxY = 0;
+  let minX = 0;
+  let minY = 0;
+  for (let k = 0; k < 4; k++) {
+    const su = k === 1 || k === 2;
+    const sv = k >= 2;
+    const mx = su ? f(cx + ux) : f(cx - ux);
+    const my = su ? f(cy + uy) : f(cy - uy);
+    const px = sv ? f(mx + vx) : f(mx - vx);
+    const py = sv ? f(my + vy) : f(my - vy);
+    if (px > maxX) maxX = px;
+    if (!(px >= minX && minX !== 0)) minX = px;
+    if (py > maxY) maxY = py;
+    if (!(py >= minY && minY !== 0)) minY = py;
+  }
+  o.x0[i] = minX;
+  o.x1[i] = maxX;
+  o.y0[i] = minY - 90;
+  o.y1[i] = maxY - 90;
+}
+
 export function applyGroupMove(base: ObjectSet, live: ObjectSet, i: number, m: Float64Array): void {
   const bx = base.cx[i];
   const by = base.cy[i];
@@ -1900,8 +2023,13 @@ export function applyGroupMove(base: ObjectSet, live: ObjectSet, i: number, m: F
     live.y1[i] = cy + hh;
     return;
   }
-  const cos = oriented ? live.cosR[i] : 1;
-  const sin = oriented ? live.sinR[i] : 0;
+  if (oriented) {
+    // [gdp GameObject::getOuterObjectRect :170928-170934]
+    orientedBoundingRect(live, i);
+    return;
+  }
+  const cos = 1;
+  const sin = 0;
   const ex = Math.abs(hw * cos) + Math.abs(hh * sin);
   const ey = Math.abs(hw * sin) + Math.abs(hh * cos);
   live.x0[i] = cx - ex;
@@ -1986,6 +2114,11 @@ export function applyGroupTransform(
     live.x1[i] = live.cx[i] + hw;
     live.y0[i] = live.cy[i] - hh;
     live.y1[i] = live.cy[i] + hh;
+    return;
+  }
+  if (oriented) {
+    // [gdp GameObject::getOuterObjectRect :170928-170934]
+    orientedBoundingRect(live, i);
     return;
   }
   // cos 0 is exactly 1 and sin ±0 exactly ±0, so an unturned box skips the

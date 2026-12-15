@@ -20,10 +20,12 @@ function withGroups(extra: Placed[], groups: Record<number, number>, header = ma
 
 test("without kA27 only the newest rotate on a group turns it, and the older one loses its share meanwhile", () => {
   // A: 180° over 2 s from the reset, 0.375° a step. B: 90° over 0.5 s, spawned
-  // 0.5 s in (step 121) and live to step 242. With kA27 both turn the group:
-  // 270°. Without it A turns for steps 2-120 and 243-481 only: 358 × 0.375 +
-  // 90 = 224.25°. [gdp GJEffectManager::prepareMoveActions :486170,
-  //  :486272-486289; processRotationActions :439888-439901]
+  // 0.5 s in (step 120, the step the spawn's clock reaches its delay) and live
+  // to step 241. With kA27 both turn the group: 270°. Without it A turns for
+  // steps 2-119 and 242-481 only: 358 × 0.375 + 90 = 224.25°.
+  // [gdp GJEffectManager::prepareMoveActions :486170, :486272-486289;
+  //  processRotationActions :439888-439901; SpawnTriggerAction::step
+  //  :472755-472767]
   const spinAt = (multi: boolean, ticks: number[]) => {
     const { level } = withGroups(
       [
@@ -38,16 +40,17 @@ test("without kA27 only the newest rotate on a group turns it, and the older one
     const sim = simOn(level);
     return ticks.map((k) => {
       stepN(sim, NO_INPUT, k - sim.tick);
-      return Number(sim.triggers.groupSpinOf(2).toFixed(6));
+      // To a thousandth: a rotate's clock is a float. [gdp GroupCommandObject2::step :716517]
+      return Number(sim.triggers.groupSpinOf(2).toFixed(3));
     });
   };
-  assert.deepEqual(spinAt(true, [120, 121, 600]), [44.625, 45, 270]);
-  assert.deepEqual(spinAt(false, [120, 121, 241, 600]), [44.625, 44.625, 134.625, 224.25]);
+  assert.deepEqual(spinAt(true, [119, 120, 121, 600]), [44.25, 44.625, 45.75, 270]);
+  assert.deepEqual(spinAt(false, [119, 120, 121, 240, 600]), [44.25, 44.25, 45, 134.25, 224.25]);
 });
 
 test("without kA27 a 0° rotate holds an older rotate on its group back for one step", () => {
   // As above, with B a 0° rotate: the game still makes it a command, done at
-  // once, so it is the newest on group 2 for step 121 alone and A loses that
+  // once, so it is the newest on group 2 for step 120 alone and A loses that
   // step's 0.375°. With kA27 it does nothing. [gdp createRotateCommand
   //  :489608-489645; runRotateCommand :716195ff; prepareMoveActions
   //  :486272-486289, :486713-486718]
@@ -65,11 +68,12 @@ test("without kA27 a 0° rotate holds an older rotate on its group back for one 
     const sim = simOn(level);
     return ticks.map((k) => {
       stepN(sim, NO_INPUT, k - sim.tick);
-      return Number(sim.triggers.groupSpinOf(2).toFixed(6));
+      // To a thousandth: a rotate's clock is a float. [gdp GroupCommandObject2::step :716517]
+      return Number(sim.triggers.groupSpinOf(2).toFixed(3));
     });
   };
-  assert.deepEqual(spinAt(true, [120, 121, 122, 600]), [44.625, 45, 45.375, 180]);
-  assert.deepEqual(spinAt(false, [120, 121, 122, 600]), [44.625, 44.625, 45, 179.625]);
+  assert.deepEqual(spinAt(true, [119, 120, 121, 600]), [44.25, 44.625, 45, 180]);
+  assert.deepEqual(spinAt(false, [119, 120, 121, 600]), [44.25, 44.25, 44.625, 179.625]);
 });
 
 test("without kA41 a solid carried round a centre keeps its angle; a hazard still turns", () => {

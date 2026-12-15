@@ -57,6 +57,13 @@ export interface ChildRecord {
    * scale. [setupCustomSprites, e.g. :612779-612787, :610199-610215]
    */
   dd?: 1;
+  /**
+   * On a checkpoint object (2063): shown only while it is lit (1) or only
+   * while it is not (0); absent, always.
+   * [gdp CheckpointGameObject::updateCheckpointSpriteVisibility
+   *  :312136-312150 (tags 1125-1127 against 1128)]
+   */
+  lit?: 0 | 1;
   /** How far its top corners are lowered (Cut). */
   cut?: Cut;
   ch?: ChildRecord[];
@@ -143,6 +150,11 @@ export interface ObjectRecord {
   rnd?: string[];
   /** Text object: which font, at what size, with what default string. */
   txt?: { font: string; size: number; def: string };
+  /**
+   * An Item Counter (1615): it draws its number and no art of its own.
+   * [gdp LabelGameObject::setupCustomSprites :311178-311186]
+   */
+  cnt?: true;
   /** Skeletal entity name, resolvable in anims/index.json. */
   ent?: string;
   /** The particle system customSetup hangs on the object (BuiltInParticle). */
@@ -167,6 +179,13 @@ export interface BuiltInParticle {
   e: string;
   /** cocos's position type: 1 the particles stay where they were let go, 2 they move with the object. */
   pos: 1 | 2;
+  /**
+   * The kind createAndAddParticle was given (its 2nd argument): the object's
+   * type for most orbs, a literal for the rest. With the effect, z and pos it
+   * makes the pool key, `${k}${e}.plist${z}${pos}`.
+   * [gdp GJBaseGameLayer::getParticleKey :458837-458840]
+   */
+  k: number;
   /**
    * The z it is added to the object layer at, whatever the object's layer:
    * 4 for portals and rings, 0 for pads, bubbles and keys, -2 for fireballs

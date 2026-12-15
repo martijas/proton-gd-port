@@ -331,12 +331,17 @@ test("an Animate trigger switches a beast to the clip key 76 names", () => {
   level.objects[waiting].groups.push(5);
   const sim = makeSim(level, undefined, { visuals: true, start: { x: 45, y: 45 } });
   sim.step(NO_INPUT);
-  assert.deepEqual(sim.triggers.skeletonAnimOf(beast), { id: 1, gen: 1 });
+  const first = sim.triggers.skeletonAnimOf(beast);
+  assert.equal(first?.id, 1);
   assert.equal(sim.triggers.animationsOf(waiting), 1, "key 123 still counts");
   assert.equal(sim.triggers.animationsOf(beast), 0, "a beast is not on the frame path");
   const laid = sim.snapshot();
   sim.respawnFrom(laid);
-  assert.equal(sim.triggers.skeletonAnimOf(beast), null, "a respawn clears the clip command");
+  // The checkpoint plays the clip it saved again, as a new command.
+  // [gdp PlayLayer::loadActiveSaveObjects :92166-92176]
+  const again = sim.triggers.skeletonAnimOf(beast);
+  assert.equal(again?.id, 1, "a respawn keeps the checkpoint's clip");
+  assert.notEqual(again?.gen, first?.gen, "and starts it over");
 });
 
 // --- the runtime in a real level ---------------------------------------------
@@ -451,6 +456,8 @@ function specWith(props: Record<number, string>): TriggerSpec {
     x: 0,
     y: 0,
     touch: false,
+    touchHw: 15,
+    touchHh: 15,
     spawnTriggered: false,
     multi: false,
     sharedPlayer: false,
@@ -1285,11 +1292,12 @@ test("a Keyframe Animation trigger carries its group along the keyframes' path",
   near(x(), 300, 1e-6, "the whole way");
 });
 
-test("a Keyframe's turn takes over an older Rotate on the same group", () => {
-  // Without kA27, a keyframe that emits a turn clears the group's rotate
-  // list the way registerRotationCommand does, so an older 180° Rotate loses
-  // its share. Both turn about C (group 8); the keyframe's +90° wins.
-  // [gdp prepareMoveActions :486625-486638]
+test("a Keyframe's turn is about its own group, whatever its Parent ID", () => {
+  // A keyframe's turn has the animated group as its centre, not the Parent
+  // ID's: the block (alone in group 9) turns where it stands, and only the
+  // Rotate carries it round C (group 8), its whole half turn.
+  // [gdp createKeyframeCommand :489921-489922 (+40 and +44 both the group);
+  //  prepareMoveActions :486619-486620]
   const { level, at } = grouped(
     [
       { id: 1346, x: 0, y: 300, props: { 51: "9", 71: "8", 68: "180", 10: "1" } },
@@ -1304,8 +1312,8 @@ test("a Keyframe's turn takes over an older Rotate on the same group", () => {
   const sim = simOn(level);
   stepN(sim, NO_INPUT, 300);
   const [x, y] = sim.triggers.objectPosition(at(5));
-  near(x, 300, 1, "x stays on the centre's column");
-  near(y, 630, 1, "a quarter turn about C, not a half");
+  near(x, 270, 1, "the Rotate's half turn about C");
+  near(y, 600, 1, "and nothing more from the keyframe");
 });
 
 test("Dash's orb runs its keyframe path, and six presses put out the coin", { skip: LEVELS }, async () => {

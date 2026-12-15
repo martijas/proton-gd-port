@@ -160,6 +160,13 @@ export interface LevelHeader {
    */
   lengthSteps: number;
   /**
+   * kA43: a platformer's finish keeps its points as they are, rather than
+   * less the run's time in milliseconds. Absent reads as off.
+   * [gdp GameObject::objectFromDict :196305-196307 (settings +342);
+   *  PlayLayer::levelComplete :92795-92796]
+   */
+  pointsKeepTime?: boolean;
+  /**
    * kA45: a platformer's push slides out faster. Both players' +2072 is its
    * opposite, which the Options trigger's key 593 can set as well. No official
    * level sets it. [objectFromDict :196313-196316 (settings +367);

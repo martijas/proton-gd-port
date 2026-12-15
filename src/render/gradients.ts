@@ -27,6 +27,7 @@ import type { Level } from "../level/types";
 import type { GradientState, TriggerRuntime } from "../triggers/runtime";
 import { effectiveZOrder, maxZOrder, OBJECT_Z } from "../triggers/shaderState";
 import { applyHsv, type ColorSource, type Rgb } from "./colors";
+import { opacityGroups } from "./colourGroups";
 import type { EffectQuad } from "./effects";
 
 /** Key 174 as the instance blend byte the strips carry. */
@@ -172,7 +173,8 @@ export function placeGradient(g: GradientState, world: GradientWorld): GradientQ
   const trigger = level.objects[g.object];
   if (!trigger) return null;
   let groupAlpha = 1;
-  for (const group of trigger.groups) groupAlpha *= triggers.groupAlphaOf(group);
+  // Each group once. [gdp GameObject::groupOpacityMod :170163-170182; addToOpacityGroup :169834-169841]
+  for (const group of opacityGroups(trigger)) groupAlpha *= triggers.groupAlphaOf(group);
   const startChannel = colors.get(g.start);
   const endChannel = colors.get(g.end);
   const start = applyHsv(startChannel, trigger.baseHsv);

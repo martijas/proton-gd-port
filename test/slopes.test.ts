@@ -226,7 +226,9 @@ test("a platformer's jump off a slope takes the slope's bonus only when moving f
   // UFO's hop has no such gate. [updateJump :155815-155848; UFO :155707-155721]
   const header = makeHeader({ platformer: true });
   const placed: Placed[] = [...floor(0, 3000)];
-  for (let k = 0; k < 6; k++) placed.push({ id: 289, x: 105 + 30 * k, y: 45 + 30 * k });
+  // Grip Slopes (key 193), so the player stands still on them: a platformer
+  // player slides down any other slope steeper than 40°. [performSlideCheck :142642]
+  for (let k = 0; k < 6; k++) placed.push({ id: 289, x: 105 + 30 * k, y: 45 + 30 * k, props: { 193: "1" } });
   const jump = (xVel: number): number => {
     const sim = simOn(buildLevel(placed, header), { x: 150, y: 110 });
     const p = sim.state as Player;

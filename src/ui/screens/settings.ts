@@ -335,6 +335,7 @@ export const OPTIONS_TABS: readonly OptionsTab[] = [
       gv("0100", "Death Effect", "Shows death effects in practice mode."),
       gv("0212", "Skip Death Triggers", "Skips <cy>On Death</c> triggers and extra reset time in practice mode."),
       gv("0125", "Normal Music\nIn Editor", "Plays normal music in sync to editor levels in practice mode."),
+      gv("0163", "Hitbox Key", "Press P to show or hide hitboxes in practice mode."),
       gv("0166", "Show Hitboxes", "Shows hitboxes while in practice mode."),
       gv("0171", "Disable Player Hitbox", "Disables the player's hitbox in practice mode\n(if hitboxes are shown)."),
       gv("0213", "Show Hitbox Trail", "Shows a hitbox trail in practice mode."),

@@ -354,6 +354,25 @@ export class LevelAudio implements SoundSink {
         if (live) this.sfxEdit(r, world);
         return;
       }
+      case "sfxStop": {
+        // A Stop, Pause or Resume trigger reached this SFX trigger: every
+        // sound it has started stops at once, and its list starts again.
+        // While a start position loads the trigger has started nothing yet
+        // (it is only noted), so there is nothing to stop and the replay
+        // still plays what is left.
+        // [gdp GJBaseGameLayer::stopSFXTrigger :446779-446817 (stopChannel
+        //  on each, the list emptied :446813-446814); activateSFXTrigger
+        //  :447171-447175 (the warm-up starts no channel), :447212-447217]
+        if (!live) return;
+        const voices = script.voicesOfTrigger(p.object);
+        script.log.push({ kind: "sfxStop", seq, at, p, voices });
+        for (const voice of voices) {
+          this.sfx.stop(voice, false);
+          this.effects.delete(`voice:${voice}`);
+          this.mods.delete(`voice:${voice}`);
+        }
+        return;
+      }
       default:
         return;
     }

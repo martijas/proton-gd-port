@@ -16,6 +16,8 @@ import type { Widget } from "./widgets";
 export interface ArtLookup {
   quad(name: string): UiQuad | null;
   measure?(name: FontName, text: string, opts?: TextOptions): { width: number; height: number };
+  /** The same for a level's own face; null when that face is not loaded. */
+  measureFace?(name: string, text: string, opts?: TextOptions): { width: number; height: number } | null;
   fit?(name: FontName, text: string, maxWidth: number, max?: number): number;
 }
 
@@ -24,6 +26,8 @@ export const NO_ART: ArtLookup = { quad: () => null };
 
 export interface LabelOptions {
   font?: FontName;
+  /** The level's own face by name, used when it is loaded (TextSpec.face). */
+  face?: string;
   scale?: number;
   maxWidth?: number;
   tint?: Tint;
@@ -44,7 +48,9 @@ export interface LabelOptions {
 export function label(art: ArtLookup, text: string, x: number, y: number, opts: LabelOptions = {}): Widget {
   const font = opts.font ?? "bigFont";
   const scale = opts.scale ?? 1;
-  const size = art.measure?.(font, text, { scale, maxWidth: opts.maxWidth }) ?? { width: 0, height: 32 * scale };
+  const size =
+    (opts.face ? art.measureFace?.(opts.face, text, { scale, maxWidth: opts.maxWidth }) : null) ??
+    art.measure?.(font, text, { scale, maxWidth: opts.maxWidth }) ?? { width: 0, height: 32 * scale };
   const ax = opts.anchorX ?? 0.5;
   const ay = opts.anchorY ?? 0.5;
   // The renderer anchors an aligned block itself: `x` is its middle when
@@ -56,6 +62,7 @@ export function label(art: ArtLookup, text: string, x: number, y: number, opts: 
     y: y - size.height * ay,
     text,
     font,
+    ...(opts.face ? { face: opts.face } : {}),
     scale,
     maxWidth: opts.maxWidth,
     align: opts.align,

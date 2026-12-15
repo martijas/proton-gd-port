@@ -14,6 +14,12 @@ import { contains, type Rect } from "./viewport";
 export interface TextSpec {
   text: string;
   font?: "bigFont" | "goldFont" | "chatFont";
+  /**
+   * The level's own face by name ("gjFont19"), for text that stands in the
+   * level. Drawn in it when that is the face the level loaded, else in
+   * `font`.
+   */
+  face?: string;
   scale?: number;
   align?: TextAlign;
   maxWidth?: number;
@@ -128,6 +134,11 @@ export type Widget =
       clip?: string;
       clipSeconds?: number;
     }
+  /**
+   * Sprite instances baked elsewhere in the batch's own layout (a wave
+   * runner's band), drawn as they are, moved by `x`, `y`.
+   */
+  | { kind: "instances"; x: number; y: number; data: Float32Array; count: number }
   /** A scrolling strip of rows. Children are placed relative to the list. */
   | { kind: "list"; id: string; rect: Rect; rowSize: number; rows: Widget[][]; scroll: number; horizontal?: boolean }
   /**

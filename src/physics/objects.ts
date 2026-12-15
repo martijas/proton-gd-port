@@ -271,7 +271,9 @@ function gameDef(id: number, e: BootstrapEntry | undefined, manual: CoreDef | nu
         return def;
       }
       case GOT.Modifier:
-        return { id, kind: "trigger", hitbox: gh ?? box(BLOCK, BLOCK), ...src };
+        // 55 alone of the old triggers is sized 20 x 20.
+        // [gdp GameObject::setupSpriteSize :176861-176865]
+        return { id, kind: "trigger", hitbox: gh ?? box(id === 55 ? 20 : BLOCK, id === 55 ? 20 : BLOCK), ...src };
       case GOT.Special:
         return { id, kind: "decoration", hitbox: null, ...src };
       case GOT.SecretCoin:

@@ -1350,7 +1350,7 @@ test("the line and the middleground add as the game's additive sprites while the
   //  :382377-382392; GJMGLayer::updateMG01Blend :383263-383280;
   //  GJBaseGameLayer::updateLevelColors :418679-418783]
   const scenery = new SceneryRenderer({} as WebGL2RenderingContext);
-  scenery.setLine({ u0: 0, v0: 0, du: 1, dv: 1, unit: 3, height: 2, rotated: false, scaleY: 1 });
+  scenery.setLine({ u0: 0, v0: 0, du: 1, dv: 1, unit: 3, height: 2, width: 444, stretch: false, rotated: false, scaleY: 1 });
   const stub = scenery as unknown as {
     ground: { texture: null; unit: number; width: number; height: number };
     middleground: { base: null; detail: null; unit: number; width: number; height: number; detailHeight: number };
@@ -1406,7 +1406,7 @@ test("a beast starts on its definition's clip: the bat bites, its jaws opening w
 test("an Animate trigger switches a beast to the named clip from frame 1", { skip: existsSync(animPath("GJBeast01")) ? false : "run `npm run build` first" }, () => {
   const plan = skeletonFor(readEntity("GJBeast01"), 918);
   assert.ok(plan);
-  const clock = { clip: 0, began: 0, rolls: 0 };
+  const clock = { clip: 0, began: 0, rolls: 0, played: false, tweenFrom: -1, tweenAt: 0 };
   startSkeleton(plan, clock, 5, 3);
   assert.equal(plan.clips[clock.clip].name, "bite");
   assert.ok(switchSkeleton(plan, clock, "attack01", 8));
@@ -1432,7 +1432,7 @@ test("a beast's clock walks its clips one after another, from a random point in 
   const plan = skeletonFor(readEntity("GJBeast02"), 1327);
   assert.ok(plan);
   assert.deepEqual(plan.clips.map((c) => c.name), ["idle01", "idle02"]);
-  const clock = { clip: 0, began: 0, rolls: 0 };
+  const clock = { clip: 0, began: 0, rolls: 0, played: false, tweenFrom: -1, tweenAt: 0 };
   startSkeleton(plan, clock, 10, 7);
   const length = plan.clips[0].frames * plan.clips[0].interval;
   assert.ok(clock.began <= 10 && clock.began > 10 - length, "part-way into idle01");

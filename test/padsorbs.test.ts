@@ -427,7 +427,8 @@ test("orbs, pads and portals default to multi-activate in a platformer, and key 
       const canMulti = platformer ? !has444 : has99;
       const speed = o.id === SPEED_PORTAL.slow;
       const multi = speed ? o.props[87] === "1" : canMulti;
-      const shared = speed && !multi && (!canMulti || o.props[284] === "1");
+      // Key 284 alone: the single-use mark is F_SINGLE (test/speedPortalCheckpoint.test.ts).
+      const shared = speed && !multi && o.props[284] === "1";
       const tag = `${platformer ? "platformer" : "classic"} id ${o.id} ${JSON.stringify(o.props)}`;
       assert.equal((set.flags[i] & F_MULTI) !== 0, multi, tag);
       assert.equal((set.flags[i] & F_SHARED) !== 0, shared, `shared: ${tag}`);

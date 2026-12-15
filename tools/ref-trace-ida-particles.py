@@ -6,6 +6,8 @@ IDA decompile (data/ref/gd-ida-decomp.cpp):
 
 Each id that gets one records:
   plist     the effect, from GameObject::createAndAddParticle's third argument
+  kind      its second, the number the pool key starts with (an int, or
+            "type" for the object's type when customSetup had not set it)
   z         its fourth (the system's z order)
   position  its fifth, the cocos position type (1 relative, 2 grouped), or
             what a later setPositionType (vtable +776) on the system made it
@@ -55,6 +57,17 @@ def make_hook(found):
             if 'plist' not in found and plist:
                 z = trace.evaluate(m.group(5), env)
                 found.update({'plist': plist, 'z': z if isinstance(z, int) else m.group(5), 'position': int(m.group(6))})
+                # The kind, the first argument: part of the pool key
+                # (GJBaseGameLayer::getParticleKey :458837-458840). Most are
+                # literals; the orbs pass the object's type (+776), which
+                # customSetup may not have set yet, and then the record says
+                # "type" for the asset build to fill in.
+                kind_expr = m.group(2).strip()
+                if re.fullmatch(r'\*\(\(_DWORD \*\)this \+ 194\)', kind_expr) and 776 not in env['M']:
+                    found['kind'] = 'type'
+                else:
+                    kind = trace.evaluate(kind_expr, env)
+                    found['kind'] = kind if isinstance(kind, int) else kind_expr
             if m.group(1):
                 env[m.group(1)] = 1  # the system was made: \`if ( vN )\` holds
             return True
@@ -62,7 +75,8 @@ def make_hook(found):
             # :171250-171276: the key's effect, unless it is the small coin,
             # at the object's +900 for its z, which is 0 as it is made.
             if env['M'][884] != 1614 and 'plist' not in found:
-                found.update({'plist': 'keyEffect.plist', 'z': 0, 'position': 2, 'offset': [0.0, -5.0], '669': 1})
+                # Its kind is the type, which :171263 has just set to 30.
+                found.update({'plist': 'keyEffect.plist', 'kind': 30, 'z': 0, 'position': 2, 'offset': [0.0, -5.0], '669': 1})
             return False
         m = re.match(r'^(v\d+)\[(\d)\] = (.*)$', s)
         if m:

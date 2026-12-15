@@ -261,6 +261,31 @@ export function turnPoint(dx: number, dy: number, degrees: number): [number, num
 }
 
 /**
+ * Where world point (x, y) is in a view centred on (cx, cy), turned `turn`
+ * degrees clockwise and `size` units across and up: 0..1 from the bottom
+ * left. With `mirrored` the point is first carried across the centre, as
+ * the object layer drawn at scaleX -1 carries its children.
+ * [gdp GJBaseGameLayer::updateCamera :450786-450796 (+10924)]
+ */
+export function viewPointOf(x: number, y: number, cx: number, cy: number, turn: number, size: readonly [number, number], mirrored: boolean, out: [number, number]): void {
+  const across = mirrored ? -(x - cx) : x - cx;
+  const [dx, dy] = turnPoint(across, y - cy, turn);
+  out[0] = dx / size[0] + 0.5;
+  out[1] = dy / size[1] + 0.5;
+}
+
+/**
+ * PlayLayer::flipArt's switch, as updateCamera works it out each step from
+ * the mirror flip `now` (+864): turned over at exactly 1, back at exactly
+ * 0, and as it `was` anywhere between.
+ * [gdp GJBaseGameLayer::updateCamera :450594-450608; PlayLayer::flipArt
+ *  :86786-86796]
+ */
+export function artMirroredAt(now: number, was: boolean): boolean {
+  return now === 1 ? true : now === 0 ? false : was;
+}
+
+/**
  * Where the corridor's two ground layers stand on a `wide` × `high` screen,
  * in screen units from its bottom: `height` apart about its middle once in
  * (`slide` 1), at its bottom and top edges when out (0), and pushed further

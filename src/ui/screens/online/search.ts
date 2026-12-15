@@ -172,7 +172,9 @@ export class SearchScreen implements Screen {
 
   private beaten(): number[] {
     return Object.entries(this.game.save.get().online)
-      .filter(([, p]) => p.completions > 0)
+      // A daily, weekly or event copy's own progress ("d" and its number)
+      // is no level id. [gdp GameStatsManager::getLevelKey :353581-353620]
+      .filter(([id, p]) => p.completions > 0 && /^\d+$/.test(id))
       .map(([id]) => Number(id));
   }
 

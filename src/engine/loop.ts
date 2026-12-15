@@ -81,12 +81,29 @@ export class GameLoop {
   }
 }
 
+/** The things a jump comes from, each with a latch of its own. */
+const SRC_P1_KEYS = 0;
+const SRC_P2_KEYS = 1;
+const SRC_POINTER = 2;
+
 /**
- * Keyboard/mouse/touch → a "held" boolean per player, plus whether the button
- * made a round trip between two steps, so a click shorter than a step is a
- * tap rather than lost or stretched into a one-step hold.
+ * Keyboard/mouse/touch → the jump button's presses and releases for each
+ * player, in the order they happened, plus where each button stands.
+ *
+ * The game does not keep one "is anything down" state. Each source — player
+ * 1's jump keys, player 2's jump keys, the touch — has its own latch, and
+ * queues a command for the next step: a press when its latch was clear, a
+ * release on every key going up. The step then runs every command as it
+ * comes, with no look at whether the button is already down. So with Space
+ * held, a click is a second press (it can take an orb), and letting go of W
+ * releases the button although Space is still down.
+ * [gdp UILayer::handleKeypress, gd-ida-decomp.cpp:85141-85161 (latch +458),
+ *  :85059-85075 (latch +459, queued as player 2); the touch's slot +464
+ *  :85690-85715, :85807-85823; GJBaseGameLayer::queueButton :438352-438363;
+ *  processQueuedButtons :464029-464045]
  */
 export class InputState {
+  /** Where each player's button stands: its last command. */
   held = false;
   held2 = false;
   /** Platformer movement, per player. */
@@ -98,91 +115,173 @@ export class InputState {
   binds: { keybinds?: Record<string, string[]> } = {};
   /**
    * The level is a 2-player one (kA10): player 2's keys move only player 2.
-   * Otherwise they are another set of player 1's, as in the game, where
-   * handleButton sends player 2's button to player 1 unless the level is
-   * 2-player. [gdp GJBaseGameLayer::handleButton, gd-ida-decomp.cpp:463902,
+   * Otherwise they are another source of player 1's button, as in the game,
+   * where handleButton sends player 2's button to player 1 unless the level
+   * is 2-player. [gdp GJBaseGameLayer::handleButton, gd-ida-decomp.cpp:463902,
    *  463926-463937]
    */
   twoPlayer = false;
   /** "Flip 2-Player Controls" (game option 0010): the two players' keys swap. [:463903-463907] */
   flipControls = false;
-  /** Jump-button edges since the last step, and where the button stood then, per player. */
+  /** Changes of the button since the last step, and where it stood then, per player. */
   private readonly edges = [0, 0];
   private readonly stepHeld = [false, false];
+  /** The commands queued since the last step, per player they go to. */
+  private readonly queued: boolean[][] = [[], []];
+  private readonly latch = [false, false, false];
+  /** The pointer that holds the pointer's latch. */
+  private pointerId = 0;
   private readonly keys = new Set<string>();
-  /** Called each time player 1's button goes down, for a click counter. */
+  /** Called each time a press is queued for player 1, for a click counter. */
   onPress: (() => void) | null = null;
 
   attach(target: HTMLElement | Window): void {
     const down = (e: KeyboardEvent) => {
       // Typing in a text box is not playing.
       if (e.repeat || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      this.keys.add(e.code);
-      this.sync();
+      this.keyDown(e.code);
     };
-    const up = (e: KeyboardEvent) => {
-      this.keys.delete(e.code);
-      this.sync();
-    };
-    const press = () => {
-      this.keys.add("Pointer");
-      this.sync();
-    };
-    const release = () => {
-      this.keys.delete("Pointer");
-      this.sync();
-    };
+    const up = (e: KeyboardEvent) => this.keyUp(e.code);
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
-    window.addEventListener("blur", () => {
-      this.keys.clear();
-      this.sync();
-    });
-    target.addEventListener("pointerdown", press as EventListener);
-    window.addEventListener("pointerup", release);
-    window.addEventListener("pointercancel", release);
+    window.addEventListener("blur", () => this.releaseAll());
+    target.addEventListener("pointerdown", ((e: PointerEvent) => this.pointer(true, e.pointerId)) as EventListener);
+    window.addEventListener("pointerup", (e) => this.pointer(false, e.pointerId));
+    window.addEventListener("pointercancel", (e) => this.pointer(false, e.pointerId));
   }
 
-  /** Sets the level's player split; the held state follows at once. */
+  /** A key goes down (not a repeat). */
+  keyDown(code: string): void {
+    this.keys.add(code);
+    for (const src of this.sourcesOf(code)) {
+      // A second key of a source that is already down is dropped. [:85143-85146]
+      if (this.latch[src]) continue;
+      this.latch[src] = true;
+      this.queue(src, true);
+    }
+    this.syncMoves();
+  }
+
+  /** A key goes up: a release, whether or not another key of its source is still down. [:85154-85161] */
+  keyUp(code: string): void {
+    // A key that went down somewhere else (a menu, a text box) is not the game's.
+    if (!this.keys.delete(code)) return;
+    for (const src of this.sourcesOf(code)) {
+      this.latch[src] = false;
+      this.queue(src, false);
+    }
+    this.syncMoves();
+  }
+
+  /**
+   * The mouse button or a touch: one at a time, and only the end of the one
+   * that pressed releases — a second finger neither presses nor, lifting,
+   * lets go. [gdp UILayer::ccTouchBegan :85690-85715 (the touch's id kept at
+   *  +464 while it is −1); ccTouchEnded :85807-85823 (only that id)]
+   */
+  pointer(down: boolean, id = 0): void {
+    if (down === this.latch[SRC_POINTER]) return;
+    if (down) this.pointerId = id;
+    else if (id !== this.pointerId) return;
+    if (down) this.keys.add("Pointer");
+    else this.keys.delete("Pointer");
+    this.latch[SRC_POINTER] = down;
+    this.queue(SRC_POINTER, down);
+  }
+
+  private sourcesOf(code: string): number[] {
+    const one = new Set([code]);
+    const out: number[] = [];
+    if (actionDown(this.binds, one, ACTION.jumpP1)) out.push(SRC_P1_KEYS);
+    if (actionDown(this.binds, one, ACTION.jumpP2)) out.push(SRC_P2_KEYS);
+    return out;
+  }
+
+  /** The player a source's commands go to: 0 or 1. [gdp handleButton :463903-463937] */
+  private targetOf(src: number): 0 | 1 {
+    if (!this.twoPlayer) return 0;
+    const second = (src === SRC_P2_KEYS) !== this.flipControls;
+    return second ? 1 : 0;
+  }
+
+  /** queueButton: one command, with no look at where the button stands. */
+  private queue(src: number, down: boolean): void {
+    const k = this.targetOf(src);
+    this.push(k, down);
+    // Outside a 2-player level player 2 answers to player 1's button.
+    if (!this.twoPlayer) this.push(1, down);
+  }
+
+  private push(k: 0 | 1, down: boolean): void {
+    // Nothing takes the commands while no level is stepping; keep the last few.
+    if (this.queued[k].length >= 64) this.queued[k].shift();
+    this.queued[k].push(down);
+    const was = k === 0 ? this.held : this.held2;
+    if (was !== down) this.edges[k]++;
+    if (k === 0) this.held = down;
+    else this.held2 = down;
+    if (k === 0 && down) this.onPress?.();
+  }
+
+  /** Sets the level's player split; what is down moves to the player it now belongs to. */
   setPlayers(twoPlayer: boolean, flipControls: boolean): void {
-    this.twoPlayer = twoPlayer;
-    this.flipControls = flipControls;
-    this.sync();
+    if (twoPlayer !== this.twoPlayer || flipControls !== this.flipControls) {
+      for (let src = 0; src < 3; src++) if (this.latch[src]) this.queue(src, false);
+      this.twoPlayer = twoPlayer;
+      this.flipControls = flipControls;
+      for (let src = 0; src < 3; src++) if (this.latch[src]) this.queue(src, true);
+    }
+    this.syncMoves();
   }
 
+  /** Brings the latches in line with the keys that are down, queueing what changed. */
   private sync(): void {
     const k = this.keys;
+    for (let src = 0; src < 3; src++) {
+      const want = src === SRC_POINTER ? k.has("Pointer") : actionDown(this.binds, k, src === SRC_P1_KEYS ? ACTION.jumpP1 : ACTION.jumpP2);
+      if (want === this.latch[src]) continue;
+      this.latch[src] = want;
+      this.queue(src, want);
+    }
+    this.syncMoves();
+  }
+
+  /**
+   * The move keys have no latch: each is down while any of its keys is.
+   * [gdp UILayer::handleKeypress LABEL_56-61]
+   */
+  private syncMoves(): void {
+    const k = this.keys;
     const down = (action: number) => actionDown(this.binds, k, action);
-    // Each player's own keys, from the bindings: by default Space and W (and
-    // the mouse or a touch) for player 1, Up for player 2; A/D and Left/Right
-    // to move. [2209 GJKeybindManager::loadDefaults]
-    let jump1 = down(ACTION.jumpP1) || k.has("Pointer");
-    let jump2 = down(ACTION.jumpP2);
+    // Each player's own keys, from the bindings: by default A/D for player 1
+    // and Left/Right for player 2. [2209 GJKeybindManager::loadDefaults]
     let left1 = down(ACTION.leftP1);
     let right1 = down(ACTION.rightP1);
     let left2 = down(ACTION.leftP2);
     let right2 = down(ACTION.rightP2);
     if (this.flipControls) {
-      [jump1, jump2] = [jump2, jump1];
       [left1, left2] = [left2, left1];
       [right1, right2] = [right2, right1];
     }
     if (!this.twoPlayer) {
-      jump1 ||= jump2;
       left1 ||= left2;
       right1 ||= right2;
     }
-    const p1 = jump1;
-    const p2 = this.twoPlayer ? jump2 : jump1;
-    if (p1 !== this.held) this.edges[0]++;
-    if (p2 !== this.held2) this.edges[1]++;
-    if (p1 && !this.held) this.onPress?.();
-    this.held = p1;
-    this.held2 = p2;
     this.left = left1;
     this.right = right1;
     this.left2 = this.twoPlayer ? left2 : left1;
     this.right2 = this.twoPlayer ? right2 : right1;
+  }
+
+  /** Every source that is down lets go: the window lost the keyboard. */
+  private releaseAll(): void {
+    this.keys.clear();
+    for (let src = 0; src < 3; src++) {
+      if (!this.latch[src]) continue;
+      this.latch[src] = false;
+      this.queue(src, false);
+    }
+    this.syncMoves();
   }
 
   /**
@@ -192,19 +291,44 @@ export class InputState {
    * itself still reaches the sim.
    */
   clear(): void {
-    this.keys.clear();
-    this.sync();
-    this.edges[0] = this.held !== this.stepHeld[0] ? 1 : 0;
-    this.edges[1] = this.held2 !== this.stepHeld[1] ? 1 : 0;
+    this.releaseAll();
+    this.held = false;
+    this.held2 = false;
+    for (const k of [0, 1] as const) {
+      this.queued[k].length = 0;
+      if (this.stepHeld[k]) this.queued[k].push(false);
+      this.edges[k] = this.stepHeld[k] ? 1 : 0;
+    }
   }
 
-  /** The button for this step, and whether it made a round trip since the last one. */
-  private take(k: 0 | 1): { jump: boolean; tap: boolean } {
+  /**
+   * Forgets the commands nothing took: a level that is not stepping — the
+   * player dead, a menu up, still loading — has no queue, and a restart
+   * empties it. Where each button stands is kept, so one still down is
+   * pressed again by the first step.
+   * [gdp GJBaseGameLayer::resetLevelVariables :462980-462981 (the queue
+   *  emptied); PlayLayer::resetLevel :106001-106004 (a held button queued
+   *  again)]
+   */
+  drop(): void {
+    for (const k of [0, 1] as const) {
+      if (this.queued[k].length === 0) continue;
+      this.queued[k].length = 0;
+      const now = k === 0 ? this.held : this.held2;
+      this.edges[k] = now !== this.stepHeld[k] ? 1 : 0;
+    }
+  }
+
+  /** The button for this step: where it stands, its commands, and whether it made a round trip since the last step. */
+  private take(k: 0 | 1): { jump: boolean; tap: boolean; buttons: boolean[] | null } {
     const jump = k === 0 ? this.held : this.held2;
     const tap = this.edges[k] - (jump !== this.stepHeld[k] ? 1 : 0) >= 2;
     this.edges[k] = 0;
     this.stepHeld[k] = jump;
-    return { jump, tap };
+    const q = this.queued[k];
+    const buttons = q.length > 0 ? q.slice() : null;
+    q.length = 0;
+    return { jump, tap, buttons };
   }
 
   /** Player 1's button for this step; drops what either button did since the last one (the debug page calls it while a macro drives). */
@@ -215,12 +339,14 @@ export class InputState {
 
   /**
    * Full per-step input for the sim. Ask for both players every step, even
-   * outside a dual, or player 2's taps pile up until the next one starts.
+   * outside a dual, or player 2's commands pile up until the next one starts.
    */
   input(player: 1 | 2 = 1): PlayerInput {
     const b = this.take(player === 1 ? 0 : 1);
     const left = player === 1 ? this.left : this.left2;
     const right = player === 1 ? this.right : this.right2;
-    return b.tap ? { jump: b.jump, tap: true, left, right } : { jump: b.jump, left, right };
+    const out: PlayerInput = b.tap ? { jump: b.jump, tap: true, left, right } : { jump: b.jump, left, right };
+    if (b.buttons) out.buttons = b.buttons;
+    return out;
   }
 }

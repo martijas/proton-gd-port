@@ -73,7 +73,8 @@ test("the pause menu's row is practice, resume, menu, restart, and one bar for t
   const game = (practice: boolean, platformer = false) =>
     ({
       run: { id: 1, name: "Level", practice, level: { header: { platformer }, objects: [] } },
-      sim: { progress: () => 0.37, coinsTaken: () => [], tick: 2400 },
+      // The play clock, not the step count. [gdp getPlayTimerMilli :430263-430266]
+      sim: { progress: () => 0.37, coinsTaken: () => [], tick: 2400, triggers: { levelTime: 10 } },
       checkpoints: [],
       currentStart: -1,
       stack: { pop: () => undefined, push: () => undefined },

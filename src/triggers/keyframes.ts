@@ -95,6 +95,8 @@ export function readKeyframe(o: LevelObject): KeyframePoint {
     closeLoop: int(o, 376) !== 0,
     curve: int(o, 378) !== 0,
     timeMode: int(o, 379),
+    // Read again after the shared setup has bounded it, so as written.
+    // [gdp KeyframeGameObject::customObjectSetup :300704-300707]
     spawnGroup: int(o, 71),
     spawnDelay: delay,
     spawnEarly: int(o, 377) !== 0,

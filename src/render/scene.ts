@@ -12,26 +12,42 @@ import { SpriteBatch, INSTANCE_BYTES, MAX_SHEETS, SHEET_BACKGROUND, SHEET_GROUND
 import { AnimSet, type AnimEntity } from "../assets/anims";
 import { IconSet } from "../assets/icons";
 import { PlayerRenderer } from "./player";
-import type { Scenery } from "../assets/scenery";
-import { BackdropDrift, MIDDLEGROUND_SPEED, SceneryRenderer, groundLineFrame, groundLineScale, type GroundLine } from "./scenery";
+import { backgroundArtId, groundArtId, middlegroundArtId, type Scenery } from "../assets/scenery";
+import { frameSourceSize } from "../assets/atlasTypes";
+import {
+  BackdropDrift,
+  MiddlegroundDrift,
+  middlegroundScale,
+  GROUND_SHADOW_FRAME,
+  MIDDLEGROUND_SPEED,
+  SceneryRenderer,
+  TRIGGER_GROUND_LINE,
+  groundLineFrame,
+  groundLineIndex,
+  groundLineScale,
+  type GroundLine,
+  type GroundShadowArt,
+} from "./scenery";
 import { uploadTexture } from "../engine/gl/texture";
 import { AtlasSet } from "../assets/atlas";
 import type { ObjectRecord } from "../assets/objectTypes";
 import type { GameMode, Level } from "../level/types";
-import { STREAK_ON, STREAK_SOFT_OFF, TICK_RATE, type PlayerState, type Sim, type SimWave } from "../physics/types";
+import { STREAK_OFF, STREAK_ON, STREAK_SOFT_OFF, TICK_RATE, type PlayerState, type Sim, type SimWave } from "../physics/types";
 import { streakHead, streakStyle, TrailRenderer } from "./trail";
 import { MINI_SCALE } from "../physics/constants";
-import { lerp, lerpAngle } from "../engine/math";
+import { affine, lerp, lerpAngle } from "../engine/math";
 import { easedValue } from "../triggers/easing";
-import { Camera, corridorArt, turnPoint } from "./camera";
+import { Camera, artMirroredAt, corridorArt, viewPointOf } from "./camera";
 import { GRADIENT_SLOT, GradientPainter } from "./gradients";
 import { applyHsv, CHANNEL, ColorTable, describeChannel, playerChannelColours, type Rgb } from "./colors";
-import { DrawList, linkedExitOffset, objectChannels, slotOf, type DrawListStats, type LiveScene } from "./drawList";
+import { coinNumbers, coinsWithoutSparkle, ownedCoins } from "./coins";
+import { DrawList, linkedExitOffset, orbBounces, objectChannels, slotOf, type DrawListStats, type LiveScene } from "./drawList";
 import { batchZ, drawLayerRuns, drawParticleRuns, parentMode, type CountedRuns } from "./batchNodes";
-import { CircleWaves, completeEffectWaves, shownOpacity, spawnEffectWaves, SPIDER_DASH_SLOT, wavesFor, type WaveContext, type WaveScene } from "./circleWaves";
-import { ShaderBand, bandUniforms, newBandUniforms, type BandScene } from "./post";
+import { opacityGroups } from "./colourGroups";
+import { CircleWaves, completeEffectOrigin, completeEffectWaves, shownOpacity, spawnEffectWaves, SPIDER_DASH_SLOT, wavesFor, type WaveContext, type WaveScene } from "./circleWaves";
+import { ShaderBand, bandUniforms, newBandUniforms, updateMotionBlurSpeed, type BandScene } from "./post";
 import {
-  effectiveZLayer,
+  objectZLayer,
   effectiveZOrder,
   LAYERS_BEHIND,
   layerOfPart,
@@ -54,10 +70,17 @@ import { SpiderDashes } from "./spiderDash";
 import { SpiderJumpLooks } from "./playerFlash";
 import { SwingFires } from "./swingFire";
 import { PickupAnims, pickupCopy, type PickupObject } from "./pickupAnims";
+import { CheckpointMarkers, type CheckpointMarker } from "./checkpointMarkers";
 import { DEATH_SHAKE_SECONDS, DEATH_SHAKE_STRENGTH, DeathEffects, deathShakeOffset } from "./deathEffect";
 import { objectFlag, OBJECT_KEY } from "../level/decode";
 import type { ParticleDef, BakedQuad } from "./particles";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
+import { CHECKPOINT_BOLT, CHECKPOINT_BOLT_ABOVE, CHECKPOINT_BOLT_LEFT, CHECKPOINT_BOLT_RIGHT, Lightning, SIZE_BOLT, SIZE_BOLT_MINI, SIZE_BOLT_NORMAL, TELEPORT_BOLT, flashColour } from "./lightning";
+import { SPEED_BURST_RIGHT, SpeedBursts, speedEffectName } from "./speedBurst";
+import { GRAVITY_LINE_FRAME, GravityEffect } from "./gravityEffect";
+import { Glitter, glitterEmits } from "./glitter";
+import { FIREWORK_EFFECT, Fireworks, fireworkPlace, fireworkWave } from "./fireworks";
+import { EXIT_GHOST_MIRROR_SHIFT, ExitGhosts, exitGhostMode } from "./exitGhost";
 import { fetchAsset } from "../assets/paths";
 import type { ParticleFile } from "../assets/miscTypes";
 
@@ -76,6 +99,8 @@ const DEATH_CAPTURE_MAX_PX = 256;
 const SHAKE_DEFAULT_INTERVAL = 0;
 /** How long a mirror portal takes to turn the level over. [gdp toggleFlipped :449158] */
 const MIRROR_FLIP_SECONDS = 0.4;
+/** PlayerObject::isFlying's four modes. [gdp :144427-144443] */
+const FLYING_MODES: ReadonlySet<GameMode> = new Set<GameMode>(["ship", "ufo", "wave", "swing"]);
 
 /** B1's draw layer: the last behind the player, whose top the streak and the objects' own particle systems share. */
 const B1_SLOT = LAYERS_BEHIND - 1;
@@ -86,7 +111,7 @@ const B1_SLOT = LAYERS_BEHIND - 1;
  * still gets a line — which is most of them.
  */
 function groundLineFor(index: number, atlas: AtlasSet): GroundLine | null {
-  const clamped = Math.min(3, Math.max(1, Math.round(index)));
+  const clamped = groundLineIndex(index);
   const found = atlas.frame(groundLineFrame(clamped));
   if (!found) return null;
   const quad = frameQuad(found.atlas, found.frame, atlas.pxPerUnit);
@@ -97,8 +122,33 @@ function groundLineFor(index: number, atlas: AtlasSet): GroundLine | null {
     dv: quad.dv,
     unit: found.atlasIndex,
     height: quad.hh * 2,
+    // [gdp GJGroundLayer::updateGroundWidth :382338-382352; 2209 :754549-754556]
+    width: quad.hw * 2,
+    stretch: clamped >= 2,
     rotated: quad.rotated,
     scaleY: groundLineScale(clamped),
+  };
+}
+
+/** The ground's edge shadow art, looked up in the sheets. [gdp GJGroundLayer::init :382138-382147] */
+function groundShadowFor(atlas: AtlasSet): GroundShadowArt | null {
+  const found = atlas.frame(GROUND_SHADOW_FRAME);
+  if (!found) return null;
+  const quad = frameQuad(found.atlas, found.frame, atlas.pxPerUnit);
+  const src = frameSourceSize(found.frame);
+  return {
+    u0: quad.u0,
+    v0: quad.v0,
+    du: quad.du,
+    dv: quad.dv,
+    unit: found.atlasIndex,
+    rotated: quad.rotated,
+    cx: quad.cx,
+    cy: quad.cy,
+    hw: quad.hw,
+    hh: quad.hh,
+    width: src.w / atlas.pxPerUnit,
+    height: src.h / atlas.pxPerUnit,
   };
 }
 
@@ -110,6 +160,8 @@ function groundLineFor(index: number, atlas: AtlasSet): GroundLine | null {
 function colourSpriteSlot(record: ObjectRecord): boolean {
   return (record.ch ?? []).some((c) => slotOf(record, c.ct) === "D");
 }
+
+const VIEW_SIZE: [number, number] = [1, 1];
 
 export class Scene {
   readonly camera = new Camera();
@@ -144,11 +196,19 @@ export class Scene {
   /** The sim tick whose collect and break events were last looked at. */
   private destroyTick = -1;
   /**
-   * Whether the run's level already owned the coin with this number (key 12)
-   * before this run, which gives its pickup the dull look; none known, none
-   * owned. [gdp GJBaseGameLayer::hasUniqueCoin :420798-420863]
+   * Whether the level already owned the coin with this number (coins.ts
+   * coinNumbers). Asked as the level loads (setLevel), which fixes the coin's
+   * own look for the stay: owned, it is drawn dull and has no sparkle. Asked
+   * again each time a coin is taken, for the copy it leaves. None known, none
+   * owned. [gdp GJBaseGameLayer::hasUniqueCoin :420798-420863;
+   *  EnhancedGameObject::updateUserCoin :181643-181646;
+   *  playDestroyObjectAnim :622605]
    */
   coinOwned: ((coin: number) => boolean) | null = null;
+  /** The level's coins the player had when it loaded, by object index (coins.ts). */
+  private ownedCoinSet: Set<number> = new Set();
+  /** Each coin's number (+1600), by object index (coins.ts coinNumbers). */
+  private coinNumberOf: Map<number, number> = new Map();
   /** The white flash and the spider's pop a spider jump gives the player (playerFlash.ts). */
   private readonly spiderLooks = new SpiderJumpLooks();
   /** The swing's thrusters, one set per player (swingFire.ts). */
@@ -168,6 +228,15 @@ export class Scene {
   private deathFbo: WebGLFramebuffer | null = null;
   /** The death effect's runs this frame, drawn among the batches; null for none. */
   private frameDeaths: CountedRuns | null = null;
+  /**
+   * The run's checkpoints, whose markers stand in the level: the game's own
+   * list, read every frame, so a checkpoint taken away takes its marker
+   * with it. [gdp PlayLayer::storeCheckpoint :93930-93932; removeCheckpoint
+   *  :93854-93857]
+   */
+  checkpointMarkers: readonly CheckpointMarker[] = [];
+  private readonly markers = new CheckpointMarkers();
+  private frameMarkers: CountedRuns | null = null;
   /** The level's sheets, which the spider's gust is drawn from. */
   private sheetAtlas: AtlasSet | null = null;
   /** The bands' blend, made when the level's first tick sees the player's colours. */
@@ -179,10 +248,27 @@ export class Scene {
    */
   private afterlife = 0;
   readonly playerParticles = new PlayerParticles();
+  /** The ghosts of players a dual has left behind (exitGhost.ts). */
+  readonly exitGhosts = new ExitGhosts();
+  /**
+   * Player 2's own set: the game gives each player its systems, and a dual's
+   * second player has them from the moment it is made until the dual ends.
+   * [gdp GJBaseGameLayer::removePlayer2 :420913-420922 (removeAllParticles);
+   *  :420890-420891 (addAllParticles for player 2)]
+   */
+  readonly playerParticles2 = new PlayerParticles();
+  /** The squares that fill the screen while a player flies (glitter.ts). */
+  readonly glitter = new Glitter();
+  /** How many of them this frame draws. */
+  private frameGlitter = 0;
   /** The player's own effects, which the settings screen can turn off. */
   particlesEnabled = true;
   /** Enable Orb Guide (gv 0130); off by default. */
   orbGuide = false;
+  /** Orbs bounce when taken unless Disable Orb Scale (gv 0140) is on. */
+  orbScale = true;
+  /** Trigger orbs bounce when taken unless Disable Trigger Orb Scale (gv 0141) is on. */
+  triggerOrbScale = true;
   /** Portal mode icons show unless Disable Portal Guide (gv 0129) is on. */
   portalGuide = true;
   /** The shader triggers' screen effects, which the settings screen can turn off. */
@@ -201,6 +287,36 @@ export class Scene {
   };
   /** The circles alive in the level (circleWaves.ts). */
   private readonly waves = new CircleWaves();
+  /** The bolts alive in the level and their flash (lightning.ts). */
+  private readonly lightning = new Lightning();
+  /** The streaks a speed change throws across the screen (speedBurst.ts). */
+  private readonly speedBursts = new SpeedBursts();
+  /**
+   * The game's Low Detail Mode (GameManager +669), which leaves out the
+   * bolts and the speed streaks.
+   */
+  lowDetail = false;
+  /** The lines a gravity change sweeps across the screen (gravityEffect.ts). */
+  readonly gravityEffect = new GravityEffect();
+  /**
+   * Off with Disable Gravity Effect (gv 0072), which the level reads once as
+   * it loads (+12032). [gdp PlayLayer::setupHasCompleted :106428-106429;
+   *  playGravityEffect :94067]
+   */
+  gravityEffectEnabled = true;
+  /** The level the gravity effect's sprites were made for. */
+  private gravityLevel: unknown = null;
+  /** A finished level's fireworks (fireworks.ts). */
+  readonly fireworks = new Fireworks();
+  /**
+   * Whether a mirror portal has the level's art turned over (+10924 at -1):
+   * set when the flip has run all its way, cleared when it has run all the
+   * way back, and left as it is in between. What stands in the object layer
+   * with its text kept readable — the attempt count — goes by it.
+   * [gdp GJBaseGameLayer::updateCamera :450594-450608 -> PlayLayer::flipArt
+   *  :86786-86796]
+   */
+  private artMirrored = false;
   /** Whether this finish has already made its level-complete circles. */
   private completeWavesMade = false;
   /**
@@ -246,6 +362,8 @@ export class Scene {
    * GJBaseGameLayer::toggleFlipped :449092-449158 (tweenValue slot 7)]
    */
   private readonly flip = { from: 0, to: 0, elapsed: MIRROR_FLIP_SECONDS, prev: 0, now: 0, has: false };
+  /** Each player's streakResets as last seen, or -1 before the first look. */
+  private readonly streakResetsSeen: [number, number] = [-1, -1];
   /** The flip this frame, applied to the object layer and the players. */
   private frameFlip = 0;
   readonly stats: FrameStats = { sprites: 0, drawCalls: 0, buildMs: 0, gatherMs: 0 };
@@ -421,6 +539,9 @@ export class Scene {
    */
   useSim(sim: Sim | null): void {
     this.sim = sim;
+    // A platformer's ship is the jetpack, whose page the players then need.
+    // [gdp PlayerObject::toggleFlyMode :152828-152841]
+    this.player.platformer = sim?.platformer === true;
     this.forgetPlayerPages();
     // Forget which pages are bound: a level change rebinds the sheets, and the
     // icon units have to be claimed again after it.
@@ -429,6 +550,16 @@ export class Scene {
     this.particleCursor = sim ? sim.triggers.events.length : 0;
     this.list?.reset();
     this.waves.clear();
+    this.lightning.clear();
+    this.speedBursts.clear();
+    this.fireworks.clear();
+    this.glitter.clear();
+    // The gravity sprites are made once for a level. [gdp :106964-106976]
+    const gravityLevel = sim ? sim.level : null;
+    if (gravityLevel !== this.gravityLevel) this.gravityEffect.forget();
+    else this.gravityEffect.clear();
+    this.gravityLevel = gravityLevel;
+    this.exitGhosts.clear();
     this.spiderDashes.clear();
     this.spiderLooks.clear();
     this.pickups.clear();
@@ -441,8 +572,10 @@ export class Scene {
           colors: sim.triggers.colors,
           triggers: sim.triggers,
           playerDead: () => sim.state.dead,
+          playerFlipped: () => sim.state.flipped,
           pulse: () => this.pulse,
           destroyed: (o) => sim.objectDestroyed(o),
+          checkpointLit: (o) => sim.checkpointLit(o),
         }
       : null;
     if (sim) this.colors = sim.triggers.colors;
@@ -478,6 +611,8 @@ export class Scene {
     if (!quad) return;
     this.particleFile = await fetchAsset<ParticleFile>("particles.json");
     this.playerParticles.load(this.particleFile, quad);
+    this.playerParticles2.load(this.particleFile, quad);
+    this.glitter.load(this.particleFile, quad);
     this.addBuiltInParticles();
   }
 
@@ -509,6 +644,7 @@ export class Scene {
         const q = art.quad(texture.replace(/\.png$/, ""));
         return q ? { u0: q.u0, v0: q.v0, du: q.du, dv: q.dv, sheet: q.unit, rotated: 0 } : null;
       },
+      coinsWithoutSparkle(level, this.ownedCoinSet),
     );
   }
 
@@ -547,10 +683,26 @@ export class Scene {
     // the same sorted array as everything else, so they cannot arrive later
     // without rebuilding it.
     await this.loadEntitiesFor(level, render);
-    this.list = DrawList.build(level, render, atlas, this.colors, index?.movingGroups, this.entities, this.font, {
-      orb: this.orbGuide,
-      portal: this.portalGuide,
-    });
+    // Which coins the player already has is asked once, as the level loads.
+    // [gdp EnhancedGameObject::updateUserCoin :181643-181646;
+    //  PlayLayer::createObjectsFromSetupFinished :102143-102156]
+    this.ownedCoinSet = ownedCoins(level, this.coinOwned);
+    this.coinNumberOf = coinNumbers(level);
+    this.list = DrawList.build(
+      level,
+      render,
+      atlas,
+      this.colors,
+      index?.movingGroups,
+      this.entities,
+      this.font,
+      {
+        orb: this.orbGuide,
+        portal: this.portalGuide,
+      },
+      index?.carriedObjects,
+      this.ownedCoinSet,
+    );
     this.player.setAtlas(atlas);
     this.sheetAtlas = atlas;
     // Custom Particles carry their own definition in the level string, so the
@@ -558,7 +710,7 @@ export class Scene {
     this.particles = new ParticleField(
       level,
       atlas,
-      (o) => effectiveZLayer(o.zLayer, render(o.id)?.zl),
+      (o) => objectZLayer(o, render(o.id)?.zl),
       (o) => effectiveZOrder(o.zOrder, render(o.id)?.zo),
     );
     this.levelRender = render;
@@ -571,6 +723,10 @@ export class Scene {
     this.stats.buildMs = performance.now() - started;
     if (this.scenery && this.sceneryFile) {
       this.scenery.setLine(groundLineFor(level.header.groundLine, atlas));
+      this.scenery.setShadow(groundShadowFor(atlas));
+      this.scenery.shadows.reset();
+      this.sceneryHeaderLine = level.header.groundLine;
+      this.sceneryLine = level.header.groundLine;
       // kA25 picks the middleground; it shares the scratch unit, so nothing
       // may assume its binding survives a frame and each pass rebinds it.
       const mg = Number(level.header.raw.kA25 ?? 0);
@@ -578,9 +734,9 @@ export class Scene {
       const extra = await this.scenery.setLevel(this.sceneryFile, level.header);
       for (let i = 0; i < extra.length; i++) if (extra[i] !== undefined) this.textures[i] = extra[i];
       this.batch?.bindSheets(this.textures);
-      this.sceneryBackground = level.header.background;
-      this.sceneryGround = level.header.ground;
-      this.sceneryMiddleground = mg;
+      this.sceneryBackground = backgroundArtId(level.header.background);
+      this.sceneryGround = groundArtId(level.header.ground);
+      this.sceneryMiddleground = middlegroundArtId(mg);
       this.sceneryBgGen++;
       this.sceneryGndGen++;
       this.sceneryMgGen++;
@@ -590,15 +746,29 @@ export class Scene {
 
   /**
    * Change Background / Ground / Middleground (3029–3031): swap the scenery
-   * textures when the trigger runtime's recorded indices move.
+   * textures when the trigger runtime's recorded indices move. Two ids that
+   * show the same art (0 and 1; 59 and anything over it for a background, 22
+   * for a ground) are no change, as the game loads nothing then.
+   *
+   * A ground a trigger loads while the level runs is made with the thin
+   * first line, whatever the header's; one a restart or a checkpoint puts
+   * back is made with the header's, and a ground that is already the one
+   * shown keeps the line it has. The trigger runtime says which it was
+   * (visual.groundSwapped).
+   * [gdp GJBaseGameLayer::swapBackground :418822-418847 → GameManager::
+   *  loadBackgroundAsync :111662-111675 → asyncBGLoaded :418802-418806;
+   *  swapGround :418154-418170 → loadGroundAsync :112046-112057 →
+   *  asyncGLoaded :418864-418868 (createGroundLayer(id, 0));
+   *  syncBGTextures :430711-430726 (the header's line, +336)]
    */
   private syncSceneryArt(): void {
     const v = this.live?.triggers.visual;
     const scenery = this.scenery;
     const file = this.sceneryFile;
     if (!v || !scenery || !file) return;
-    if (v.background !== this.sceneryBackground) {
-      const want = v.background;
+    const background = backgroundArtId(v.background);
+    if (background !== this.sceneryBackground) {
+      const want = background;
       this.sceneryBackground = want;
       const gen = ++this.sceneryBgGen;
       void scenery.setBackground(file, want).then((tex) => {
@@ -607,20 +777,36 @@ export class Scene {
         this.batch?.bindSheets(this.textures);
       });
     }
-    if (v.ground !== this.sceneryGround) {
-      const want = v.ground;
+    const ground = groundArtId(v.ground);
+    if (ground !== this.sceneryGround) {
+      const want = ground;
       this.sceneryGround = want;
       const gen = ++this.sceneryGndGen;
+      this.sceneryLine = v.groundSwapped ? TRIGGER_GROUND_LINE : this.sceneryHeaderLine;
       void scenery.setGround(file, want).then(({ base, detail }) => {
         if (gen !== this.sceneryGndGen) return;
         this.textures[SHEET_GROUND] = base;
         this.textures[SHEET_GROUND_DETAIL] = detail;
         this.batch?.bindSheets(this.textures);
+        if (this.sheetAtlas) scenery.setLine(groundLineFor(this.sceneryLine, this.sheetAtlas));
       });
+    } else if (v.groundSwapped && this.sceneryLine !== TRIGGER_GROUND_LINE) {
+      // A trigger put this ground back after a restart took it away, all
+      // within one frame: it is the trigger's ground, with its line.
+      this.sceneryLine = TRIGGER_GROUND_LINE;
+      if (this.sheetAtlas) scenery.setLine(groundLineFor(TRIGGER_GROUND_LINE, this.sheetAtlas));
     }
-    if (v.middleground !== this.sceneryMiddleground) {
-      const want = v.middleground;
+    // Past the third is the third, so 3 and 4 are one and nothing reloads.
+    // [gdp GJBaseGameLayer::createMiddleground :418223-418236]
+    const middleground = middlegroundArtId(v.middleground);
+    if (middleground !== this.sceneryMiddleground) {
+      const want = middleground;
       this.sceneryMiddleground = want;
+      // A middleground changed in play is a new layer: its place across and
+      // its remembered scale start again.
+      // [gdp GJBaseGameLayer::createMiddleground from :430732/:430735;
+      //  GJMGLayer::create :383068-383074]
+      this.middlegroundDrift.reset();
       const gen = ++this.sceneryMgGen;
       void scenery.setMiddleground(file, want, UPLOAD_UNIT).then(() => {
         if (gen !== this.sceneryMgGen) return;
@@ -649,7 +835,7 @@ export class Scene {
       this.prevPose.rotation = p.rotation;
       this.prevPose.has = true;
     }
-    this.stepFlip(p.mirrored);
+    this.stepFlip(p.mirrored, p.flipping === false);
     // The camera triggers' tweens have been stepped in the sim's tick; the
     // follow needs this tick's zoom for the gameplay offset and the padding.
     this.camera.applyTriggers(sim.triggers.camera);
@@ -658,14 +844,21 @@ export class Scene {
     this.stepView.y = before.y - this.camera.unitsHigh / 2;
     this.stepView.zoom = this.camera.zoom;
     this.camera.follow(p);
+    this.stepPlayer2(sim.state2);
     // The background and the middleground move by the camera's step, on the
     // screen. [gdp updateCameraBGArt :431053-431165]
     const after = this.camera.centre();
+    this.cameraStep[0] = after.x - before.x;
+    this.cameraStep[1] = after.y - before.y;
     const zoom = this.camera.zoom;
     const scenery = this.scenery;
     if (scenery) {
       const speeds = sim.triggers.camera;
       this.backgroundDrift.step(after.x - before.x, after.y - before.y, zoom, speeds.bgSpeedX, speeds.bgSpeedY, scenery.backgroundWidth(this.camera));
+      // A middleground whose scale changed keeps the middle of the screen
+      // where it was. [gdp updateCameraBGArt :431129-431133 (inside the
+      //  'if (+2536)' block); GJMGLayer::scaleGround :383203-383223]
+      if (scenery.middlegroundWidth(zoom) > 0) this.middlegroundDrift.rescale(middlegroundScale(zoom), this.camera.unitsWide * zoom);
       this.middlegroundDrift.step(after.x - before.x, 0, zoom, speeds.mgSpeedX, 0, scenery.middlegroundWidth(zoom));
     }
     this.trackStreaks(sim);
@@ -673,6 +866,15 @@ export class Scene {
     this.swingFires.of(1).step(p, sim.tick / TICK_RATE);
     if (sim.state2) this.swingFires.of(2).step(sim.state2, sim.tick / TICK_RATE);
     else this.swingFires.of(2).clear();
+    // The orbs this tick's step fired bounce, unless the options say not.
+    // [gdp EffectGameObject::playTriggerEffect :308610-308619 (3643, game
+    //  variables 0141 and 0140)]
+    if (sim.ringHits.length > 0 && this.list) {
+      for (const o of sim.ringHits) {
+        const id = sim.level.objects[o]?.id ?? 0;
+        if (orbBounces(id, this.orbScale, this.triggerOrbScale)) this.list.orbHit(o, this.pulse);
+      }
+    }
     // The circles this tick's step made.
     if (sim.waves.length > 0) {
       const ctx = this.waveContext(sim);
@@ -680,6 +882,7 @@ export class Scene {
         if (w.cause === "death") this.playerDied(sim, w, ctx);
         if (this.mods.noDeathEffect && w.cause === "death") continue;
         for (const made of wavesFor(w, ctx)) this.waves.add(made);
+        if (w.cause === "exitDual") this.addExitGhost(w, ctx);
         if (w.cause === "spiderDash") this.spiderLooks.add(w.player, sim.tick / TICK_RATE);
         if (w.cause === "spiderDash" && ctx.playerShown(w.player) && !this.mods.hidePlayer) {
           const jump = { x: w.x, y: w.y, x2: w.x2, y2: w.y2, reversed: w.variant === "reversed", lowDetail: false };
@@ -687,10 +890,66 @@ export class Scene {
         }
       }
     }
+    if (sim.screenEffects.length > 0) this.playScreenEffects(sim);
     this.spawnCompleteWaves(sim);
     this.spawnDestroyEffects(sim);
     this.spawnTriggerParticles(sim);
     this.syncSceneryArt();
+  }
+
+  /**
+   * The game layer's own effects this tick's step made (SimScreenEffect).
+   *
+   * A speed change's streaks, unless Low Detail Mode is on.
+   * [gdp GJBaseGameLayer::playSpeedParticle :431548-431610]
+   *
+   * A teleport's bolt in the player's colour 1 (+2122), with the flash; a
+   * checkpoint's from above the screen, somewhere from 50 left of it to 100
+   * right, in the checkpoint's colour, with none. Low Detail Mode leaves
+   * the bolt out and keeps the flash.
+   * [gdp GJBaseGameLayer::lightningFlash :433247-433306; teleportPlayer
+   *  :462430-462447; checkpointActivated :433324-433361 (+856 the view's
+   *  bottom, the object layer's scale)]
+   */
+  private playScreenEffects(sim: Sim): void {
+    // The window's height in the game's units.
+    const SCREEN_UNITS_HIGH = 320;
+    let ctx: WaveContext | null = null;
+    for (const e of sim.screenEffects) {
+      if (e.kind === "gravity") {
+        // Not with Disable Gravity Effect, nor in Low Detail Mode (+669).
+        // [gdp PlayLayer::playGravityEffect :94067-94071]
+        if (this.gravityEffectEnabled && !this.lowDetail) this.gravityEffect.play(e.flipped === true, e.turned === true);
+        continue;
+      }
+      if (e.kind === "speed") {
+        // A particle system, so the particles setting turns it off too.
+        if (this.lowDetail || !this.particlesEnabled) continue;
+        const sys = this.effectSystem(speedEffectName(e.speed));
+        if (sys) this.speedBursts.add(sys.def, sys.quad);
+        continue;
+      }
+      ctx ??= this.waveContext(sim);
+      const seed = Math.trunc(this.nextRandom() * 0x7fffffff);
+      if (e.kind === "bolt") {
+        if (!this.lowDetail) this.lightning.add({ x: e.x, y: e.y, x2: e.x2, y2: e.y2, colour: ctx.playerColour(e.player, 1), ...TELEPORT_BOLT, seed });
+        // A displacement was given, so the flash does not blink. [:433293-433297]
+        this.lightning.flash(false);
+      } else {
+        // A size portal's comes down the same way, green or pink, and its
+        // flash blinks; Low Detail Mode leaves only the flash.
+        // [gdp lightningFlash (3 arguments) :433394-433403;
+        //  PlayerObject::togglePlayerScale :150483-150494]
+        const size = e.kind === "sizeBolt";
+        if (size) this.lightning.flash(true);
+        if (this.lowDetail) continue;
+        const view = this.stepView;
+        const x = e.x - CHECKPOINT_BOLT_LEFT + this.nextRandom() * (CHECKPOINT_BOLT_LEFT + CHECKPOINT_BOLT_RIGHT);
+        const y = view.y + (SCREEN_UNITS_HIGH + CHECKPOINT_BOLT_ABOVE) / view.zoom;
+        if (size) this.lightning.add({ x, y, x2: e.x2, y2: e.y2, colour: e.mini ? SIZE_BOLT_MINI : SIZE_BOLT_NORMAL, ...SIZE_BOLT, seed });
+        else this.lightning.add({ x, y, x2: e.x2, y2: e.y2, colour: ctx.objectColour(e.object), ...CHECKPOINT_BOLT, seed });
+      }
+    }
   }
 
   /**
@@ -754,11 +1013,34 @@ export class Scene {
     if (sim.end && !sim.end.effects) return;
     this.completeWavesMade = true;
     const ctx = this.waveContext(sim);
-    const endX = sim.end?.x ?? sim.state.x;
-    const endY = sim.end?.y ?? sim.state.y;
+    // showCompleteText's own circles and its ten fireworks are not for
+    // practice. [gdp PlayLayer::showCompleteText :88660, :88708-88727]
+    const text = !sim.practiceMode;
+    if (text) this.fireworks.schedule();
+    // getEndPosition: an End trigger's point, else the end portal where it
+    // stands; the players' own discs stay on the players.
+    // [gdp PlayLayer::getEndPosition :88489-88507]
+    const end = completeEffectOrigin(sim.end, sim.endPortal, sim.state);
+    const endX = end.x;
+    const endY = end.y;
     const players: { which: 1 | 2; x: number; y: number }[] = [{ which: 1, x: sim.state.x, y: sim.state.y }];
     if (sim.state2) players.push({ which: 2, x: sim.state2.x, y: sim.state2.y });
-    for (const made of completeEffectWaves(endX, endY, players, ctx)) this.waves.add(made);
+    for (const made of completeEffectWaves(endX, endY, players, ctx, text)) this.waves.add(made);
+  }
+
+  /**
+   * PlayLayer::spawnFirework: a disc in player 1's second colour and the
+   * sparks in its first, at one point of the screen. The sparks are a
+   * particle system, which the particles setting turns off.
+   * [gdp PlayLayer::spawnFirework :87191-87270]
+   */
+  private spawnFirework(sim: Sim): void {
+    const ctx = this.waveContext(sim);
+    const place = fireworkPlace(this.waveScreenWide, this.waveScreenHigh);
+    this.waves.add(fireworkWave(place, ctx.playerColour(1, 2)));
+    if (!this.particlesEnabled) return;
+    const sys = this.effectSystem(FIREWORK_EFFECT);
+    if (sys) this.fireworks.addSparks(sys.def, sys.quad, place.x, place.y, ctx.playerColour(1, 1));
   }
 
   /** How many of the trigger events the Spawn Particle pass has seen. */
@@ -924,7 +1206,7 @@ export class Scene {
     const colourSprite = hasColourSprite
       ? {
           colour: colours ? applyHsv(colours.get(channels.detail), o.detailHsv) : WHITE_RGB,
-          opacity: shownOpacity(colours && channels.detail > 0 ? colours.get(channels.detail).a : 1, o.groups, (g) => sim.triggers.groupAlphaOf(g)) * fade,
+          opacity: shownOpacity(colours && channels.detail > 0 ? colours.get(channels.detail).a : 1, opacityGroups(o), (g) => sim.triggers.groupAlphaOf(g)) * fade,
         }
       : null;
     // The object's own getColor (vtable+464 on itself), which is the main
@@ -955,7 +1237,9 @@ export class Scene {
       opacity,
       colourSprite,
       hidden,
-      owned: coin && (this.coinOwned?.(Number.parseInt(o.props[12] ?? "0", 10) || 0) ?? false),
+      // Asked afresh as the coin is taken, not read from the look it loaded
+      // with. [gdp playDestroyObjectAnim :622605, :622668-622682]
+      owned: coin && (this.coinOwned?.(this.coinNumberOf.get(i) ?? 0) ?? false),
       // +909: set by commonInteractiveSetup; the keys 1598 and 3601 clear it.
       // [GameObject::customSetup LABEL_1035 :177291; commonInteractiveSetup :171263]
       colourInFront: o.id !== 1598 && o.id !== 3601,
@@ -1023,6 +1307,45 @@ export class Scene {
     if (p2) for (const made of spawnEffectWaves(2, p2.x, p2.y, ctx)) this.waves.add(made);
   }
 
+  /**
+   * The leaving player's ghost, made with its ring: where the player is on
+   * the screen, at its scale times the zoom, in its own two colours.
+   * [gdp GJBaseGameLayer::playExitDualEffect :421099-421136]
+   */
+  private addExitGhost(w: SimWave, ctx: WaveContext): void {
+    const mirrored = w.variant === "mirrored";
+    const [x, y] = ctx.toScreen(w.x + (mirrored ? EXIT_GHOST_MIRROR_SHIFT : 0), w.y);
+    this.exitGhosts.add({
+      mode: w.mode ?? "cube",
+      x,
+      y,
+      scale: w.size * this.stepView.zoom,
+      rotation: w.rotation ?? 0,
+      mirrored,
+      colour1: ctx.playerColour(w.player, 1),
+      colour2: ctx.playerColour(w.player, 2),
+    });
+  }
+
+  /**
+   * The ghosts, over the game layer's circles (z 100 over the ring's 0), on
+   * the screen: the view's centre, zoom and turn are undone for each.
+   * [gdp GJBaseGameLayer::playExitDualEffect :421122]
+   */
+  private drawExitGhosts(): void {
+    if (!this.batch || this.exitGhosts.size === 0 || !this.player.ready) return;
+    const zoom = this.waveScene.zoom;
+    const point = this.ghostPoint;
+    this.exitGhosts.each((start, pose) => {
+      this.waveScene.screenToLevel(pose.x, pose.y, point);
+      const matrix = affine(point[0], point[1], pose.rotation - this.frameTurn, pose.scaleX / zoom, pose.scaleY / zoom);
+      const n = this.player.buildSimple(exitGhostMode(start.mode), matrix, start.colour1, start.colour2, pose.alpha);
+      if (n > 0) this.batch?.draw(this.player.data, n);
+    });
+  }
+
+  private readonly ghostPoint: number[] = [0, 0];
+
   /** What the circles read off the scene when they are made. */
   private waveContext(sim: Sim): WaveContext {
     const colours = this.colors;
@@ -1059,10 +1382,10 @@ export class Scene {
       objectPosition: (i) => sim.triggers.objectPosition(i),
       objectBatchZ: (i) => {
         const o = level.objects[i];
-        return batchZ(effectiveZLayer(o.zLayer, render?.(o.id)?.zl), false, parentMode(o.id));
+        return batchZ(objectZLayer(o, render?.(o.id)?.zl), false, parentMode(o.id));
       },
       linkedExitOffset: (i) => linkedExitOffset(level.objects[i]),
-      playerShown: (which) => !(visual.hidePlayer || (which === 1 ? visual.options.hidePlayer1 : visual.options.hidePlayer2)),
+      playerShown: (which) => !(which === 1 ? visual.hidden1 : visual.hidden2),
       spriteOpacity: (i, detail) => {
         const o = level.objects[i];
         if (!o) return detail ? -1 : 255;
@@ -1072,7 +1395,7 @@ export class Scene {
         const channels = record ? objectChannels(o, record) : { base: o.baseColor ?? 0, detail: o.detailColor ?? 0 };
         const channel = detail ? channels.detail : channels.base;
         const alpha = channel > 0 && colours ? colours.get(channel).a : 1;
-        return shownOpacity(alpha, o.groups, (g) => sim.triggers.groupAlphaOf(g));
+        return shownOpacity(alpha, opacityGroups(o), (g) => sim.triggers.groupAlphaOf(g));
       },
       toScreen: (x, y) => [(x - view.x) * view.zoom, (y - view.y) * view.zoom],
     };
@@ -1099,12 +1422,20 @@ export class Scene {
       // Player 2 wears the pair the other way round.
       const own = i === 0 ? icon1 : icon2;
       const other = i === 0 ? icon2 : icon1;
-      const hidden = visual.hidePlayer || (i === 0 ? visual.options.hidePlayer1 : visual.options.hidePlayer2);
+      const hidden = i === 0 ? visual.hidden1 : visual.hidden2;
       // The streak takes colour 2, unless it is one of the white ones.
       // [gdp PlayerObject::updateGlowColor :146213-146216 (+1816)]
       this.trailColours[i] = other;
       const trail = this.trails[i];
       if (p) {
+        // resetStreak: the ribbon is emptied before it lays again, as when
+        // a mirror portal's flip ends — for a flyer, or for a streak that
+        // ignores a soft stop. [gdp PlayerObject::levelFlipFinished
+        //  :148283-148293; resetStreak :145170-145185]
+        const resets = p.streakResets ?? 0;
+        const seen = this.streakResetsSeen[i];
+        if (seen >= 0 && resets > seen && (FLYING_MODES.has(p.mode) || style.ignoresSoftStop)) trail.reset();
+        this.streakResetsSeen[i] = resets;
         const on = p.streak === STREAK_ON || (p.streak === STREAK_SOFT_OFF && style.ignoresSoftStop) || this.mods.alwaysTrail;
         trail.track(streakHead(p, p.mini ? MINI_SCALE : 1), seconds, on && !p.dead && !hidden && !this.mods.noTrail, style);
       } else if (!trail.empty) {
@@ -1113,7 +1444,12 @@ export class Scene {
       const band = this.bands[i];
       if (p) {
         band.track(
-          { x: p.x, y: p.y, laying: p.mode === "wave" && !p.dead && !hidden, reversed: p.reversed },
+          // A hard stop — a mirror portal turning the view — takes the band
+          // away until the streak is started again, when the flip ends.
+          // [gdp PlayerObject::deactivateStreak :147775-147782 (+1896, then
+          //  fadeOutStreak2); placeStreakPoint :148167-148175;
+          //  levelFlipFinished :148275-148296]
+          { x: p.x, y: p.y, laying: p.mode === "wave" && p.streak !== STREAK_OFF && !p.dead && !hidden, reversed: p.reversed, rotated: p.rotated, cut: p.streakCut ?? 0 },
           seconds,
           view,
           p.mini ? MINI_SCALE : 1,
@@ -1121,7 +1457,7 @@ export class Scene {
           own,
         );
       } else if (!band.empty) {
-        band.track({ x: 0, y: 0, laying: false, reversed: false }, seconds, view, 1, additive, own);
+        band.track({ x: 0, y: 0, laying: false, reversed: false, rotated: false }, seconds, view, 1, additive, own);
       }
       const ghostOn = i === 0 ? visual.ghostTrail : visual.ghostTrail2;
       const ghost: GhostPlayer | null = p && ghostOn
@@ -1143,9 +1479,21 @@ export class Scene {
     this.flip.has = false;
     this.afterlife = 0;
     this.completeWavesMade = false;
+    // The reset puts the ground's edge shadows back at the screen's edges.
+    // [gdp GJBaseGameLayer::resetLevelVariables :463021-463028]
+    this.scenery?.shadows.reset();
     for (const band of this.bands) band.reset();
     for (const trail of this.trails) trail.reset();
+    this.streakResetsSeen[0] = this.streakResetsSeen[1] = -1;
     this.ghosts.reset();
+    this.lightning.clear();
+    this.speedBursts.clear();
+    this.fireworks.clear();
+    // A practice respawn comes here without useSim: the last attempt's exit
+    // ghosts and gravity lines go with it, and player 2's step starts over.
+    this.exitGhosts.clear();
+    this.gravityEffect.clear();
+    this.player2Step.has = false;
     this.spiderDashes.clear();
     this.spiderLooks.clear();
     this.pickups.clear();
@@ -1154,6 +1502,7 @@ export class Scene {
     this.destroyTick = this.sim ? this.sim.tick : -1;
     this.restartSwingFires();
     this.playerParticles.reset();
+    this.playerParticles2.reset();
     this.list?.reset();
   }
 
@@ -1177,15 +1526,19 @@ export class Scene {
   /**
    * One tick of the mirror flip. A new target starts a 0.4 s tween from
    * wherever the flip is now, as tweenValue does from +864; the first tick
-   * after a load or reset jumps straight there.
+   * after a load or reset jumps straight there. So does a view that turned
+   * with no flip under way (`instant`): a mirror portal with no effects, or
+   * a checkpoint's view, sets the flip outright.
+   * [gdp GJBaseGameLayer::toggleFlipped :449106-449129 (a3)]
    */
-  private stepFlip(mirrored: boolean): void {
+  private stepFlip(mirrored: boolean, instant = false): void {
     const f = this.flip;
     const target = mirrored ? 1 : 0;
-    if (!f.has) {
+    if (!f.has || (instant && target !== f.to)) {
       f.from = f.to = f.prev = f.now = target;
       f.elapsed = MIRROR_FLIP_SECONDS;
       f.has = true;
+      this.artMirrored = target === 1;
       return;
     }
     f.prev = f.now;
@@ -1201,6 +1554,10 @@ export class Scene {
     } else {
       f.now = f.to;
     }
+    // The art is turned over only once the flip is all the way there, and
+    // back only once it is all the way back.
+    // [gdp GJBaseGameLayer::updateCamera :450594-450608]
+    this.artMirrored = artMirroredAt(f.now, this.artMirrored);
   }
 
   /**
@@ -1224,6 +1581,12 @@ export class Scene {
     if (dt <= 0) return;
     this.wallClock += dt;
     this.waves.update(dt);
+    this.gravityEffect.update(dt);
+    // The fireworks whose delay ran out this frame.
+    for (let due = this.fireworks.update(dt); due > 0; due--) if (this.sim) this.spawnFirework(this.sim);
+    this.list?.stepBounces(dt);
+    this.lightning.update(dt);
+    this.exitGhosts.update(dt);
     const sim = this.sim;
     if (sim && (sim.state.dead || sim.state.finished)) this.afterlife += dt;
     const live = this.live;
@@ -1285,7 +1648,9 @@ export class Scene {
     // The background channel is one a colour trigger changes constantly, so the
     // clear colour is read now rather than at load.
     if (this.colors) {
-      const bg = this.colors.get(CHANNEL.BG);
+      const flash = this.lightning.flashing;
+      if (this.scenery) this.scenery.flash = flash;
+      const bg = flash ? flashColour(this.colors.get(CHANNEL.BG), false) : this.colors.get(CHANNEL.BG);
       this.background = { r: bg.r / 255, g: bg.g / 255, b: bg.b / 255 };
     }
     gl.clear(this.background.r, this.background.g, this.background.b);
@@ -1331,8 +1696,8 @@ export class Scene {
 
     // Every particle system is stepped once, before anything is drawn: their
     // runs are drawn at different depths below.
-    this.frameParticles = this.stepPlayerParticles(alpha);
-    this.frameUnder = Math.min(this.frameParticles, this.playerParticles.underCount);
+    this.stepPlayerParticles(alpha);
+    this.stepGlitter(alpha);
     this.frameCustom = this.stepCustomParticles(view, seconds);
     this.frameOverlay = this.frameCustom ? this.particles : null;
     this.buildWaves(view, alpha);
@@ -1340,6 +1705,7 @@ export class Scene {
     this.frameSeconds = seconds;
     this.framePickups = this.pickups.build(seconds + this.afterlife, this.sheetAtlas) > 0 ? this.pickups : null;
     this.frameDeaths = this.deaths.build(seconds + this.afterlife) > 0 ? this.deaths : null;
+    this.frameMarkers = this.markers.build(this.checkpointMarkers, this.sheetAtlas, this.camera.bounds(0, alpha)) > 0 ? this.markers : null;
     this.placeGradients(alpha);
 
     // The screen effects, when any is on: the band of layers they reach is
@@ -1384,6 +1750,10 @@ export class Scene {
     //  (+624 at -1); playExitDualEffect :421177]
     const game = this.waves.gameCount;
     if (game > 0) this.batch.draw(this.waves.buffer, game, this.waves.gameStart);
+    this.drawGravityEffect();
+    this.drawFireworks();
+    this.drawExitGhosts();
+    this.drawSpeedBursts();
     this.stats.sprites = this.batch.instances;
     this.stats.drawCalls = this.batch.drawCalls;
   }
@@ -1413,6 +1783,9 @@ export class Scene {
   /** The player's particle instances, and how many of them go under the player. */
   private frameParticles = 0;
   private frameUnder = 0;
+  /** The same for player 2's. */
+  private frameParticles2 = 0;
+  private frameUnder2 = 0;
   private readonly uniforms = newBandUniforms();
   /** What the band's uniforms read from the scene; built once and refreshed per frame. */
   private readonly bandScene: BandScene = {
@@ -1422,15 +1795,69 @@ export class Scene {
     angle: 0,
     colourOf: (channel) => (this.colors ? this.colors.get(channel) : { r: 255, g: 255, b: 255, blending: false }),
     targetOnScreen: (target, out) => this.targetOnScreen(target, out),
+    targetSpeed: (target, out) => this.targetSpeed(target, out),
+    motionSpeed: [0, 0],
   };
+
+  /** How far the view's centre went over the last step. */
+  private readonly cameraStep: [number, number] = [0, 0];
+  /** Player 2's place after the last step and how far that step took it. */
+  private readonly player2Step = { has: false, x: 0, y: 0, dx: 0, dy: 0 };
+
+  private stepPlayer2(p: PlayerState | null | undefined): void {
+    const s = this.player2Step;
+    if (!p) {
+      s.has = false;
+      s.dx = s.dy = 0;
+      return;
+    }
+    s.dx = s.has ? p.x - s.x : 0;
+    s.dy = s.has ? p.y - s.y : 0;
+    s.x = p.x;
+    s.y = p.y;
+    s.has = true;
+  }
+
+  /**
+   * How far a shader target moved: player 1 over its last step for -1,
+   * player 2 for -2 (player 1 with no dual), the view's centre over its last
+   * step for any other id of 0 or less, and a group's main object since the
+   * place it last moved from.
+   * [gdp GJBaseGameLayer::speedForShaderTarget :424376-424426; a player's
+   *  lastPosition is where its step began, PlayerObject::update
+   *  :161022-161026; the camera's, updateCameraBGArt :431071-431079]
+   */
+  private targetSpeed(target: number, out: [number, number]): void {
+    out[0] = out[1] = 0;
+    if (target === -1 || target === -2) {
+      const sim = this.sim;
+      if (!sim) return;
+      if (target === -2 && sim.state2) {
+        out[0] = this.player2Step.dx;
+        out[1] = this.player2Step.dy;
+      } else if (this.prevPose.has) {
+        out[0] = this.pose.x - this.prevPose.x;
+        out[1] = this.pose.y - this.prevPose.y;
+      }
+    } else if (target <= 0) {
+      out[0] = this.cameraStep[0];
+      out[1] = this.cameraStep[1];
+    } else {
+      this.live?.triggers.groupStepMove(target, out);
+    }
+  }
 
   /** Where the background and the middleground have got to on the screen (BackdropDrift). */
   private readonly backgroundDrift = new BackdropDrift();
-  private readonly middlegroundDrift = new BackdropDrift();
+  private readonly middlegroundDrift = new MiddlegroundDrift();
   /** Last Change Background / Ground / MG indices applied to the scenery textures. */
   private sceneryBackground = -1;
   private sceneryGround = -1;
   private sceneryMiddleground = -1;
+  /** The header's ground line (kA17), which a ground put back by a restart is made with. */
+  private sceneryHeaderLine = 0;
+  /** The line index the ground shown was made with: the header's, or a trigger's. */
+  private sceneryLine = 0;
   /** Per-channel gens so overlapping swaps do not cancel each other. */
   private sceneryBgGen = 0;
   private sceneryGndGen = 0;
@@ -1502,11 +1929,18 @@ export class Scene {
         //  :436394-436486 (added to the object layer, the containers' parent,
         //  at maxZOrderForShaderZ plus its z order held to ±5)]
         this.drawBands(this.frameSeconds + this.afterlife);
-        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves, this.framePickups, this.frameDeaths);
+        drawParticleRuns(this.frameOverlay, B1_SLOT, OBJECT_Z.STREAK, this.drawRun, this.frameWaves, this.framePickups, this.frameDeaths, this.frameMarkers);
+        // The glitter, in the object layer at z 0 from the level's start.
+        // [gdp PlayLayer::init :107013-107016]
+        if (this.frameGlitter > 0) batch.draw(this.glitter.data, this.frameGlitter);
+        // The bolts, in the object layer at z 0: over the streak, among
+        // B1's particle systems. [gdp lightningFlash :433284-433287]
+        this.drawLightning();
         this.drawGradients(GRADIENT_SLOT.BEHIND + B1_SLOT);
         return;
       case SCENE_PART.PARTICLES_UNDER:
         batch.draw(this.playerParticles.data, this.frameUnder);
+        batch.draw(this.playerParticles2.data, this.frameUnder2);
         // The spider's gust at 40, just over them.
         this.drawSpiderDashes(this.frameSeconds + this.afterlife);
         // B1 gradients with z order ≥ 1 sit at ≥ 39, over these particles.
@@ -1520,6 +1954,7 @@ export class Scene {
         return;
       case SCENE_PART.PARTICLES_OVER:
         batch.draw(this.playerParticles.data, this.frameParticles - this.frameUnder, this.frameUnder);
+        batch.draw(this.playerParticles2.data, this.frameParticles2 - this.frameUnder2, this.frameUnder2);
         this.drawGradients(GRADIENT_SLOT.PLAYER);
         return;
       case SCENE_PART.GROUND:
@@ -1545,20 +1980,21 @@ export class Scene {
   private drawLayer(slot: number): void {
     const list = this.list;
     if (!this.batch || !list || !this.frameData || slot < 0) return;
-    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves, this.framePickups, this.frameDeaths);
+    drawLayerRuns(list, this.frameOverlay, slot, this.drawRun, slot === B1_SLOT ? OBJECT_Z.STREAK : undefined, this.frameWaves, this.framePickups, this.frameDeaths, this.frameMarkers);
   }
 
   /**
    * Draws one run of this frame's sprites (0), particles (1), circles (2),
-   * pickup copies (3) or death effect (4); made once, as it runs nine times
+   * pickup copies (3), death effect (4) or checkpoint markers (5); made once, as it runs nine times
    * a frame.
    */
-  private readonly drawRun = (buffer: 0 | 1 | 2 | 3 | 4, count: number, start: number): void => {
+  private readonly drawRun = (buffer: 0 | 1 | 2 | 3 | 4 | 5, count: number, start: number): void => {
     if (buffer === 4) {
       this.drawDeathRun(count, start);
       return;
     }
-    const data = buffer === 0 ? this.frameData : buffer === 1 ? this.frameCustom : buffer === 2 ? this.waves.buffer : this.pickups.data;
+    const data =
+      buffer === 0 ? this.frameData : buffer === 1 ? this.frameCustom : buffer === 2 ? this.waves.buffer : buffer === 3 ? this.pickups.data : this.markers.data;
     if (data && this.batch) this.batch.draw(data, count, start);
   };
 
@@ -1623,6 +2059,9 @@ export class Scene {
     bs.height = size.height;
     bs.zoom = this.camera.zoomAt(this.frameAlpha);
     bs.angle = this.frameTurn;
+    // Once a drawn frame, and not at all while the level is held.
+    // [gdp GJBaseGameLayer::updateShaderLayer :424662-424683]
+    if (this.lastDelta > 0) updateMotionBlurSpeed(st, bs, this.lastDelta * 60);
     band.composite(bandUniforms(st, bs, this.uniforms), st.layerMin <= 1);
     this.batch.resume();
     // The composite took the scratch unit, which the second font page may
@@ -1660,6 +2099,11 @@ export class Scene {
     return true;
   }
 
+  /** What the level's particle systems may hold between them, as the info label counts it. [gdp PlayLayer::updateInfoLabel :102939 (+10744)] */
+  get claimedParticles(): number {
+    return this.particles?.claimedParticles ?? 0;
+  }
+
   /** The alpha the last frame was drawn at: how far it fell between the last two ticks. */
   get drawnAlpha(): number {
     return this.frameAlpha;
@@ -1669,11 +2113,25 @@ export class Scene {
    * Where a world point is in the frame last drawn, 0..1 from the bottom
    * left: through that frame's centre, shake, turn and size, so whatever is
    * placed there moves exactly with the level.
+   *
+   * With `inArt`, for what stands in the object layer with its text kept
+   * readable, the attempt count: while a mirror portal has the art turned
+   * over, the layer carries it across the view's centre — before the view's
+   * turn — and the label is turned back over (scaleX -1) so it still reads.
+   * It jumps there when the flip ends rather than sliding with it.
+   * [gdp PlayLayer::flipArt :86786-86796; GJBaseGameLayer::updateCamera
+   *  :450594-450608, :450786-450796]
    */
-  viewPoint(x: number, y: number, out: [number, number]): void {
-    const [dx, dy] = turnPoint(x - this.frameCentreX, y - this.frameCentreY, this.frameTurn);
-    out[0] = dx / this.camera.unitsWideAt(this.frameAlpha) + 0.5;
-    out[1] = dy / this.camera.unitsHighAt(this.frameAlpha) + 0.5;
+  viewPoint(x: number, y: number, out: [number, number], inArt = false): void {
+    const size = VIEW_SIZE;
+    size[0] = this.camera.unitsWideAt(this.frameAlpha);
+    size[1] = this.camera.unitsHighAt(this.frameAlpha);
+    viewPointOf(x, y, this.frameCentreX, this.frameCentreY, this.frameTurn, size, inArt && this.artMirrored, out);
+  }
+
+  /** Whether the level's art is turned over by a mirror portal (viewPoint). */
+  get mirroredArt(): boolean {
+    return this.artMirrored;
   }
 
   /**
@@ -1736,6 +2194,9 @@ export class Scene {
     // while the camera makes its way to the corridor.
     const sim = this.sim;
     const art = sim ? corridorArt(this.camera, sim.corridorHeight, sim.corridorSlide, this.frameAlpha) : { floor: 0, ceiling: null };
+    // The layers' edge shadows, where this frame's view puts them.
+    // [gdp GJBaseGameLayer::preUpdateVisibility :452640-452661]
+    this.scenery.placeShadows(this.camera, art.floor, this.frameAlpha, this.frameCentreX);
     const n = this.scenery.buildGround(this.camera, this.colors, art.floor, this.frameAlpha);
     this.batch.draw(this.scenery.data, n);
     // The corridor's ceiling, when it is on the screen. Drawn with the ground
@@ -1757,10 +2218,8 @@ export class Scene {
   private buildWaves(view: { x0: number; y0: number; x1: number; y1: number }, alpha: number): void {
     this.frameWaves = null;
     const white = this.effects?.quad(EFFECT_FRAMES.white);
-    if (!white || !this.sim || this.waves.size === 0) {
-      this.waves.clearBuild();
-      return;
-    }
+    // The screen's measure first: a dual's ghost is placed by it too, with
+    // or without a circle alive.
     const scene = this.waveScene;
     scene.view = view;
     const wide = this.camera.unitsWideAt(alpha);
@@ -1769,6 +2228,10 @@ export class Scene {
     this.waveScreenWide = wide * scene.zoom;
     this.waveScreenHigh = this.camera.unitsHighAt(alpha) * scene.zoom;
     this.waveAlpha = alpha;
+    if (!white || !this.sim || this.waves.size === 0) {
+      this.waves.clearBuild();
+      return;
+    }
     this.waves.build(white, scene);
     if (this.waves.runs > 0) this.frameWaves = this.waves;
   }
@@ -1831,6 +2294,8 @@ export class Scene {
       // starts and stops with it.
       objectFade: list ? (i) => list.objectFade(i) : undefined,
       groupAlphaOf: triggers ? (g) => triggers.groupAlphaOf(g) : undefined,
+      // [gdp GJBaseGameLayer::createParticle :458879-458880]
+      lowDetail: this.lowDetail,
     }).data;
   }
 
@@ -1885,6 +2350,61 @@ export class Scene {
   }
 
   /**
+   * The lightning bolts, additive lines in the object layer at z 0.
+   * [gdp GJBaseGameLayer::lightningFlash :433269-433287; cocos2d::
+   *  CCLightning::draw :34158-34207]
+   */
+  private drawLightning(): void {
+    const white = this.effects?.quad(EFFECT_FRAMES.white);
+    if (!this.batch || !white || this.lightning.size === 0) return;
+    const n = this.lightning.build(white, this.waveScene.unitsPerPixel);
+    if (n > 0) this.batch.draw(this.lightning.buffer, n);
+  }
+
+  /**
+   * The speed streaks, on the game layer itself at z 100: over the level
+   * and its own circles, standing on the screen whatever the camera does.
+   * Its node sits 10 past the screen's right edge, half way up.
+   * [gdp GJBaseGameLayer::playSpeedParticle :431590-431606]
+   */
+  private drawSpeedBursts(): void {
+    if (!this.batch || this.speedBursts.size === 0) return;
+    const at = this.wavePoint;
+    this.waveScene.screenToLevel(this.waveScreenWide + SPEED_BURST_RIGHT, this.waveScreenHigh / 2, at);
+    const n = this.speedBursts.build(this.lastDelta, at[0], at[1], 1 / this.waveScene.zoom, -this.frameTurn);
+    if (n > 0) this.batch.draw(this.speedBursts.data, n);
+  }
+
+  /**
+   * The gravity lines, the play layer's own children at z 0: on the screen
+   * over the whole level, whatever the camera does.
+   * [gdp PlayLayer::playGravityEffect :94121]
+   */
+  private drawGravityEffect(): void {
+    if (!this.batch || this.gravityEffect.size === 0) return;
+    const quad = this.effects?.quad(GRAVITY_LINE_FRAME);
+    if (!quad) return;
+    const n = this.gravityEffect.build(quad, this.waveScreenWide, this.waveScreenHigh, this.waveScene.screenToLevel);
+    if (n > 0) this.batch.draw(this.gravityEffect.data, n);
+  }
+
+  /**
+   * The fireworks' sparks, on the play layer at z 13: over its circles,
+   * standing on the screen. [gdp PlayLayer::spawnFirework :87258-87260]
+   */
+  private drawFireworks(): void {
+    if (!this.batch || this.fireworks.size === 0) return;
+    const n = this.fireworks.build(this.lastDelta, this.waveScene.screenToLevel, 1 / this.waveScene.zoom, -this.frameTurn);
+    if (n > 0) this.batch.draw(this.fireworks.data, n);
+  }
+
+  private drawSpiderDashes(seconds: number): void {
+    if (!this.batch || this.spiderDashes.size === 0) return;
+    const n = this.spiderDashes.build(seconds, this.sheetAtlas);
+    if (n > 0) this.batch.draw(this.spiderDashes.data, n);
+  }
+
+  /**
    * The Ghost Trail's copies. Each goes into the object layer one under the
    * player's own z of 59 — z 58, over B1 with its particle systems and
    * gradients, the particles under the player and the dash sprite, and just
@@ -1892,12 +2412,6 @@ export class Scene {
    *  :59230-59233, :59276-59281 (the PlayerObject's z − 1);
    *  GJBaseGameLayer::createPlayer :417928-417931 (z 59)]
    */
-  private drawSpiderDashes(seconds: number): void {
-    if (!this.batch || this.spiderDashes.size === 0) return;
-    const n = this.spiderDashes.build(seconds, this.sheetAtlas);
-    if (n > 0) this.batch.draw(this.spiderDashes.data, n);
-  }
-
   private drawGhosts(seconds: number): void {
     if (!this.batch || !this.player.ready) return;
     const n = this.ghosts.build(seconds, this.player);
@@ -1905,22 +2419,80 @@ export class Scene {
   }
 
   /**
-   * The dust, the landing puff, the exhaust and the dash spray, stepped and
-   * baked: how many instances there are, `playerParticles.underCount` of them
-   * drawn under the player and the rest over it.
+   * The level's glitter, stepped and baked at the middle of the view: it
+   * emits while a player has been put in a flying mode, BG Effect Off has
+   * not hidden it and Low Detail Mode is off.
+   * [gdp PlayLayer::updateEffectPositions :91821-91835; toggleGlitter
+   *  :87773-87788; toggleBGEffectVisibility :92292-92303]
    */
-  private stepPlayerParticles(alpha: number): number {
+  private stepGlitter(alpha: number): void {
+    this.frameGlitter = 0;
     const sim = this.sim;
-    if (!sim || !this.playerParticles.ready) return 0;
+    if (!sim || !this.glitter.ready) return;
     const visual = this.live?.triggers.visual;
-    if (visual?.hidePlayer || visual?.options.hidePlayer1 || this.mods.hidePlayer) return 0;
-    if (visual?.bgEffectHidden) return 0;
-    if (!this.particlesEnabled) return 0;
     const colours = this.colors;
-    const strong = playerChannelColours(colours ? colours.iconColour(1) : DEFAULT_ICON_1, colours ? colours.iconColour(2) : DEFAULT_ICON_2);
-    this.playerParticles.tint(strong.p1, strong.p2);
-    const state = this.interpolated(sim.state, alpha);
-    return this.playerParticles.update(state, this.lastDelta, state.flipped, this.swingFires.of(1).burning);
+    const c1 = colours ? colours.iconColour(1) : DEFAULT_ICON_1;
+    const c2 = colours ? colours.iconColour(2) : DEFAULT_ICON_2;
+    const centre = this.camera.centre(alpha);
+    const zoom = this.camera.zoomAt(alpha);
+    this.frameGlitter = this.glitter.frame({
+      dt: this.lastDelta,
+      x: centre.x,
+      y: centre.y,
+      screenWide: this.camera.unitsWideAt(alpha) * zoom,
+      screenHigh: this.camera.unitsHighAt(alpha) * zoom,
+      emitting: this.particlesEnabled && glitterEmits(!!visual?.glitter, !!visual?.bgEffectHidden, this.lowDetail),
+      colour: playerChannelColours(c1, c2).p1,
+    });
+  }
+
+  /**
+   * The dust, the landing puff, the exhaust and the dash spray of each
+   * player, stepped and baked: `frameParticles` instances for player 1,
+   * `frameUnder` of them drawn under the players and the rest over them, and
+   * the same for player 2.
+   *
+   * Hiding a player clears its own particles and stops them until it shows
+   * again, and the end of a dual takes player 2's away at once. Player 2 is
+   * fed as it stands, not part-way between ticks: the scene draws it so.
+   * [gdp PlayerObject::toggleVisibility :148249-148255 (resetAllParticles
+   *  :142181-142198), per player from the layer :429686-429698;
+   *  removeAllParticles :141897-141916]
+   */
+  private stepPlayerParticles(alpha: number): void {
+    this.frameParticles = 0;
+    this.frameUnder = 0;
+    this.frameParticles2 = 0;
+    this.frameUnder2 = 0;
+    const sim = this.sim;
+    if (!sim || !this.playerParticles.ready) return;
+    const second = sim.state2;
+    if (!second) this.playerParticles2.frame(null, false, 0);
+    const visual = this.live?.triggers.visual;
+    // One flag per player. [gdp PlayerObject::toggleVisibility :148214-148219]
+    const hide1 = this.mods.hidePlayer || !!visual?.hidden1;
+    const hide2 = this.mods.hidePlayer || !!visual?.hidden2;
+    // BG Effect Off is the glitter's alone (stepGlitter): the game's
+    // toggleBGEffectVisibility touches no system of the player's.
+    // [gdp PlayLayer::toggleBGEffectVisibility :92292-92303]
+    const off = !this.particlesEnabled;
+    const colours = this.colors;
+    const c1 = colours ? colours.iconColour(1) : DEFAULT_ICON_1;
+    const c2 = colours ? colours.iconColour(2) : DEFAULT_ICON_2;
+    if (hide1 || !off) {
+      const strong = playerChannelColours(c1, c2);
+      this.playerParticles.tint(strong.p1, strong.p2);
+      const state = this.interpolated(sim.state, alpha);
+      this.frameParticles = this.playerParticles.frame(state, hide1, this.lastDelta, this.swingFires.of(1).burning);
+      this.frameUnder = Math.min(this.frameParticles, this.playerParticles.underCount);
+    }
+    if (second && (hide2 || !off)) {
+      // Player 2 wears the pair the other way round, as its icon does.
+      const strong = this.mods.sameDualColour ? playerChannelColours(c1, c2) : playerChannelColours(c2, c1);
+      this.playerParticles2.tint(strong.p1, strong.p2);
+      this.frameParticles2 = this.playerParticles2.frame(second, hide2, this.lastDelta, this.swingFires.of(2).burning);
+      this.frameUnder2 = Math.min(this.frameParticles2, this.playerParticles2.underCount);
+    }
   }
 
   /**
@@ -1932,7 +2504,7 @@ export class Scene {
   private drawPlayer(alpha: number): void {
     const sim = this.sim;
     if (!sim || !this.batch || !this.player.ready) return;
-    if (this.live?.triggers.visual.hidePlayer || this.mods.hidePlayer) return;
+    if (this.mods.hidePlayer) return;
     const state = this.interpolated(sim.state, alpha);
     const second = sim.state2;
     // Every frame, not only when the mode changes. The menus and the icon kit
@@ -1941,24 +2513,26 @@ export class Scene {
     // cube, still alive under the level, kept swapping in a random icon's page
     // and the player drew nothing for seconds at a time. When the right pages
     // are already bound this returns at once.
-    this.bindUploaded(this.playerPages(state.mode, second ? second.mode : null));
+    // A dual's ghost, once its player is gone, takes that player's place.
+    this.bindUploaded(this.playerPages(state.mode, second ? second.mode : this.exitGhosts.mode));
     // The icon wears the colours as chosen, not the level's P1 and P2, which
     // are strengthened copies; only its outline is strengthened, which the
     // renderer works out from the pair. [gdp createPlayer :417905-417930]
     const [p1, p2] = this.playerIconColours();
     const seconds = sim.tick / TICK_RATE;
-    const options = this.live?.triggers.visual.options;
+    // One flag per player. [gdp PlayerObject::toggleVisibility :148214-148219]
+    const shown = this.live?.triggers.visual;
     // A spider jump's flash and pop, on the same clock as its gust.
     const looks = this.spiderLooks;
     const lookAt = this.frameSeconds + this.afterlife;
-    if (!options?.hidePlayer1) {
+    if (!shown?.hidden1) {
       const look = looks.active(1, lookAt) ? looks.look(1, p1, p2, lookAt) : undefined;
       const n = state.dead
         ? this.buildDying(1, state, p1, p2, seconds, lookAt)
         : this.player.build(state, p1, p2, seconds, look, this.swingFires.of(1).look(lookAt));
       if (n > 0) this.batch.draw(this.player.data, n);
     }
-    if (second && !options?.hidePlayer2) {
+    if (second && !shown?.hidden2) {
       // Player 2 wears the same icons with the two colours the other way round:
       // its first colour is the player's second and its second the first. The
       // game builds it from the same two lookups in the opposite order.
@@ -1968,7 +2542,7 @@ export class Scene {
       const look = looks.active(2, lookAt) ? looks.look(2, c1, c2, lookAt) : undefined;
       const n = second.dead
         ? this.buildDying(2, second, c1, c2, seconds, lookAt)
-        : this.player.build(second, c1, c2, seconds, look, this.swingFires.of(2).look(lookAt));
+        : this.player.build(second, c1, c2, seconds, look, this.swingFires.of(2).look(lookAt), 2);
       if (n > 0) this.batch.draw(this.player.data, n);
     }
   }
@@ -1987,7 +2561,7 @@ export class Scene {
   private buildDying(which: 1 | 2, state: PlayerState, c1: Rgb, c2: Rgb, seconds: number, clock: number): number {
     const fade = this.deaths.iconOpacity(which, clock);
     if (fade <= 0) return 0;
-    const n = this.player.build({ ...state, dead: false }, c1, c2, seconds, undefined, null);
+    const n = this.player.build({ ...state, dead: false }, c1, c2, seconds, undefined, null, which);
     if (fade >= 1) return n;
     const data = this.player.data;
     if (!this.playerBytes || this.playerBytes.buffer !== data.buffer) this.playerBytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -2025,7 +2599,7 @@ export class Scene {
     if (!this.bindUploaded(this.playerPages(sim.state.mode, second ? second.mode : null))) return;
     const [p1, p2] = this.playerIconColours();
     const [c1, c2] = want.which === 2 && !this.mods.sameDualColour ? [p2, p1] : [p1, p2];
-    const n = this.player.build(state, c1, c2, sim.tick / TICK_RATE, undefined, null);
+    const n = this.player.build(state, c1, c2, sim.tick / TICK_RATE, undefined, null, want.which);
     const gl = this.gl.gl;
     const px = Math.max(1, Math.min(DEATH_CAPTURE_MAX_PX, Math.ceil(want.size * DEATH_CAPTURE_PX_PER_UNIT)));
     // A lost context takes both with it.
@@ -2091,6 +2665,8 @@ export class Scene {
     this.lerpedState.x = lerp(this.prevPose.x, this.pose.x, alpha);
     this.lerpedState.y = lerp(this.prevPose.y, this.pose.y, alpha);
     this.lerpedState.rotation = lerpAngle(this.prevPose.rotation, this.pose.rotation, alpha);
+    // Not a plain field on the simulation's player, so the copy above misses it.
+    this.lerpedState.flipping = state.flipping;
     return this.lerpedState;
   }
 

@@ -70,6 +70,11 @@ import {
   PAD_BASE_VELOCITY,
   PAD_SLOW_MODE_FACTOR,
   PLATFORMER_ACCEL_FRAMES,
+  SLIDE_AIR_CONTROL,
+  SLIDE_EASE,
+  SLIDE_RUN_MIN_SHARE,
+  SLOPE_PLATFORMER_ICE_ANGLE,
+  SLOPE_PLATFORMER_STEEP_ANGLE,
   PLATFORMER_DECEL_FRAMES,
   PLATFORMER_LAND_DELAY,
   PLATFORMER_MAX_SPEED_FACTOR,
@@ -127,6 +132,8 @@ import {
   PLATFORM_LAUNCH_MIN,
 } from "./constants";
 import { DEG, slerp2D } from "./geometry";
+import { squashOnSide, squashRunning, squashScale, type JumpSquash } from "./platformerJump";
+import { drawnSize } from "./sizeTween";
 import {
   EVENT_BALL_SWITCH,
   EVENT_DASH_STOP,
@@ -171,6 +178,11 @@ export interface PlayerWorld {
    * gd-ida-decomp.cpp:462648-462649]
    */
   readonly dual: boolean;
+  /**
+   * Whether a mirror portal's flip is mid-tween; absent is not.
+   * [gdp PlayerObject::levelFlipping :145142-145153]
+   */
+  readonly flipping?: boolean;
   /** kA32, which both players carry as +1169. [resetLevelVariables :462956-462959] */
   readonly fixGravityBug: boolean;
   /** The mod menu's jump hack (SimCheats.jumpHack); absent is off. */
@@ -193,6 +205,12 @@ export interface PlayerWorld {
    * [gdp GameObject::getLastPosition :173378-173381]
    */
   objectRise?(i: number, swapped: boolean): number;
+  /**
+   * How far a rescale of this step moved object `i`'s edges out from its
+   * centre along the player's y (the world's x with `swapped`); 0 for one
+   * not rescaled this step. [gdp GameObject::getScalePosDelta :168905-168930]
+   */
+  objectScaleRise?(i: number, swapped: boolean): number;
 }
 
 /**
@@ -343,6 +361,13 @@ export class Player implements PlayerState {
    * :151189, :155852; cleared :150197, :152823 and the other toggles]
    */
   streakArmed = false;
+  /**
+   * +1897: a ground mode just landed off a jump, pad, orb or flip. Practice's
+   * automatic checkpoint reads it and clears it each step.
+   * [gdp PlayerObject::hitGround :150192-150196 (set); updateCheckpointTest
+   *  :150772-150776 (read, cleared); resetObject :153634 (cleared)]
+   */
+  checkpointLanding = false;
 
   // --- updateTimeMod -------------------------------------------------------
   playerSpeed = SPEED_PARAMS[1].playerSpeed;
@@ -404,6 +429,25 @@ export class Player implements PlayerState {
    * gd-ida-decomp.cpp:159446-159466; read by updateMove :149048]
    */
   leftPressedLast = false;
+  /**
+   * +2075: an Options trigger has taken the controls away. A press or release
+   * is then only noted (downJump, downDir) and does nothing else.
+   * [gdp PlayerObject::disablePlayerControls :159619-159634, pushButton
+   *  :160440-160443, releaseButton :159511-159512, switchedDirTo :159443;
+   *  cleared by enablePlayerControls :160568 and resetObject :153602]
+   */
+  controlsOff = false;
+  /**
+   * The button map (+2412): what is down as the player was last told, kept
+   * while the controls are off so that giving them back can press it again.
+   * `downDir` is 2 for left, 3 for right, 0 for neither: pressing one
+   * direction forgets the other. A Player Control trigger's release forgets
+   * its button here too; taking the controls away does not.
+   * [gdp pushButton :160435-160439, switchedDirTo :159435-159442,
+   *  releaseButton :159506-159510 (+2436 set only by disablePlayerControls)]
+   */
+  downJump = false;
+  downDir: 0 | 2 | 3 = 0;
 
   // --- rings -------------------------------------------------------------------
   /**
@@ -567,6 +611,13 @@ export class Player implements PlayerState {
    */
   groundSlope = -1;
   /**
+   * +1284: the slope a platformer player is being taken along by, -1 for
+   * none: the slope last landed on, kept until a pass ends off the ground.
+   * [gdp PlayerObject::postCollision :158851-158854, :158920-158921;
+   *  resetObject :153575]
+   */
+  carrySlope = -1;
+  /**
    * +1368: the last pass put the player back on a block that moved away from
    * its feet. While it is set the next pass looks among the moving blocks for
    * one it is still on (testForMoving), and a falling cube does not start to
@@ -603,6 +654,83 @@ export class Player implements PlayerState {
   slopeUpsideDown = false;
   /** m_slopeStartTime, as a tick: set when a player not already on a slope attaches to one. */
   slopeStartTick = -1e9;
+  /** +1176: the y velocity it came onto the slope with, set with slopeStartTick. [:157791-157794] */
+  slopeStartYVel = 0;
+  /** The slope stood on is an Ice Block (key 137, the object's +1109). [gdp objectFromVector :184171-184174] */
+  slopeIce = false;
+
+  // --- a platformer's slide down a steep slope -------------------------------
+  /**
+   * +1288 and +1292, set with groundSlope when a slope that is not upside
+   * down is landed on: its angle in radians, and whether it rises to the
+   * right (the object's +936), the other way round while gameplay is turned.
+   * [gdp collidedWithSlopeInternal :157837-157844]
+   */
+  groundSlopeAngle = 0;
+  groundSlopeUphill = false;
+  /**
+   * +2313 and +2314: a platformer player is on, or was just on, a slope
+   * steeper than 40° that is not upside down for it and is no Grip Slope, and
+   * slides down it to the left, or to the right. performSlideCheck sets them
+   * late in every collision pass.
+   * [gdp PlayerObject::performSlideCheck, gd-ida-decomp.cpp:142631-142674]
+   */
+  slideLeft = false;
+  slideRight = false;
+  /** +2315: the last slide was to the left. [gdp updateMove :149291] */
+  slideLeftLast = false;
+  /**
+   * +2248: a slide has pushed the player and the push has not run out: the x
+   * velocity then eases at 0.1 with nothing held. It ends once the slide is
+   * over and the player moves against it, or stops.
+   * [gdp performSlideCheck :142666; updateMove :149284-149287, :149400-149411,
+   *  :149452-149456]
+   */
+  slideMoving = false;
+  /** +2320: the sliding slope's angle in degrees. [gdp performSlideCheck :142665] */
+  slideAngle = 0;
+  /** +2296, as a tick: when the slide's side last changed. [gdp performSlideCheck :142663-142664] */
+  slideStartTick = 0;
+  /**
+   * +2284: the jumps taken off slides since the player last stood on ground
+   * that is no slide. A slide jump is allowed with at most one taken, and
+   * each one after the first is lower. Landing on a slope that rises to the
+   * right at a radian or more sets it to 3.
+   * [gdp updateJump :155741-155810; preCollision :154039-154043;
+   *  collidedWithSlopeInternal :157845-157846; the wall :152333-152358]
+   */
+  slideJumps = 0;
+  /**
+   * +2288, as a tick: when slideJumps last went back to 0. For half a second
+   * after it, steering in the air against the last slide speeds up slowly.
+   * [gdp updateMove :149057-149069]
+   */
+  slideJumpTick = 0;
+  /** +2280: on the ground when this collision pass began. [gdp preCollision :154036-154038] */
+  wasOnGround2 = false;
+  /**
+   * +2249 and +2256: running down a slide at 0.95 of the top speed or more
+   * raises the top speed by a bonus that grows while the run lasts. A landing
+   * ends the run; the bonus stays until the player turns against the slide
+   * or leaves the slope.
+   * [gdp updateMove :149089-149125; hitGround :150095; switchedDirTo
+   *  :159450-159470]
+   */
+  slopeRun = false;
+  slopeRunSpeed = 0;
+  /**
+   * +2312: the player left a slope still holding the way it slid, with a run
+   * bonus: the x velocity keeps easing, slowly, even with a button held, and
+   * a slide jump taken faster than the top speed is higher for it.
+   * [gdp postCollision :158505-158520; updateMove :149266-149267,
+   *  :149440-149446; updateJump :155801-155805]
+   */
+  slideMomentum = false;
+  /**
+   * +2056: how fast the x velocity eases with nothing held, growing from 0.2
+   * while nothing is. [gdp updateMove :149201-149226, :149233]
+   */
+  idleEase = 0;
   /** +2304, as a tick: the pass the player last left a slope on. */
   slopeEndTick = -1e9;
 
@@ -661,6 +789,36 @@ export class Player implements PlayerState {
   dashArtClock = 0;
   /** The icon's spin while dashing, in degrees a second, clockwise; 0 for a mode that does not spin. */
   dashSpinRate = 0;
+  /**
+   * The platformer's standing-jump squash on the icon, or null for none
+   * (platformerJump.ts). Only a look: nothing in the physics reads it.
+   */
+  squash: JumpSquash | null = null;
+  /** PlayerState.burstAt: the clock at the last UFO click's burst, or -1. Only a look. */
+  burstAt = -1;
+  /**
+   * PlayerState.sizeFrom and sizeAt: the scale a size portal's bounce started
+   * from and the clock when it did, or -1 for none (sizeTween.ts). Only a look.
+   * [gdp PlayerObject::togglePlayerScale :150466-150484]
+   */
+  sizeFrom = 1;
+  sizeAt = -1;
+  /**
+   * PlayerState.endEffect: the level's end has taken the player.
+   * [gdp PlayerObject::playingEndEffect :147225-147241]
+   */
+  endEffect = false;
+  /**
+   * PlayerState.streakResets: how many times the streak has been emptied to
+   * start afresh. [gdp PlayerObject::resetStreak :145170-145185]
+   */
+  streakResets = 0;
+  /**
+   * PlayerState.streakCut: how many times leaving dual cut this player's
+   * wave band. Drawing only, so not in the state hash.
+   * [gdp GJBaseGameLayer::toggleDualMode :462665-462666]
+   */
+  streakCut = 0;
 
   // --- spider ------------------------------------------------------------------
   lastSpiderFlipTick = -1e9;
@@ -1109,6 +1267,21 @@ export class Player implements PlayerState {
       // Turning one on starts the streak. [gdp toggleFlyMode :152875;
       //  toggleSwingMode :152612; toggleBirdMode :152975; toggleDartMode :153054]
       if (willFly) this.activateStreak();
+      // Leaving the ship, UFO, wave, swing or spider resets the icon, and
+      // entering the ship or UFO stops the squash itself.
+      // [gdp resetPlayerIcon :148111, called at :152627, :152772, :152883,
+      //  :152981, :153085; toggleFlyMode :152827; toggleBirdMode :152942]
+      if (wasFlying || left === "spider" || mode === "ship" || mode === "ufo") this.stopPlatformerJumpAnimation();
+      // The same five ways out end a size portal's bounce (resetPlayerIcon
+      // closes with updatePlayerScale), and so does the way into the ship,
+      // UFO, wave, robot or spider; the ball's toggle and the swing's way in
+      // leave it running.
+      // [gdp resetPlayerIcon :148142; toggleFlyMode :152876; toggleBirdMode
+      //  :152976; toggleDartMode :153055; toggleRobotMode :153263;
+      //  toggleSpiderMode :152759]
+      if (wasFlying || left === "spider" || mode === "ship" || mode === "ufo" || mode === "wave" || mode === "robot" || mode === "spider") {
+        this.updatePlayerScale();
+      }
     }
     this.mode = mode;
     this.modeIndex = MODE_INDEX[mode];
@@ -1141,11 +1314,39 @@ export class Player implements PlayerState {
    *  the roll :150499-150502; read at collidedWithObjectInternal
    *  :151523-151524]
    */
-  setMini(mini: boolean): void {
+  setMini(mini: boolean, tween = false): void {
     if (this.mini === mini) return;
     if (!mini && this.world.platformer) this.scaleSnapPasses = SCALE_SNAP_PASSES;
+    // The drawn scale bounces to the new size from wherever it is, for a
+    // size portal met in play; a twin taking the other's size, like a reset
+    // or a checkpoint, is set at once (+1601).
+    // [gdp togglePlayerScale :150466-150484; copyAttributes :153307]
+    if (tween) {
+      this.sizeFrom = drawnSize(this);
+      this.sizeAt = this.clock;
+    } else {
+      this.updatePlayerScale();
+    }
     this.mini = mini;
     if (this.isBall && this.spinning) this.runRotateAction();
+  }
+
+  /**
+   * updatePlayerScale: a size portal's bounce, if one is running, is dropped
+   * and the player is drawn at its size.
+   * [gdp PlayerObject::updatePlayerScale :147988-147993]
+   */
+  updatePlayerScale(): void {
+    this.sizeAt = -1;
+  }
+
+  /**
+   * resetStreak: the streak is emptied, unless the level is mid mirror flip.
+   * [gdp PlayerObject::resetStreak :145170-145185]
+   */
+  resetStreak(): void {
+    if (this.flipping) return;
+    this.streakResets++;
   }
 
   /**
@@ -1228,6 +1429,65 @@ export class Player implements PlayerState {
     this.holding = false;
     this.stateRingJump = false;
     if (this.dashing) this.stopDashing();
+  }
+
+  /**
+   * animatePlatformerJump: starts the squash, for a cube with no direction
+   * held that is not sliding down a steep slope. The caller asks whether the
+   * level is a platformer. A sequence still running is not stopped; the new
+   * one, added after it, is the one that shows, from the scale it found.
+   * [gdp PlayerObject::animatePlatformerJump, gd-ida-decomp.cpp:145309-145383]
+   */
+  animatePlatformerJump(k: number): void {
+    if (this.rightHeld || this.leftHeld || this.slideLeft || this.slideRight || !this.isInNormalMode()) return;
+    const from = squashScale(this.squash, this.clock);
+    this.squash = {
+      start: this.clock,
+      k,
+      side: squashOnSide(this.rotation),
+      gravity: this.gravityMod,
+      fromX: from.sx,
+      fromY: from.sy,
+      exit: -1,
+      exitX: 1,
+      exitY: 1,
+    };
+  }
+
+  /**
+   * exitPlatformerAnimateJump: a squash still running eases back to full size
+   * in 0.1 s from where it is; with none running, nothing.
+   * [gdp PlayerObject::exitPlatformerAnimateJump, gd-ida-decomp.cpp:142278-142291]
+   */
+  exitPlatformerAnimateJump(): void {
+    const s = this.squash;
+    if (!s || !squashRunning(s, this.clock)) return;
+    const at = squashScale(s, this.clock);
+    this.squash = { ...s, exit: this.clock, exitX: at.sx, exitY: at.sy };
+  }
+
+  /**
+   * stopPlatformerJumpAnimation: the squash ends and the icon is full size
+   * at once. Only a platformer starts one, so there is nothing to ask.
+   * [gdp PlayerObject::stopPlatformerJumpAnimation, gd-ida-decomp.cpp:142312-142330]
+   */
+  stopPlatformerJumpAnimation(): void {
+    this.squash = null;
+  }
+
+  /**
+   * What resetObject forgets of a steep slope's slide, and the idle ease.
+   * [gdp PlayerObject::resetObject, gd-ida-decomp.cpp:153591-153601, :153612
+   *  (+2056)]
+   */
+  resetSlide(): void {
+    this.idleEase = 0;
+    this.slideLeft = false;
+    this.slideRight = false;
+    this.slideMoving = false;
+    this.slideJumps = 0;
+    this.slideJumpTick = 0;
+    this.slideStartTick = 0;
   }
 
   /** updateJumpVariables: what a ring tests from here on. [gd-ida-decomp.cpp:150814-150822] */
@@ -1573,6 +1833,12 @@ export class Player implements PlayerState {
    *  called with update's a2 × 0.9 :161043]
    */
   private updatePlatformerX(dt: number, dtMove: number): void {
+    // A steep slope's slide, and what one leaves behind, is updateMove's own
+    // arithmetic from the first line to the last.
+    if (this.slideLeft || this.slideRight || this.slideMoving || this.slideMomentum || this.slopeRun) {
+      this.updateSlideX(dtMove);
+      return;
+    }
     const max = this.speedMultiplier * this.playerSpeed * PLATFORMER_MAX_SPEED_FACTOR;
     const dir = this.heldDirection();
     if (this.forceSlide) {
@@ -1591,7 +1857,7 @@ export class Player implements PlayerState {
       }
     }
     if (dir !== 0) {
-      const a = (max / PLATFORMER_ACCEL_FRAMES) * dt;
+      const a = (max / PLATFORMER_ACCEL_FRAMES) * dt * this.slideAirControl(dir < 0);
       this.xVel += dir * a;
       if (this.xVel > max) this.xVel = max;
       if (this.xVel < -max) this.xVel = -max;
@@ -1601,6 +1867,177 @@ export class Player implements PlayerState {
       else if (this.xVel < -d) this.xVel += d;
       else this.xVel = 0;
     }
+  }
+
+  /**
+   * v10, the share of the steering a player in the air gets while it steers
+   * against its last slide (left against a slide to the right, anything else
+   * against one to the left): the float 0.2 with a slide jump still counted,
+   * else rising from 0.2 to 1 over the half second after the count went back
+   * to 0. On the ground, or steering with the slide, 1.
+   * [gdp PlayerObject::updateMove, gd-ida-decomp.cpp:149036-149069]
+   */
+  private slideAirControl(left: boolean): number {
+    if (this.onGround2 || this.slideLeftLast === left) return 1;
+    if (this.slideJumps > 0) return SLIDE_AIR_CONTROL;
+    const since = (this.clock - this.slideJumpTick) / TICKS_PER_SECOND;
+    return since < 0.5 ? Math.fround((since + since) * Math.fround(0.8) + SLIDE_AIR_CONTROL) : 1;
+  }
+
+  /**
+   * updateMove's x velocity for a platformer player that is sliding down a
+   * steep slope (slideLeft, slideRight) or carries what a slide left
+   * (slideMoving, slideMomentum, the run bonus), line for line. `a2` is
+   * update's step × 0.9.
+   *
+   * The top speed is the classic x speed, times the cosine of the slope's
+   * angle going up a slope, plus the run bonus. A held direction adds half
+   * the step to the x velocity while it is under the top speed, one and a
+   * half times that against the way it moves, and less in the air against
+   * the last slide (slideAirControl).
+   *
+   * The slide then pushes down the slope unless the button that way is held
+   * (the steering does that work): 0.4 of half the step at 80° and steeper,
+   * half that at 40°, 0.7 of it for a ship. Moving up the slope the push is
+   * at least the steering times 1.35 to 2.05 by the angle — less 0.25 for a
+   * ship, 0.28 for a ball, 0.2 for a spider, and 0.8 of that with the uphill
+   * button up — so nothing walks up a slide; holding uphill without moving
+   * up yet, the push takes the steering back as well. A player that came
+   * onto the slope out of the air with slide jumps counted first loses a
+   * fifth of its x velocity.
+   *
+   * With nothing held, or a force's push or a run's momentum still on, the x
+   * velocity eases: by 0.1 of itself per 60th of the step after a slide,
+   * 0.05 or 0.2 for a push or momentum (0.15 of that for momentum), and it
+   * eases too whenever it is over the top speed. Under 0.01, or turned
+   * round within the step, it stops and the slide's leftovers are forgotten.
+   * A slide's own mark goes once the slide is over and the player moves
+   * against it.
+   *
+   * The Ice Block's share (+2264) and the moving platform's carry (+2240) are
+   * not modelled here.
+   * [gdp PlayerObject::updateMove, gd-ida-decomp.cpp:149030-149126 (the top
+   *  speed, the steering's share, the run bonus), :149126-149260 (the
+   *  steering and the idle ease), :149261-149287 (the ease's share),
+   *  :149288-149386 (the slide's push), :149387-149457 (the ease); called
+   *  with update's a2 × 0.9 :161043]
+   */
+  private updateSlideX(a2: number): void {
+    const onSlope = this.onSlope;
+    let v5 = this.speedMultiplier * this.playerSpeed;
+    if (onSlope && !this.slopeDescending && !this.slopeUpsideDown) v5 = v5 * Math.fround(Math.cos(Math.fround(this.groundSlopeAngle)));
+    const v9 = this.xVel;
+    const dir = this.heldDirection();
+    const v7 = dir < 0;
+    const v8 = dir > 0;
+    const left = this.slideLeft;
+    const right = this.slideRight;
+    const v87 = this.leftHeld || this.rightHeld || left || right;
+    const v10 = this.slideAirControl(v7);
+    const v13 = v7 ? -1 : 1;
+    const v15 = a2 * 0.5;
+    let v16 = v15 * v10;
+    // The run bonus: down a slide with its button held, at 0.95 of the top
+    // speed or more, on a slope that is not upside down. [:149089-149125]
+    const v17 = ((left && v7) || (right && v8)) && Math.abs(v9) >= v5 * SLIDE_RUN_MIN_SHARE && onSlope && !this.slopeUpsideDown;
+    if (this.slopeRun || v17) {
+      let v18 = 1;
+      if (this.slopeStartYVel < 0) v18 = (this.slopeStartYVel / -15) * Math.fround(0.3) + 1;
+      if (v17) this.slopeRunSpeed += Math.fround(a2 * 0.25) * v18;
+      this.slopeRun = true;
+      v5 += this.slopeRunSpeed;
+    }
+    if ((v7 && v9 > 0) || (v8 && v9 < 0)) v16 *= 1.5;
+    let v12: boolean;
+    let v23: number;
+    if (!v7 && !v8) {
+      // Nothing held: the idle ease, a float that grows with the time idle.
+      // [:149201-149232]
+      const v29 = this.idleEase;
+      const v30 = Math.fround(v29 + 0.2);
+      v23 = v30 >= 1 ? 1 : v30;
+      let v28 = Math.fround(0.2);
+      if (!this.onGround2) {
+        if (this.isShip || this.isBall || this.isUfo) v28 = Math.fround(0.02);
+        else if (this.isRobot || this.isSpider) v28 = Math.fround(0.1);
+        else v28 = Math.fround(0.05);
+      }
+      this.idleEase = Math.fround(v29 + Math.fround(a2 * v28));
+      v12 = true;
+    } else {
+      // [:149234-149257]
+      this.idleEase = 0;
+      if ((v7 && v9 > -v5) || (v8 && v9 < v5)) this.xVel = v9 + v16 * v13;
+      v23 = FORCE_SLIDE_EASE;
+      v12 = false;
+    }
+    // [:149258-149287]
+    const v31 = this.xVel;
+    if (Math.abs(v31) < FORCE_SLIDE_END) this.forceSlide = false;
+    if (this.forceSlide || this.slideMomentum) {
+      v12 = true;
+      v23 = this.world.boostSlide || v87 ? FORCE_SLIDE_EASE : FORCE_SLIDE_EASE_FREE;
+    } else if (this.slideMoving) {
+      v23 = SLIDE_EASE;
+    }
+    const wasMoving = this.slideMoving;
+    // The slide's push. [:149288-149386]
+    if (left || right) {
+      this.slideLeftLast = left;
+      const v34 = left ? -1 : 1;
+      // With no slope under a slide to the left the angle counts as 40°.
+      let v35 = -1;
+      if (left && !v7) v35 = this.slopeIdx < 0 ? SLOPE_PLATFORMER_ICE_ANGLE : this.slideAngleNow();
+      else if (right && !v8) v35 = this.slideAngleNow();
+      if (v35 >= 0) {
+        const v36 = (v35 - 40) / 40;
+        let v37 = v15 * (v36 * 0.5 + 0.5) * Math.fround(0.4);
+        if (this.isShip) v37 = v37 * Math.fround(0.7);
+        if ((left && v31 > 0) || (right && v31 < 0)) {
+          let v38 = v36 * Math.fround(0.7) + Math.fround(1.35);
+          if (this.isShip) v38 -= 0.25;
+          else if (this.isBall) v38 -= Math.fround(0.28);
+          else if (this.isSpider) v38 -= Math.fround(0.2);
+          if ((left && !v8) || (right && !v7)) v38 = v38 * Math.fround(0.8);
+          const v40 = v16 * v38;
+          if (Math.abs(v40) > Math.abs(v37)) v37 = v40;
+        } else if (right ? !((!left || !v8) && !v7) : left && v8) {
+          v37 = v37 + v16;
+        }
+        // [:149363-149371]
+        if (onSlope && !this.wasOnGround2 && this.slideJumps > 0 && !this.slopeUpsideDown) this.xVel = v31 * Math.fround(0.8);
+        v12 = false;
+        this.xVel = this.xVel + v37 * v34;
+      }
+    }
+    // The slide's mark goes once the slide is over and the player moves
+    // against it. [:149387-149411]
+    if (wasMoving && !left && !right && (this.slideLeftLast ? this.xVel > 0 : this.xVel < 0)) this.slideMoving = false;
+    // The ease, and the stop. [:149412-149457]
+    const x = this.xVel;
+    const turned = (v: number) => (v9 > 0 && v < 0) || (v9 < 0 && v > 0);
+    let forget = false;
+    if (v12 || Math.abs(x) > v5) {
+      const v46 = x + -(v23 * x) * a2 * (this.slideMomentum ? Math.fround(0.15) : 1);
+      this.xVel = v46;
+      if (Math.abs(v46) < FORCE_SLIDE_STOP || turned(v46)) {
+        this.xVel = 0;
+        forget = true;
+      }
+    } else if (Math.abs(x) < FORCE_SLIDE_STOP || turned(x)) {
+      forget = true;
+    }
+    if (forget) {
+      this.forceSlide = false;
+      this.slideMoving = false;
+      this.slideMomentum = false;
+    }
+  }
+
+  /** The slope's angle in degrees as the slide's push reads it, held to 40..80. [gdp updateMove :149300-149315] */
+  private slideAngleNow(): number {
+    const v35 = Math.abs(Math.fround(Math.fround(this.slopeAngle) * 57.296));
+    return v35 > SLOPE_PLATFORMER_STEEP_ANGLE ? SLOPE_PLATFORMER_STEEP_ANGLE : v35 > SLOPE_PLATFORMER_ICE_ANGLE ? v35 : SLOPE_PLATFORMER_ICE_ANGLE;
   }
 
   /**
@@ -1638,6 +2075,8 @@ export class Player implements PlayerState {
       if (dir < 0 && !was) this.doReversePlayer(true);
       else if (dir > 0 && was) this.doReversePlayer(false);
       if (this.reversed !== was) {
+        // Turning round ends the squash. [gdp updateMove :149506]
+        if (this.world.platformer) this.exitPlatformerAnimateJump();
         if (!normal || this.spinning) {
           if (this.isShip || this.isUfo) this.rotation = -this.rotation;
         } else {
@@ -1646,9 +2085,12 @@ export class Player implements PlayerState {
         }
       }
     }
-    const held = this.leftHeld || this.rightHeld;
+    // v87: a slide counts as a direction held. [:149041-149045]
+    const held = this.leftHeld || this.rightHeld || this.slideLeft || this.slideRight;
     if (normal && this.xVel !== 0 && !this.spinning && held && Math.abs(this.yVel) > 1) {
       this.runRotateAction();
+      // And so does starting to steer. [gdp updateMove :149558-149559]
+      if (this.world.platformer) this.exitPlatformerAnimateJump();
     } else if (
       normal &&
       !held &&
@@ -1668,6 +2110,12 @@ export class Player implements PlayerState {
 
   updateJump(dt: number): void {
     const flipMod = this.flipMod();
+    // A platformer player on a slope of 80° or more, or of 40° or more that
+    // is an Ice Block, has no jump. [gdp updateJump :155439-155447]
+    if (this.world.platformer && this.onSlope) {
+      const v8 = Math.abs(Math.fround(Math.fround(this.slopeAngle) * 57.296));
+      if (v8 >= SLOPE_PLATFORMER_STEEP_ANGLE || (v8 >= SLOPE_PLATFORMER_ICE_ANGLE && this.slopeIce)) this.onGround = false;
+    }
     const jumpBuffered = this.holding;
     // Robot needs a fresh press; everything else auto-jumps while held. [gdp line 110]
     const jumpBufferedAndRingJump = jumpBuffered && (this.stateRingJump || !this.isRobot);
@@ -1741,9 +2189,12 @@ export class Player implements PlayerState {
               this.setYVelocity(this.yVel > v39 ? v39 : this.yVel);
             }
             this.world.emit("jump", this.playerNo, undefined, "ufo");
-            // UFO Jump. [gdp updateJump :155700-155702]
-            this.world.gameEvent?.(EVENT_UFO_JUMP, this.playerNo);
           }
+          // Every click bursts and raises UFO Jump, whether or not it beat
+          // the velocity the UFO already had. [gdp updateJump :155691-155703
+          //  (LABEL_210, reached from both branches)]
+          this.playBurstEffect();
+          this.world.gameEvent?.(EVENT_UFO_JUMP, this.playerNo);
         }
         const v41 = this.fallingBugged() ? UFO_GRAVITY_FALLING : UFO_GRAVITY_RISING;
         // [:155674-155681]
@@ -1797,7 +2248,20 @@ export class Player implements PlayerState {
       // v50: the step's gravity, a float. [:155914]
       const v50 = Math.fround(floatC * dt);
       const grounded = this.onGround || (this.world.jumpHack === true && this.stateRingJump);
-      if (grounded && jumpBufferedAndRingJump && !this.dashing) {
+      // A slide with its own button up makes the jump a slide jump: one is
+      // allowed with at most one already taken. A slide to the other side of
+      // the last one, on a slope that does not rise to the right, starts the
+      // count again. [gdp updateJump :155741-155758]
+      const steer = this.heldDirection();
+      let slideJump = false;
+      let slideJumpOk = true;
+      if ((this.slideLeft && steer >= 0) || (this.slideRight && steer <= 0)) {
+        if (this.slideLeftLast !== this.slideLeft && !this.groundSlopeUphill) this.slideJumps = 0;
+        slideJump = true;
+        slideJumpOk = this.slideJumps <= 1;
+      }
+      // [:155759-155770: the spider's jump first, then a platformer's count]
+      if (grounded && jumpBufferedAndRingJump && !this.dashing && (this.isSpider || !this.world.platformer || slideJumpOk)) {
         if (this.isSpider) {
           this.world.spiderJump(this);
         } else {
@@ -1809,8 +2273,25 @@ export class Player implements PlayerState {
           this.robotHold = 0;
           // [:155852]
           this.streakArmed = true;
+          // A jump off anything but a slide starts the count again.
+          // [:155780-155784]
+          if (!this.slideLeft && !this.slideRight && this.slideJumps > 0) {
+            this.slideJumps = 0;
+            this.slideJumpTick = this.clock;
+          }
           let yStart = this.yStart;
           if (this.isRobot) yStart *= ROBOT_JUMP_FACTOR;
+          // A slide jump: higher by the x speed over the top speed with a
+          // run's momentum faster than it, else lower by 0.3 for each one
+          // already taken; then it counts. [:155797-155811]
+          if (this.world.platformer && slideJump) {
+            const taken = this.slideJumps;
+            const top = this.speedMultiplier * this.playerSpeed;
+            const run = Math.abs(this.xVel);
+            if (this.slideMomentum && run > top) yStart = yStart + run / top;
+            else if (taken > 0) yStart = yStart * Math.fround(1 - Math.fround(taken * 0.3));
+            this.slideJumps = taken + 1;
+          }
           // [:155785-155814]
           this.setYVelocity(Math.fround(Math.fround(yStart * flipMod) * v16));
           if (this.wasOnSlope || this.onSlope) {
@@ -1840,6 +2321,8 @@ export class Player implements PlayerState {
           //  :155874-155901]
           const event = this.isRobot ? EVENT_ROBOT_BOOST_START : this.isBall ? EVENT_BALL_SWITCH : EVENT_NORMAL_JUMP;
           this.world.gameEvent?.(event, this.playerNo);
+          // [gdp updateJump :155908-155909]
+          if (this.world.platformer) this.animatePlatformerJump(1);
         }
       } else if (this.maybeIsBoosted) {
         // [:155914-155936]
@@ -1983,6 +2466,16 @@ export class Player implements PlayerState {
       this.onGround = false;
       this.runRotateAction();
     }
+    // Off the slope with a run bonus and the way it slid still held: the bonus
+    // becomes momentum. [:158505-158520]
+    if (this.slopeRunSpeed > 0) {
+      const dir = this.heldDirection();
+      if (dir < 0 ? this.slideLeftLast : dir > 0 && !this.slideLeftLast) {
+        this.slopeRun = false;
+        this.slopeRunSpeed = 0;
+        this.slideMomentum = true;
+      }
+    }
     // [:158523-158526]
     this.currentSlopeYVel = 0;
     this.slopeVelocity = 0;
@@ -2044,6 +2537,8 @@ export class Player implements PlayerState {
   flipGravity(flipped: boolean): void {
     if (this.flipped === flipped) return;
     this.flipped = flipped;
+    // A size portal's bounce ends with the turn. [gdp flipGravity :151178]
+    this.updatePlayerScale();
     // Gravity Inverted / Restored for Event triggers. [gdp PlayerObject::
     //  flipGravity :151141-151147]
     this.world.gameEvent?.(flipped ? EVENT_GRAVITY_INVERTED : EVENT_GRAVITY_RESTORED, this.playerNo);
@@ -2230,6 +2725,8 @@ export class Player implements PlayerState {
     // still counts as running (+1480). [:160263-160266]
     if (this.isBall) this.runBallRotation2();
     else this.runRotateAction();
+    // [gdp ringJump :160267-160268]
+    if (this.world.platformer && !this.spinning) this.animatePlatformerJump(1);
     // [:160271]
     this.activateStreak();
     if (this.isBall || this.isSpider) {
@@ -2311,6 +2808,8 @@ export class Player implements PlayerState {
     }
     this.lastFloorObj = objIdx;
     this.setYVelocity(0);
+    // A steep slope's run ends with the landing; its bonus stays. [:150095]
+    this.slopeRun = false;
     // Where it met the ground, for the camera; a hitGroundNoJump keeps it too.
     // [:150189-150190]
     this.lastGroundY = this.worldY;
@@ -2334,7 +2833,11 @@ export class Player implements PlayerState {
     }
     // Landing off a jump, pad or flip stops the streak softly; a flying
     // player keeps it. [:150191-150197]
-    if (!this.isFlying && this.streakArmed) this.deactivateStreak(false);
+    if (!this.isFlying && this.streakArmed) {
+      this.deactivateStreak(false);
+      // [gdp PlayerObject::hitGround :150192-150196]
+      this.checkpointLanding = true;
+    }
     this.streakArmed = false;
   }
 
@@ -2361,9 +2864,34 @@ export class Player implements PlayerState {
    * the air roll, the slope's speed — and the angle stays where it is.
    * [gdp PlayerObject::stopRotation, gd-ida-decomp.cpp:142347-142357]
    */
-  /** activateStreak: the streak lays again. [gdp PlayerObject::activateStreak :147620-147650] */
+  /**
+   * activateStreak: the streak lays again, unless the level is mid mirror
+   * flip. [gdp PlayerObject::activateStreak :147620-147650 (levelFlipping at
+   * :147628)]
+   */
   activateStreak(): void {
+    if (this.flipping) return;
     this.streak = STREAK_ON;
+  }
+
+  /**
+   * playBurstEffect: the burst under the UFO starts, or starts its 0.12 s
+   * again, unless the level is mid mirror flip. The renderer leaves it out
+   * for a hidden player.
+   * [gdp PlayerObject::playBurstEffect :145217-145241]
+   */
+  playBurstEffect(): void {
+    if (this.flipping) return;
+    this.burstAt = this.clock;
+  }
+
+  /**
+   * levelFlipping: a mirror portal's flip is mid-tween. The streak, the wave's
+   * band and the player's particles all wait for it to end.
+   * [gdp PlayerObject::levelFlipping :145142-145153]
+   */
+  get flipping(): boolean {
+    return this.world.flipping === true;
   }
 
   /**
@@ -2464,7 +2992,8 @@ export class Player implements PlayerState {
         this.isRobot ||
         this.isSpider ||
         this.dashing ||
-        (this.world.platformer && !this.leftHeld && !this.rightHeld))
+        // A platformer needs a direction held, or a slide. [:144523-144528]
+        (this.world.platformer && !this.leftHeld && !this.rightHeld && !this.slideLeft && !this.slideRight))
     ) {
       return;
     }
@@ -2673,7 +3202,11 @@ export class Player implements PlayerState {
   }
 
   updateSlopeRotation(dt: number): void {
-    const rot = this.convertToClosestRotation(this.slopeRotation / DEG);
+    let rot = this.convertToClosestRotation(this.slopeRotation / DEG);
+    // Sliding down a slope steeper than 80°, a platformer player stands
+    // upright. [gdp PlayerObject::updateSlopeRotation, gd-ida-decomp.cpp
+    //  :144816-144828]
+    if (this.world.platformer && this.slideAngle > SLOPE_PLATFORMER_STEEP_ANGLE && (this.slideLeft || this.slideRight)) rot = 0;
     this.updateRotationTo(dt, rot);
   }
 
@@ -2788,6 +3321,7 @@ export class Player implements PlayerState {
     this.isFlying = o.isFlying;
     this.streak = o.streak;
     this.streakArmed = o.streakArmed;
+    this.checkpointLanding = o.checkpointLanding;
     this.playerSpeed = o.playerSpeed;
     this.yStart = o.yStart;
     this.gravity = o.gravity;
@@ -2806,6 +3340,9 @@ export class Player implements PlayerState {
     this.leftRaw = o.leftRaw;
     this.rightRaw = o.rightRaw;
     this.leftPressedLast = o.leftPressedLast;
+    this.controlsOff = o.controlsOff;
+    this.downJump = o.downJump;
+    this.downDir = o.downDir;
     this.onGround2 = o.onGround2;
     this.maybeIsBoosted = o.maybeIsBoosted;
     this.isAccelerating = o.isAccelerating;
@@ -2836,6 +3373,7 @@ export class Player implements PlayerState {
     this.noBoostYPasses = o.noBoostYPasses;
     this.groundObj = o.groundObj;
     this.groundSlope = o.groundSlope;
+    this.carrySlope = o.carrySlope;
     this.movingGroundSnap = o.movingGroundSnap;
     this.movingObj = o.movingObj;
     this.slopeVelocity = o.slopeVelocity;
@@ -2851,6 +3389,23 @@ export class Player implements PlayerState {
     this.slopeUpsideDown = o.slopeUpsideDown;
     this.slopeStartTick = o.slopeStartTick;
     this.slopeEndTick = o.slopeEndTick;
+    this.slopeStartYVel = o.slopeStartYVel;
+    this.slopeIce = o.slopeIce;
+    this.groundSlopeAngle = o.groundSlopeAngle;
+    this.groundSlopeUphill = o.groundSlopeUphill;
+    this.slideLeft = o.slideLeft;
+    this.slideRight = o.slideRight;
+    this.slideLeftLast = o.slideLeftLast;
+    this.slideMoving = o.slideMoving;
+    this.slideAngle = o.slideAngle;
+    this.slideStartTick = o.slideStartTick;
+    this.slideJumps = o.slideJumps;
+    this.slideJumpTick = o.slideJumpTick;
+    this.wasOnGround2 = o.wasOnGround2;
+    this.slopeRun = o.slopeRun;
+    this.slopeRunSpeed = o.slopeRunSpeed;
+    this.slideMomentum = o.slideMomentum;
+    this.idleEase = o.idleEase;
     this.spinning = o.spinning;
     this.spinSpeed = o.spinSpeed;
     this.ballAirRoll = o.ballAirRoll;
@@ -2867,6 +3422,12 @@ export class Player implements PlayerState {
     this.dashClock = o.dashClock;
     this.dashArtClock = o.dashArtClock;
     this.dashSpinRate = o.dashSpinRate;
+    this.squash = o.squash;
+    this.burstAt = o.burstAt;
+    this.sizeFrom = o.sizeFrom;
+    this.sizeAt = o.sizeAt;
+    this.endEffect = o.endEffect;
+    this.streakResets = o.streakResets;
     this.lastSpiderFlipTick = o.lastSpiderFlipTick;
     this.snapObj = o.snapObj;
     this.snapDistance = o.snapDistance;
@@ -2940,6 +3501,7 @@ export class Player implements PlayerState {
     if (this.prevFloorObj >= 0) h = Math.imul(h ^ (this.prevFloorObj + 1) ^ 0x00100000, 0x01000193);
     if (this.groundObj >= 0) h = Math.imul(h ^ (this.groundObj + 1) ^ 0x00400000, 0x01000193);
     if (this.groundSlope >= 0) h = Math.imul(h ^ (this.groundSlope + 1) ^ 0x00800000, 0x01000193);
+    if (this.carrySlope >= 0) h = Math.imul(h ^ (this.carrySlope + 1) ^ 0x02000000, 0x01000193);
     if (this.prevCeilingObj >= 0) h = Math.imul(h ^ (this.prevCeilingObj + 1) ^ 0x00200000, 0x01000193);
     if (this.dashing) {
       // The pair to 1/4096 of a unit is plenty to tell a traded one apart.
@@ -2957,6 +3519,21 @@ export class Player implements PlayerState {
       h = Math.imul(h ^ Math.round(this.reverseSlice * 4096), 0x01000193);
     }
     if (this.gravityMod !== 1) h = Math.imul(h ^ Math.round(this.gravityMod * 4096) ^ 0x05000000, 0x01000193);
+    // The controls, with the button map while they are off (it is the input
+    // otherwise), and a platformer's slide: its side, the jumps taken off it,
+    // the run bonus and what it left.
+    const slide =
+      (this.controlsOff ? 1 | (this.downJump ? 2 : 0) | (this.downDir << 2) : 0) |
+      (this.slideLeft ? 16 : 0) |
+      (this.slideRight ? 32 : 0) |
+      (this.slideLeftLast ? 64 : 0) |
+      (this.slideMoving ? 128 : 0) |
+      (this.slopeRun ? 256 : 0) |
+      (this.slideMomentum ? 512 : 0) |
+      (this.groundSlopeUphill ? 1024 : 0) |
+      (this.slideJumps << 12);
+    if (slide !== 0) h = Math.imul(h ^ slide ^ 0x06000000, 0x01000193);
+    if (this.slopeRunSpeed !== 0) h = Math.imul(h ^ Math.round(this.slopeRunSpeed * 4096) ^ 0x07000000, 0x01000193);
     return Math.imul(h ^ letters ^ 0x30000000, 0x01000193);
   }
 }

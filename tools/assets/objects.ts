@@ -277,6 +277,28 @@ function bootstrapChild(c: BootstrapChild, check: FrameChecker): ChildRecord | n
 }
 
 /**
+ * What setupPixelScale adds to a pixel-art object's default z order (+904)
+ * once customSetup has set it. [gdp GameObject::setupPixelScale
+ *  :605347-605489: LABEL_398 `this[226] + 1`, LABEL_400 `this[226] - 1`,
+ *  2280 `+ 2`]
+ */
+export function pixelScaleZNudge(id: number): number {
+  if (id === 2089 || id === 2092 || id === 2097 || id === 2466 || id === 2549) return -1;
+  if (id === 2280) return 2;
+  if (PIXEL_SCALE_Z_UP.has(id)) return 1;
+  if ((id >= 2130 && id <= 2136) || (id >= 2138 && id <= 2141)) return 1;
+  if (id >= 2230 && id <= 2238) return 1;
+  if (id >= 2519 && id <= 2523) return 1;
+  if (id >= 4368 && id <= 4383) return 1;
+  return 0;
+}
+
+const PIXEL_SCALE_Z_UP: ReadonlySet<number> = new Set([
+  2082, 2088, 2120, 2121, 2155, 2279, 2472, 2474, 2525, 2541, 2543, 2545, 2547, 2555, 2557, 2563, 2565, 2567, 2569, 2571, 2573,
+  2575, 2577, 2579, 2597,
+]);
+
+/**
  * The z layer and order an object defaults to, merged from the three reference
  * tables.
  *
@@ -302,17 +324,22 @@ function mergeZ(rec: ObjectRecord, id: number, e: BootstrapEntry | undefined, g:
     return from;
   };
   const c = csv.get(id);
-  // The pixel art the 2.206 customSetup puts at one blanket order (B1, 9)
-  // and the fan table gives an order of its own: the edge strips over the
-  // tiles they edge (10), a few fills under them (8). The game this port is
-  // checked against draws Dash's ceiling blocks that way — the yellow strip
-  // along each block's foot is over the tile even where the level lists it
-  // first, which two pieces at the same order cannot do — so the table's
-  // order is the newer game's and stands. [meas: a 2.2074 screenshot of Dash
-  // at 4 %, ceiling blocks at x 1185 and 1365 (2543 before 2542 in the level);
-  // GameObject::customSetup LABEL_787 :178511-178519 for the blanket 9]
-  if (c && c.zl === 3 && c.zo === 9 && e?.zLayer === 3 && typeof e.zOrder === "number" && e.zOrder !== 9 && /^pixelart_/.test(e.frame ?? "")) {
-    return take(e.zLayer, e.zOrder, "bootstrap") ?? "none";
+  // The pixel art customSetup puts at one blanket order (B1, 9; a few at 10
+  // or 11) and setupPixelScale, which it calls right after, then nudges: the
+  // edge strips over the tiles they edge (+1), a few fills under them (-1).
+  // These orders are 2.206's own, and what the newer game draws too: the
+  // yellow strip along each of Dash's ceiling blocks is over the tile even
+  // where the level lists it first, which two pieces at the same order
+  // cannot do. [gdp GameObject::setupPixelScale :605347-605489;
+  //  GameObject::customSetup :178389-178394, LABEL_794 :178441-178448,
+  //  LABEL_787 :178511-178519, :178571-178577 for the order it starts from;
+  //  getObjectZOrder :169247-169255. meas: a 2.2074 screenshot of Dash at
+  //  4 %, ceiling blocks at x 1185 and 1365 (2543 before 2542 in the level)]
+  const nudge = pixelScaleZNudge(id);
+  if (c && c.zl === 3 && nudge !== 0) {
+    rec.zl = c.zl;
+    rec.zo = c.zo + nudge;
+    return "customSetup";
   }
   return (
     take(g?.default_z_layer, g?.default_z_order, "gdclone") ??
@@ -484,6 +511,12 @@ function applyArt(rec: ObjectRecord, id: number, e: BootstrapEntry | undefined, 
       size: numberOr(r.textSize, 30),
       def: typeof r.defaultText === "string" ? r.defaultText : "",
     };
+  }
+  // An Item Counter draws its number, not the editor's button.
+  // [gdp LabelGameObject::setupCustomSprites :311178-311186]
+  if (id === 1615) {
+    rec.cnt = true;
+    delete rec.f;
   }
   if (r.teleportEntry === true) rec.tp = "entry";
   else if (r.teleportExit === true) rec.tp = "exit";
@@ -734,6 +767,8 @@ function applyTrims(rec: ObjectRecord, t: TracedTrims): string[] {
 
 interface TracedParticle {
   plist: string;
+  /** createAndAddParticle's kind, the pool key's first part; "type" if the trace left it to the object's type. */
+  kind?: number | string;
   z: number | string;
   position: number;
   start?: (number | null)[];
@@ -752,7 +787,8 @@ function readParticles(file: string): Map<number, BuiltInParticle> {
   const rgba = (c: (number | null)[] | undefined): [number, number, number, number | null] | undefined =>
     c && c.length === 4 ? [c[0] ?? 0, c[1] ?? 0, c[2] ?? 0, c[3]] : undefined;
   for (const [id, t] of Object.entries(raw)) {
-    const p: BuiltInParticle = { e: t.plist.replace(/\.plist$/, ""), pos: t.position === 1 ? 1 : 2 };
+    if (typeof t.kind !== "number") throw new Error(`object ${id}: the trace has no kind for ${t.plist} (${t.kind})`);
+    const p: BuiltInParticle = { e: t.plist.replace(/\.plist$/, ""), pos: t.position === 1 ? 1 : 2, k: t.kind };
     // The trace leaves a z it could not work out as the expression; none does.
     if (typeof t.z !== "number") throw new Error(`object ${id}: the trace has no z for ${t.plist} (${t.z})`);
     if (t.z !== 0) p.z = t.z;
@@ -767,10 +803,89 @@ function readParticles(file: string): Map<number, BuiltInParticle> {
     if (t["920"]) p.r0 = 1;
     out.set(Number(id), p);
   }
+  // The coins' sparkle is hung on them outside customSetup, so the trace has
+  // none: coinEffect at z 0, moving with the coin, 19 units under its centre,
+  // and tinted white to mid grey on a user coin. A coin already owned has none
+  // (ParticleField.addBuiltIn).
+  // Their kind is the type: 22 for the secret coin, 31 for a user coin.
+  // [gdp EnhancedGameObject::updateUserCoin :181626-181670 (kind +776 at
+  //  :181649); EffectGameObject::customSetup :302349, :302425]
+  out.set(142, { e: "coinEffect", pos: 2, k: 22, o: [0, -19] });
+  out.set(1329, { e: "coinEffect", pos: 2, k: 31, s: [1, 1, 1, null], en: [0.5, 0.5, 0.5, null], o: [0, -19] });
   return out;
 }
 
 /** The ids the trace says hide their own sprite (+471), from tools/ref-trace-ida-customsetup.py's output. */
+/**
+ * The outline pieces whose glow is hung on the object's glow sprite, flipped
+ * or turned as the piece is. setupCustomSprites builds these blocks' outline
+ * from one frame mirrored or turned onto the other sides (addCustomChild),
+ * and, when the object has a glow sprite (+640), gives each such piece its
+ * glow frame through addInternalGlowChild with the same flip or turn. The
+ * tables carry the pieces and not their glows, so the block glowed on one
+ * side or corner only. By id, the frames of the children that get one; the
+ * glow frame is the piece's, `_001.png` → `_glow_001.png`, as getGlowFrame
+ * names it.
+ * [GameObject::addInternalGlowChild :167032-167054; setupCustomSprites
+ *  :606863-606869 (1157), :607326-607346 (1208), :607371-607388 (1204, 1222),
+ *  :607524-607534 (1203, 1221), :607546-607553 (1209, 1226), :607577-607596
+ *  (1210), :608649-608658 (1701-1703), :608857-608873 (1619), :614105-614134,
+ *  :614567-614586, :614645 (lightsquare_04_02), :614190 (blockOutline_06),
+ *  :614607 (blockOutline_05)]
+ */
+const INTERNAL_GLOW_CHILDREN: ReadonlyMap<number, string> = new Map<number, string>([
+  ...[75, 96, 166, 471].map((id): [number, string] => [id, "blockOutline_05_001.png"]),
+  [167, "blockOutline_06_001.png"],
+  ...[76, 263, 78, 265, 81, 267, 82, 268].map((id): [number, string] => [id, "lightsquare_04_02_001.png"]),
+  [1157, "smallOutline_04_001.png"],
+  [1203, "blockOutlineThick_02_001.png"],
+  [1204, "blockOutlineThick_02_001.png"],
+  [1208, "blockOutlineThick_07_001.png"],
+  [1209, "blockOutlineThick_08_001.png"],
+  [1210, "blockOutlineThick_03_001.png"],
+  [1221, "blockOutlineThickb_02_001.png"],
+  [1222, "blockOutlineThickb_02_001.png"],
+  [1226, "blockOutlineThickb_08_001.png"],
+  [1619, "spinBlade01_001.png"],
+  [1701, "bladeTrap01_001.png"],
+  [1702, "bladeTrap02_001.png"],
+  [1703, "bladeTrap03_001.png"],
+]);
+
+/**
+ * Where the tables and addGlow disagree on whether an object has a glow
+ * sprite at all: 75 is in addGlow's 74-78 and had none; 1227 is past its
+ * 1220-1226 and had one.
+ * [GameObject::addGlow :165809-166115 (74-78 :166111-166115; 1220-1226
+ *  :165914); LABEL_6 :165838-165845 names the frame]
+ */
+const GLOW_ADDED: ReadonlySet<number> = new Set([75]);
+const GLOW_REMOVED: ReadonlySet<number> = new Set([1227]);
+
+/**
+ * Settles a record's glow by addGlow (GLOW_ADDED, GLOW_REMOVED), then gives
+ * its outline pieces their glows (INTERNAL_GLOW_CHILDREN) — only the
+ * object's own pieces, not what hangs on its colour sprite, and only when
+ * the object has a glow for them to hang on. `has` is whether the atlas
+ * holds a frame. Returns how many pieces took a glow.
+ */
+export function internalGlows(rec: ObjectRecord, id: number, has: (frame: string) => boolean): number {
+  const glowOf = (frame: string): string => frame.replace(/_001\.png$/, "_glow_001.png");
+  if (GLOW_REMOVED.has(id)) delete rec.g;
+  if (GLOW_ADDED.has(id) && !rec.g && rec.f && has(glowOf(rec.f))) rec.g = glowOf(rec.f);
+  const piece = INTERNAL_GLOW_CHILDREN.get(id);
+  if (!piece || !rec.g) return 0;
+  const glow = glowOf(piece);
+  if (!has(glow)) return 0;
+  let n = 0;
+  for (const c of rec.ch ?? []) {
+    if (c.f !== piece) continue;
+    c.g = glow;
+    n++;
+  }
+  return n;
+}
+
 function readHiddenMain(file: string): Set<number> {
   const flags = JSON.parse(readFileSync(file, "utf8")) as Record<string, Record<string, unknown>>;
   const out = new Set<number>();
@@ -885,6 +1000,7 @@ export const objectsStep: StepModule = {
       hiddenSprites(rec, id, hiddenUnmatched);
       if (!newSlopeOutline(rec, id, check)) slopeBarMissed.push(id);
       if (drawnThroughCopy(rec, hidesMain.has(id))) throughCopy++;
+      internalGlows(rec, id, (n) => frames.has(n));
       const trim = trims[String(id)];
       if (trim) for (const m of applyTrims(rec, trim)) trimsMissed.push(`${id}: ${m}`);
       const particle = particles.get(id);

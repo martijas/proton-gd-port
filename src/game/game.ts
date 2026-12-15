@@ -12,23 +12,30 @@ import { loadObjects, type ObjectData } from "../assets/objectTable";
 import { Scenery } from "../assets/scenery";
 import { Strings } from "../assets/strings";
 import { GameAudio, type LevelTrack } from "../audio/gameAudio";
+import { LevelTap } from "../audio/levelMeter";
+import { AudioVisualizer } from "../render/levelVisualizer";
 import { awardedOrbs, baseOrbs, orbsFor } from "./orbs";
 import { GlContext } from "../engine/gl/context";
 import { SpriteBatch } from "../engine/gl/spriteBatch";
 import { uploadTexture } from "../engine/gl/texture";
 import { GameLoop, InputState } from "../engine/loop";
 import type { Level } from "../level/types";
-import type { OnlineLevel } from "../online/api";
+import { progressKey, type OnlineLevel } from "../online/api";
 import { loadHostConfig } from "../online/hostConfig";
+import { shouldExitHackedLevel } from "../physics/constants";
 import { createSim } from "../physics/index";
 import { modesOf } from "../physics/levelModes";
 import { Mods } from "../mods/index";
 import { START_POS_ID } from "../physics/objectData";
 import { countsAsJump, NO_INPUT, TICK_RATE, type Sim, type SimSnapshot } from "../physics/types";
+import { ResumeHold } from "./resumeHold";
+import { musicInPractice } from "./practiceMusic";
+import { hidePreviousMarker, removeLastCheckpoint, storeCheckpoint, type Checkpoint } from "./checkpoints";
 import { Scene } from "../render/scene";
+import { levelFontName } from "../render/text";
 import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
-import { gvOn, LOW_DETAIL_FPS, lowDetailOn, TEXTURE_RES, type LevelProgress } from "../save/schema";
+import { gvOn, LOW_DETAIL_FPS, lowDetailOn, shopItemOwned, TEXTURE_RES, type LevelProgress } from "../save/schema";
 import { SaveStore } from "../save/store";
 import { DeathTrackerRun } from "../deathTracker/run";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
@@ -42,6 +49,7 @@ import { ScreenStack } from "../ui/screen";
 import { PlayScreen } from "../ui/screens/play";
 import { rect, viewportFor, type UiViewport } from "../ui/viewport";
 import type { Widget } from "../ui/widgets";
+import { PressCounter } from "../ui/infoLabel";
 
 export interface LevelRun {
   id: number;
@@ -66,6 +74,22 @@ export interface LevelRun {
    *  EndLevelLayer::customSetup :369525-369529]
    */
   jumps: number;
+  /**
+   * Every button press this attempt, for the info label: zeroed by each
+   * reset. [gdp GJBaseGameLayer::handleButton :464007-464009 (+10704),
+   *  zeroed by the constructor :98142 and PlayLayer::resetLevel :105833;
+   *  PlayLayer::updateInfoLabel :102915]
+   */
+  taps?: number;
+  /**
+   * Whether player 1 has jumped, and has jumped off an orb, this visit: the
+   * first levels' one-time hints ask. Set on the player when it jumps and
+   * cleared only when it is made, as the level is entered.
+   * [gdp PlayerObject::incrementJumps :142249 (+2120); ringJump :160273,
+   *  :160379 (+2121); PlayerObject::create :163131-163132]
+   */
+  p1Jumped?: boolean;
+  p1RingJumped?: boolean;
   /**
    * Where the level's "Attempt N" label stands, in world units. The game puts
    * it well above the camera's centre at the start of the attempt — a little
@@ -98,6 +122,11 @@ export interface LevelRun {
    * nothing. A fresh attempt clears it; a practice respawn does not.
    */
   cheated: boolean;
+  /**
+   * The level's own music plays in practice, worked out as the visit starts.
+   * [gdp PlayLayer::toggleMusicInPractice :87472-87489 (+10909)]
+   */
+  musicInPractice: boolean;
   /** The death tracker for this visit (src/deathTracker/run.ts). */
   tracker?: DeathTrackerRun;
 }
@@ -110,21 +139,30 @@ interface SpoofedStart {
   snapshot: SimSnapshot;
 }
 
-/** A place a practice run, or a platformer's checkpoint object, can come back to. */
-export interface Checkpoint {
-  snapshot: SimSnapshot;
-  tick: number;
-  x: number;
-  y: number;
-}
+export type { Checkpoint } from "./checkpoints";
 
 /**
- * How often practice lays a checkpoint down by itself, in seconds of play
- * with the player on the ground. The game places one whenever its own
- * checkpoint object queues one and never on a timer, so this is the port's
- * own rule; the manual button is the sourced one. [guess]
+ * Practice's automatic checkpoints, in physics steps. A new one needs more
+ * than GAP steps since the last checkpoint of any kind (QUICK_GAP with
+ * Quick-Checkpoints, 0068); the first of a run needs none. A flying mode is
+ * looked at every FLY_EVERY-th flying step.
+ * [gdp PlayerObject::tryPlaceCheckpoint :150642-150747 (500 / 100);
+ *  updateCheckpointTest :150777-150790 (20)]
  */
-const AUTO_CHECKPOINT_SECONDS = 2;
+const AUTO_CHECKPOINT_GAP = 500;
+const AUTO_CHECKPOINT_QUICK_GAP = 100;
+const AUTO_CHECKPOINT_FLY_EVERY = 20;
+/**
+ * How long after an automatic checkpoint a death takes it back: the game's
+ * 0.1 s of clock time, counted here in steps so a run replays the same.
+ * [gdp PlayerObject::updateCheckpointTest :150791-150796]
+ */
+const AUTO_CHECKPOINT_UNDO_STEPS = Math.round(0.1 * TICK_RATE);
+
+/** The ship, UFO, wave and swing. [gdp PlayerObject::isFlying :144427-144439] */
+function isFlyingMode(mode: string): boolean {
+  return mode === "ship" || mode === "ufo" || mode === "wave" || mode === "swing";
+}
 
 /** How long a notice stays up. [meas] */
 const NOTICE_SECONDS = 2.5;
@@ -139,6 +177,72 @@ const ACHIEVEMENT_SLIDE = 0.3;
  *  :106036-106050 (CCDelayTime 0x3E4CCCCD → startGameDelayed :105470-105474)]
  */
 const PLATFORMER_START_HOLD = Math.round(0.2 * TICK_RATE);
+
+/**
+ * A level's opening hold: the first attempt of a visit is reset and then
+ * held for a second before the game is started — the players shown, the
+ * music started, the first step taken. A two-player level that shows its
+ * guide holds for two. A pause holds the wait too, as it is an action on
+ * the layer.
+ *
+ * The game still runs its effects while it waits and only steps no
+ * physics; here the whole level stands still, as a platformer's restart
+ * does.
+ * [gdp PlayLayer::setupHasCompleted :106318-106340 (1.0, or 2.0 with the
+ *  guide), :106465-106474 (resetLevel, +10992 = 0, CCDelayTime then
+ *  startGame); startGame :105444-105453; GJBaseGameLayer::update
+ *  :469725-469739 (effects only while +10992 is 0)]
+ */
+export const FIRST_START_HOLD = Math.round(1.0 * TICK_RATE);
+
+/**
+ * How long the first attempt of a visit holds before it starts, in ticks.
+ * `guide` is showsTwoPlayerGuide's answer for the level.
+ */
+export function firstStartHold(guide: boolean): number {
+  return guide ? GUIDE_START_HOLD : FIRST_START_HOLD;
+}
+
+/**
+ * The two-player guide a two-player level opens with: "Player 1" and
+ * "Player 2" over their halves of the screen and a line between, each
+ * fading in over 0.2 s, staying 0.8 s and fading out over 0.2 s.
+ *
+ * The game brings it up 0.5 s after the level loads and starts the level
+ * 2 s after it loads, a second later than any other level, so the guide is
+ * gone 0.3 s before anything moves.
+ * [gdp PlayLayer::showTwoPlayerGuide :87084-87174; setupHasCompleted
+ *  :106318-106341 (the 0.5 s and the 2 s), :106470-106474]
+ */
+export const GUIDE_FADE_SECONDS = 0.2;
+export const GUIDE_STAY_SECONDS = 0.8;
+export const GUIDE_SECONDS = GUIDE_FADE_SECONDS * 2 + GUIDE_STAY_SECONDS;
+/** Seconds from the level's load to the guide coming up. [:106328 (0x3F000000)] */
+export const GUIDE_DELAY_SECONDS = 0.5;
+/** The two seconds a level with the guide holds, in ticks. [:106337 (0x40000000)] */
+export const GUIDE_START_HOLD = Math.round(2.0 * TICK_RATE);
+
+/**
+ * The guide's opacity, 0 to 1, `seconds` after it came up; 0 once it is gone.
+ * [gdp PlayLayer::showTwoPlayerGuide :87157-87164 (CCFadeTo 0.2 to 255,
+ *  CCDelayTime 0.8, CCFadeTo 0.2 to 0, then removed)]
+ */
+export function twoPlayerGuideAlpha(seconds: number): number {
+  if (!(seconds >= 0) || seconds >= GUIDE_SECONDS) return 0;
+  if (seconds < GUIDE_FADE_SECONDS) return seconds / GUIDE_FADE_SECONDS;
+  if (seconds < GUIDE_FADE_SECONDS + GUIDE_STAY_SECONDS) return 1;
+  return 1 - (seconds - GUIDE_FADE_SECONDS - GUIDE_STAY_SECONDS) / GUIDE_FADE_SECONDS;
+}
+
+/**
+ * Whether a level opens with the two-player guide: a two-player level that
+ * is not a platformer, entered from its start and not from a start position.
+ * [gdp PlayLayer::setupHasCompleted :106318-106321 (+280 two-player, +10956
+ *  a start position, the level's type 2 an editor level, +10734 platformer)]
+ */
+export function showsTwoPlayerGuide(twoPlayer: boolean, platformer: boolean, fromStartPosition: boolean): boolean {
+  return twoPlayer && !platformer && !fromStartPosition;
+}
 
 export class Game {
   readonly gl: GlContext;
@@ -169,7 +273,34 @@ export class Game {
   run: LevelRun | null = null;
   /** Practice mode's checkpoints and the ones a platformer's checkpoint objects laid, oldest first. */
   readonly checkpoints: Checkpoint[] = [];
-  private groundedSince = 0;
+  /**
+   * The step an automatic checkpoint was laid at once on, -1 when none is
+   * fresh: a death within 0.1 s takes that checkpoint back.
+   * [gdp PlayerObject::tryPlaceCheckpoint :150693 (+1609 set);
+   *  removePlacedCheckpoint :143366-143379; updateCheckpointTest :150791-150796]
+   */
+  private autoPlacedTick = -1;
+  /**
+   * A flying mode's automatic checkpoint, taken but not kept yet: it joins
+   * the list once the player has flown on long enough, and is thrown away by
+   * a death, a mode change or the checkpoint button.
+   * [gdp PlayerObject::tryPlaceCheckpoint :150699-150727 (+1732);
+   *  removePendingCheckpoint :150611-150625]
+   */
+  private flightCheckpoint: Checkpoint | null = null;
+  /** Flying steps since a flying mode was last looked at. [gdp PlayerObject::updateCheckpointTest :150777-150790 (+1736)] */
+  private flySteps = 0;
+  /** Quick-Checkpoints (0068), as it was when the attempt began. [gdp PlayerObject::updateCheckpointMode :150591-150595; PlayLayer :417940-417942] */
+  private quickCheckpoints = false;
+  /** The Audio Visualizer option's level taps, made with the sound. */
+  levelTap: LevelTap | null = null;
+  /** The Audio Visualizer's two meters, shown while the option is on in a level. */
+  visualizer: AudioVisualizer | null = null;
+  /**
+   * The checkpoint button or key was pressed; the checkpoint is laid after
+   * this frame's steps. [gdp PlayLayer::queueCheckpoint :91862-91866]
+   */
+  private checkpointQueued = false;
   /** How many of the simulation's events this has already counted. */
   private eventCursor = 0;
   /**
@@ -183,10 +314,28 @@ export class Game {
   /** Set while the level is being swapped, so a frame does not draw half of one. */
   loading = false;
   /**
-   * Ticks a platformer's restart still holds before its first step; see
-   * PLATFORMER_START_HOLD. Nothing steps and the buttons are not read.
+   * Ticks the attempt still holds before its first step: a visit's first
+   * attempt (FIRST_START_HOLD, GUIDE_START_HOLD) and a platformer's restart
+   * (PLATFORMER_START_HOLD). Nothing steps and the buttons are not read.
    */
   private startHold = 0;
+  /**
+   * The two frames nothing steps after a reset or the pause menu, and the
+   * sound that waits for them. [gdp GJBaseGameLayer::preResumeGame
+   *  :430083-430087; tryResumeAudio :430193-430207]
+   */
+  private readonly resume = new ResumeHold();
+  /**
+   * Ticks since the level that shows the two-player guide loaded, or -1 with
+   * none to show; the guide comes up GUIDE_DELAY_SECONDS in. It is an action
+   * on the level's layer, so it runs only while the level does.
+   */
+  private guideTicks = -1;
+  /**
+   * The level's own face by name while it is not the menus', for the attempt
+   * label; null in bigFont. [gdp PlayLayer::setupHasCompleted :106295-106298]
+   */
+  levelFace: string | null = null;
   /** Set by fullReset for the restart it makes, as delayedFullReset sets +11736. */
   private replayPending = false;
   /**
@@ -210,6 +359,9 @@ export class Game {
     this.gl = new GlContext(canvas);
     this.batch = new SpriteBatch(this.gl.gl);
     this.scene = new Scene(this.gl);
+    // The checkpoints' markers are drawn from the list itself.
+    // [gdp PlayLayer::storeCheckpoint :93930-93932]
+    this.scene.checkpointMarkers = this.checkpoints;
     const store = storage();
     this.save = new SaveStore(store);
     this.mods = new Mods(store);
@@ -258,6 +410,8 @@ export class Game {
       sfx: this.save.get().settings.sfxVolume,
     });
     this.audio.setMenuMusic(this.save.get().settings.menuMusic);
+    this.levelTap = new LevelTap(this.audio.engine);
+    this.visualizer = new AudioVisualizer(this.levelTap);
     // Not awaited: a browser that is blocking autoplay may never answer, and
     // the game has to reach its menu either way. The gesture listener resumes
     // it the moment the player touches anything.
@@ -268,6 +422,8 @@ export class Game {
     this.scene.particlesEnabled = this.save.get().settings.particles;
     this.scene.effectsEnabled = this.save.get().settings.shaders;
     this.scene.orbGuide = this.save.get().settings.orbGuide;
+    this.scene.orbScale = !gvOn(this.save.get().settings, "0140");
+    this.scene.triggerOrbScale = !gvOn(this.save.get().settings, "0141");
     this.scene.portalGuide = !this.save.get().settings.disablePortalGuide;
 
     // The key bindings are read live, so a change in Key Bindings applies at once.
@@ -350,17 +506,46 @@ export class Game {
 
   private async begin(start: Pick<LevelRun, "id" | "name" | "level" | "online" | "demo" | "practice">, track: LevelTrack | undefined): Promise<void> {
     const { level } = start;
-    this.run = { ...start, lastPercent: 0, attemptStartedAt: performance.now(), jumps: 0, attemptLabel: { x: 0, y: 0 }, attempt: 0, cheated: false };
+    // A level built to choke the game, with too many objects in one place,
+    // is left at once: no attempt, back where it was opened from.
+    // [gdp PlayLayer::setupHasCompleted :106492-106496 ->
+    //  GJBaseGameLayer::shouldExitHackedLevel :417770-417815]
+    if (shouldExitHackedLevel(level)) return;
+    this.run = { ...start, lastPercent: 0, attemptStartedAt: performance.now(), jumps: 0, taps: 0, attemptLabel: { x: 0, y: 0 }, attempt: 0, cheated: false, musicInPractice: musicInPractice(this.save.get()) };
     this.run.tracker = new DeathTrackerRun(this.save, { id: start.id, online: start.online !== undefined || start.demo === true }, !level.header.platformer);
     this.jumpsPending = 0;
+    this.presses?.reset();
     this.startPosChoice = undefined;
     this.startPosPicked = false;
     this.forgetSpoofedStarts();
     this.mods.levelEntered();
     // Guide art is baked into the draw list; read the options before the bake.
     const settings = this.save.get().settings;
+    this.scene.lowDetail = lowDetailOn(settings);
+    // Audio Visualizer (0144), as the level is set up.
+    // [gdp PlayLayer setup :462123-462124 -> GJBaseGameLayer::toggleAudioVisualizer]
+    this.visualizer?.toggle(gvOn(settings, "0144"));
+    // Disable Gravity Effect is read once, as the level loads.
+    // [gdp PlayLayer::setupHasCompleted :106428-106429 (gv 0072 -> +12032)]
+    this.scene.gravityEffectEnabled = !gvOn(settings, "0072");
     this.scene.orbGuide = settings.orbGuide;
+    this.scene.orbScale = !gvOn(settings, "0140");
+    this.scene.triggerOrbScale = !gvOn(settings, "0141");
     this.scene.portalGuide = !settings.disablePortalGuide;
+    // Which coins are already owned is asked as the level loads, and decides
+    // their look for the whole stay. [gdp EnhancedGameObject::updateUserCoin
+    //  :181643-181646; GJBaseGameLayer::hasUniqueCoin :420798-420863]
+    const entered = this.run;
+    this.scene.coinOwned = (coin) => coin >= 1 && coin <= 3 && this.runProgress(entered).coins[coin - 1] === true;
+    // The level's own face, before its text is baked.
+    // [gdp PlayLayer::prepareCreateObjectsFromSetup :102082-102083 ->
+    //  GameManager::loadFont :111381-111401; getFontFile :111421-111433]
+    const ui = this.ui;
+    if (ui) {
+      const face = await ui.loadLevelFace(levelFontName(level.header.font));
+      this.scene.setFont(face);
+      this.levelFace = face && face.levelFont.font !== ui.levelFont("bigFont")?.levelFont.font ? levelFontName(level.header.font) : null;
+    }
     await this.scene.setLevel(level, this.objects.render, this.atlas, null);
     // Every icon the level can turn the player into, loaded now rather than
     // on the first portal, so entering a mode never blinks the player out
@@ -376,12 +561,19 @@ export class Game {
 
   /** The progress kept for the level being played, official or online. */
   runProgress(run: LevelRun): LevelProgress {
-    return run.online || run.demo ? this.save.onlineLevel(run.id) : this.save.level(run.id);
+    // A daily, weekly or event copy keeps its own. [gdp GameStatsManager::getLevelKey :353650-353657]
+    if (run.online) return this.save.onlineLevel(progressKey(run.online));
+    return run.demo ? this.save.onlineLevel(run.id) : this.save.level(run.id);
   }
 
   /** SaveStore.recordAttempt, against the right table for the run. */
   recordRun(run: LevelRun, percent: number, coins: readonly number[] = []): boolean {
-    return this.save.recordAttempt(run.id, percent, run.practice, coins, run.online !== undefined || run.demo === true);
+    return this.save.recordAttempt(run.online ? progressKey(run.online) : run.id, percent, run.practice, coins, run.online !== undefined || run.demo === true);
+  }
+
+  /** Keeps a platformer finish's points (`points` true) or time in ms, in the same table as recordRun. [gdp GJGameLevel::saveNewScore :287569-287600] */
+  recordScore(run: LevelRun, value: number, points: boolean): void {
+    this.save.recordScore(run.online ? progressKey(run.online) : run.id, value, points, run.online !== undefined || run.demo === true);
   }
 
   /** The stars a run's level awards: the game's table for an official level, the rating for an online one. */
@@ -426,7 +618,7 @@ export class Game {
       if (stars > 0) total += awardedOrbs(baseOrbs(Number(id), stars, true), progress.best);
     }
     for (const level of save.savedLevels) {
-      const progress = save.online[String(level.id)];
+      const progress = save.online[progressKey(level)];
       if (progress && level.stars > 0) total += awardedOrbs(baseOrbs(level.id, level.stars, false), progress.best);
     }
     this.save.set((s) => {
@@ -442,6 +634,17 @@ export class Game {
     const look = this.save.get().player;
     this.scene.player.choice = { ...look.icons };
     this.scene.player.glow = look.glow;
+    // The shop's other run clips for the robot and the spider.
+    // [gdp PlayerObject::init :162190-162192 (isItemEnabled 12:18, 12:19, 12:20)]
+    const owned = this.save.get();
+    this.scene.player.runClips = {
+      robotSlow: shopItemOwned(owned, 12, 18),
+      robotFast: shopItemOwned(owned, 12, 19),
+      spiderFast: shopItemOwned(owned, 12, 20),
+    };
+    // A glow colour picked in the icon kit is both players' outline.
+    // [gdp GJBaseGameLayer::createPlayer :417921-417929, :417979-417987]
+    this.scene.player.glowColour = look.glowColour >= 0 ? this.strings.playerColour(look.glowColour) : null;
     this.scene.refreshPlayerPages();
     // Whether the game had started, which the replay counts as.
     const started = run.attempt > 0 || this.replayPending;
@@ -456,8 +659,26 @@ export class Game {
       // The attempt's own seed, drawn before the load, which does not carry
       // one. [gdp PlayLayer::resetLevel :105790-105797, then :105898-105905]
       sim = warm.sim;
+      // What the last attempt of this visit marked persistent is not in the
+      // saved start: read before the load, put back after it.
+      // [gdp GJEffectManager::resetEffects :488249, :488255-488272;
+      //  loadFromState :491366-491402]
+      const persistent = this.sim?.level === run.level ? this.sim.triggers.persistentCarry() : undefined;
+      // Nor is whether the middleground is hidden, which a reset leaves as
+      // the last attempt's Options trigger put it.
+      // [gdp PlayLayer::toggleMGVisibility :87583-87591; resetLevelVariables
+      //  :463035-463036 (the ground only)]
+      const middleground = this.sim?.level === run.level ? this.sim.triggers.middlegroundCarry() : undefined;
+      // Nor whether the attempt label is hidden.
+      // [gdp PlayLayer::toggleHideAttempts :87699-87726 (+11643)]
+      const hideAttempts = this.sim?.level === run.level ? this.sim.triggers.hideAttemptsCarry() : undefined;
       sim.restore(warm.snapshot);
+      if (persistent) sim.triggers.keepPersistent(persistent);
+      if (middleground) sim.triggers.keepMiddleground(middleground);
+      if (hideAttempts !== undefined) sim.triggers.keepHideAttempts(hideAttempts);
       sim.triggers.reseed(seed);
+      // [gdp PlayLayer::resetLevel :105953 -> GJBaseGameLayer::stopCameraShake :430790-430797]
+      sim.triggers.stopShake();
       sim.triggers.attempt = run.attempt;
       sim.setPractice(run.practice);
       sim.spoofedStart = spoof !== undefined;
@@ -470,6 +691,16 @@ export class Game {
       // [gdp resetLevelVariables :462991-462996]
       const previous = this.sim?.level === run.level ? this.sim.triggers.visual.shader : undefined;
       const persistent = this.sim?.level === run.level ? this.sim.triggers.persistentCarry() : undefined;
+      // [gdp PlayLayer::toggleMGVisibility :87583-87591; resetLevelVariables
+      //  :463035-463036 (the ground only)]
+      const middleground = this.sim?.level === run.level ? this.sim.triggers.middlegroundCarry() : undefined;
+      // [gdp PlayLayer::toggleHideAttempts :87699-87726 (+11643)]
+      const hideAttempts = this.sim?.level === run.level ? this.sim.triggers.hideAttemptsCarry() : undefined;
+      // A checkpoint object a player lit stays lit through a restart, unless
+      // checkpoints are disabled. [gdp CheckpointGameObject::resetObject
+      //  :312400-312416 ("0146")]
+      const noCheckpoints = gvOn(this.save.get().settings, "0146");
+      const litCheckpoints = this.sim?.level === run.level && !noCheckpoints ? [...this.sim.triggers.litCheckpoints] : undefined;
       sim = createSim(run.level, this.objects.table, {
         visuals: true,
         attempt: run.attempt,
@@ -477,8 +708,12 @@ export class Game {
         player1: this.strings.playerColour(look.colour1),
         player2: this.strings.playerColour(look.colour2),
         practice: run.practice,
+        noCheckpoints,
+        litCheckpoints,
         shader: previous,
         persistent,
+        middleground,
+        hideAttempts,
         startPosition: this.mods.on("startposSwitcher") || this.startPosPicked ? this.startPosChoice : undefined,
       });
       if (sim.startPosition >= 0) run.startState = { sim, snapshot: sim.snapshot() };
@@ -490,15 +725,18 @@ export class Game {
     this.input.setPlayers(run.level.header.twoPlayer, gvOn(this.save.get().settings, "0010"));
     this.eventCursor = 0;
     this.checkpoints.length = 0;
-    this.groundedSince = 0;
+    // [gdp PlayLayer::resetLevel :105787]
+    this.checkpointQueued = false;
+    // [gdp PlayerObject::resetObject :153630-153634; init :162592 with PlayLayer :417940-417942]
+    this.autoPlacedTick = -1;
+    this.flightCheckpoint = null;
+    this.flySteps = 0;
+    this.quickCheckpoints = gvOn(this.save.get().settings, "0068");
     run.attemptStartedAt = performance.now();
+    // [gdp PlayLayer::resetLevel :105833 (+10704, the info label's Taps)]
+    run.taps = 0;
     this.scene.useSim(sim);
     this.scene.resetInterpolation();
-    // A coin the level already had before this run leaves the dull copy.
-    // [gdp GJBaseGameLayer::hasUniqueCoin :420798-420863]
-    // The save keeps a coin only when a run ends, so asking at pickup is
-    // asking about the runs before this one.
-    this.scene.coinOwned = (coin) => coin >= 1 && coin <= 3 && this.runProgress(run).coins[coin - 1] === true;
     this.scene.camera.reset(sim.state, sim.triggers.camera);
     // Every reset but the level's first puts the player back with its rings.
     // [gdp PlayLayer::resetLevel :105947-105951]
@@ -510,13 +748,84 @@ export class Game {
     // its music; any other attempt starts at once. A start position has
     // warmed the level up; the music starts where it got to.
     // [gdp PlayLayer::resetLevel :105994-106050; startGameDelayed :105470-105474]
+    // A restart while the game is still waiting to start starts nothing: the
+    // wait it was in runs on, and so does the guide.
+    // [gdp PlayLayer::resetLevel :105994-105998 (+10992 left at 0, no
+    //  music), :106036 (v45 0: no new delay); the layer's delayed startGame
+    //  :106468-106474 is not stopped]
+    const waiting = started ? this.startHold : 0;
     this.startHold = run.level.header.platformer && started ? PLATFORMER_START_HOLD : 0;
-    if (this.startHold === 0) this.audio.startAttempt(sim, this.practiceMusic());
+    if (waiting > 0) this.startHold = waiting;
+    // The first attempt of the visit holds for a second before the game
+    // starts; a two-player level shows its guide half a second in and holds
+    // for two. [gdp PlayLayer::setupHasCompleted :106318-106341,
+    //  :106465-106474; startGame :105444-105453]
+    if (waiting === 0) this.guideTicks = -1;
+    if (!started) {
+      const guide = showsTwoPlayerGuide(run.level.header.twoPlayer, run.level.header.platformer, sim.startPosition >= 0 || sim.spoofedStart);
+      if (guide) this.guideTicks = 0;
+      this.startHold = firstStartHold(guide);
+    }
+    // Every reset holds two frames, and the sound waits for them: the music
+    // and the level start together on the third.
+    // [gdp PlayLayer::resetLevel :105779 (preResumeGame), :106055 (+11602);
+    //  GJBaseGameLayer::tryResumeAudio :430193-430207]
+    this.resume.preResume();
+    this.resume.dropDeferred();
+    if (this.startHold === 0) this.startAttemptAudio(sim);
   }
 
-  /** Whether the music is practice's: in practice, unless the Practice Music Hack plays the level's song. */
+  /** The attempt's sound, started on the first frame that moves. */
+  private startAttemptAudio(sim: Sim): void {
+    this.resume.defer("attempt", () => {
+      if (this.sim === sim) this.audio.startAttempt(sim, this.practiceMusic());
+    });
+  }
+
+  /**
+   * The way out of the pause menu: the level holds two frames, and its
+   * sound comes back on the third with the first step. A level already
+   * complete, or one that has been left, gets its sound back at once.
+   * [gdp PlayLayer::resume :93522-93534 (+10978: resumeAllAudio now;
+   *  otherwise preResumeGame and +11602)]
+   */
+  resumeFromPause(): void {
+    if (!this.sim || this.sim.state.finished) {
+      this.resume.waiting = false;
+      this.audio.resumeLevel();
+      return;
+    }
+    this.resume.preResume();
+    this.resume.waiting = true;
+  }
+
+  /**
+   * The end of a frame, after its steps. While the level's update runs:
+   * past the hold the waiting sound comes back (a frame too short for a
+   * step still does it); in the hold a started game spends one of its
+   * frames. [gdp GJBaseGameLayer::update :469716-469720; getModifiedDelta
+   *  :430227-430232]
+   */
+  private endFrame(): void {
+    if (!this.sim || this.loading || !this.stack.ticks) return;
+    if (this.resume.holding) this.resume.frame(this.startHold === 0);
+    else this.tryResumeAudio();
+  }
+
+  /** [gdp GJBaseGameLayer::tryResumeAudio :430193-430207, from update :469716] */
+  private tryResumeAudio(): void {
+    this.resume.tryResume(() => this.audio.resumeLevel());
+  }
+
+  /**
+   * Whether the music is practice's: in practice, unless Practice Music Sync
+   * or the Practice Music Hack plays the level's song.
+   * [gdp PlayLayer::toggleMusicInPractice :87478-87487 (+10909), read at
+   *  :105531, :105776, :107470]
+   */
   practiceMusic(): boolean {
-    return (this.run?.practice ?? false) && !this.mods.on("practiceMusic");
+    const run = this.run;
+    return (run?.practice ?? false) && !run?.musicInPractice && !this.mods.on("practiceMusic");
   }
 
   /**
@@ -528,7 +837,6 @@ export class Game {
     const run = this.run;
     if (!run || run.practice) return;
     run.practice = true;
-    this.groundedSince = 0;
     this.sim?.setPractice(true);
     if (this.practiceMusic()) this.audio.enterPractice();
   }
@@ -650,21 +958,69 @@ export class Game {
 
   /**
    * Lays a checkpoint where the player is. Refused while dead, finished, or
-   * outside practice — the same refusal the game's own button gets.
-   * [gdp PlayLayer::markCheckpoint, gd-ida-decomp.cpp:105241-105250]
+   * outside practice — the same refusal the game's own button gets. Its
+   * marker stands where the player is; in a platformer the one before it
+   * stops showing.
+   * [gdp PlayLayer::markCheckpoint, gd-ida-decomp.cpp:105241-105268 (the
+   *  refusal is player 1's +1968, :105250; the marker before :105256-105264)]
    */
   placeCheckpoint(): boolean {
     const sim = this.sim;
     const run = this.run;
     if (!sim || !run || !run.practice || sim.state.dead || sim.state.finished) return false;
-    this.checkpoints.push({ snapshot: sim.snapshot(), tick: sim.tick, x: sim.state.x, y: sim.state.y });
-    this.groundedSince = 0;
+    this.storeCheckpoint({ snapshot: sim.snapshot(), tick: sim.tick, x: sim.state.x, y: sim.state.y });
+    hidePreviousMarker(this.checkpoints, sim.platformer === true);
+    // A checkpoint laid answers any press still waiting. [gdp PlayLayer::markCheckpoint :105266]
+    this.checkpointQueued = false;
     return true;
   }
 
-  /** Takes the last checkpoint away, so a bad one can be undone. */
+  /**
+   * The checkpoint button and key: they only ask for a checkpoint. It is laid
+   * after the frame's steps, where the player then is, and not at all if the
+   * player has died by then. The press also drops the wait for an automatic
+   * checkpoint, so one is not laid on top of it.
+   * [gdp UILayer::onCheck :83630-83645 (removePendingCheckpoint :83643);
+   *  PlayLayer::queueCheckpoint :91862-91866]
+   */
+  queueCheckpoint(): void {
+    if (!this.sim || !this.run?.practice) return;
+    this.checkpointQueued = true;
+    // [gdp PlayerObject::removePendingCheckpoint :150611-150625, from UILayer::onCheck :83643]
+    this.flightCheckpoint = null;
+  }
+
+  /**
+   * Lays the checkpoint a press asked for, once a drawn frame, after that
+   * frame's steps. A pause holds it: the game's postUpdate does not run under
+   * the pause menu, so it is laid after the first frame back. A dead player
+   * gets none, and the press is spent all the same.
+   * [gdp PlayLayer::postUpdate :105306-105310; markCheckpoint :105250-105251]
+   */
+  private layQueuedCheckpoint(): void {
+    if (!this.checkpointQueued || !this.stack.ticks || this.loading) return;
+    this.checkpointQueued = false;
+    this.placeCheckpoint();
+  }
+
+  /**
+   * Keeps a checkpoint, and forgets the oldest once there are more than 50.
+   * [gdp PlayLayer::storeCheckpoint :93925-93937; removeCheckpoint(…, 1)
+   *  :93850-93861]
+   */
+  private storeCheckpoint(c: Checkpoint): void {
+    storeCheckpoint(this.checkpoints, c);
+  }
+
+  /**
+   * Takes the last checkpoint away, so a bad one can be undone; its marker
+   * goes with it, and in a platformer's practice the one before shows again.
+   * [gdp UILayer::onDeleteCheck :83671 → PlayLayer::removeCheckpoint(…, 0)
+   *  :93837-93876]
+   */
   removeCheckpoint(): boolean {
-    return this.checkpoints.pop() !== undefined;
+    const sim = this.sim;
+    return removeLastCheckpoint(this.checkpoints, sim?.platformer === true && this.run?.practice === true, sim?.tick ?? 0);
   }
 
   /**
@@ -684,16 +1040,28 @@ export class Game {
     const kept = sim.respawnFrom(last.snapshot);
     // A checkpoint starts the game at once. [gdp PlayLayer::resetLevel :106040-106042]
     this.startHold = 0;
+    this.guideTicks = -1;
     run.attempt++;
     sim.triggers.attempt = run.attempt;
     this.eventCursor = Math.min(this.eventCursor, sim.events.length);
-    this.groundedSince = 0;
+    // [gdp PlayerObject::resetObject :153630 (removePendingCheckpoint), :153633]
+    this.autoPlacedTick = -1;
+    this.flightCheckpoint = null;
+    // [gdp PlayLayer::resetLevel :105787]
+    this.checkpointQueued = false;
     this.scene.resetInterpolation();
     this.scene.camera.reset(sim.state, sim.triggers.camera);
     if (!this.mods.on("noRespawnFlash")) this.scene.playSpawnEffect();
     run.attemptLabel = this.attemptLabelAt(false);
     this.mods.respawned(sim);
-    this.audio.respawn(sim, this.practiceMusic(), kept);
+    // The reset holds two frames; the checkpoint's sound comes back with
+    // the first step. Practice's own track is never paused and plays on.
+    // [gdp PlayLayer::resetLevel :105775-105779; loadFromCheckpoint
+    //  :105531-105544 (+11602)]
+    this.resume.preResume();
+    this.resume.defer("respawn", () => {
+      if (this.sim === sim) this.audio.respawn(sim, this.practiceMusic(), kept);
+    });
     this.trackAttempt(sim);
   }
 
@@ -711,6 +1079,8 @@ export class Game {
 
   /** Whether a button was down at the last step, so the tracker sees each press once. */
   private trackerJump = false;
+  /** Counts the presses for the info label's Taps. */
+  private readonly presses = new PressCounter();
 
   /**
    * A line at the bottom of the screen for a moment, for a button whose
@@ -817,10 +1187,13 @@ export class Game {
     this.audio.setMusicSpeed(1);
     this.loop.timeScale = 1;
     this.mods.levelEnded();
+    this.visualizer?.toggle(false);
     this.sim = null;
     this.run = null;
     this.forgetSpoofedStarts();
     this.startHold = 0;
+    if (this.resume.clear()) this.audio.resumeLevel();
+    this.guideTicks = -1;
     // Leaving drops the jumps no death or finish has added yet.
     this.jumpsPending = 0;
     this.scene.useSim(null);
@@ -838,7 +1211,7 @@ export class Game {
    * state never ends.
    */
   private get stepping(): boolean {
-    return this.canStep && !this.mods.frozen;
+    return this.canStep && !this.mods.frozen && !this.resume.holding;
   }
 
   /** Whether the simulation may advance, the frame stepper aside: a level running, nothing in the way. */
@@ -848,26 +1221,75 @@ export class Game {
     return !sim.state.dead && !sim.state.finished;
   }
 
+  /**
+   * The two-player guide's opacity now, 0 to 1; 0 with none showing.
+   * [gdp PlayLayer::showTwoPlayerGuide :87084-87174]
+   */
+  get twoPlayerGuide(): number {
+    return this.guideTicks < 0 ? 0 : twoPlayerGuideAlpha(this.guideTicks / TICK_RATE - GUIDE_DELAY_SECONDS);
+  }
+
   private tick(): void {
     const sim = this.sim;
+    // The guide's fades are the layer's actions: a pause holds them.
+    if (sim && this.guideTicks >= 0 && !this.loading && this.stack.ticks) {
+      if (++this.guideTicks >= (GUIDE_DELAY_SECONDS + GUIDE_SECONDS) * TICK_RATE) this.guideTicks = -1;
+    }
     if (sim && this.startHold > 0 && !this.loading && this.stack.ticks) {
       // The game's delay is an action on the layer, so a pause holds it too.
-      if (--this.startHold === 0) this.audio.startAttempt(sim, this.practiceMusic());
+      if (--this.startHold === 0) this.startAttemptAudio(sim);
       return;
     }
-    if (!sim || !this.canStep || !this.mods.takeStep()) return;
+    if (sim && !this.loading && this.stack.ticks) {
+      // The hold's frames step nothing, and keep the presses queued; the
+      // first frame past it brings the sound back before its first step.
+      // [gdp GJBaseGameLayer::update :469716-469720; getModifiedDelta
+      //  :430227-430232 (the frame's time is 0)]
+      if (this.resume.holding) return;
+      this.tryResumeAudio();
+    }
+    if (!sim || !this.canStep) {
+      // No level is stepping, so nothing is queued for it; a restart empties
+      // the queue. [gdp GJBaseGameLayer::resetLevelVariables :462980-462981]
+      this.input.drop();
+      return;
+    }
+    if (!this.mods.takeStep()) return;
     if (this.run && this.mods.blocksSaving()) this.run.cheated = true;
     this.mods.prepare(sim);
     const [p1, p2] = this.mods.inputs(sim, this.input.input(1), this.input.input(2));
     const down = p1.jump || p2.jump || p1.left || p1.right;
-    if ((down && !this.trackerJump) || p1.tap || p2.tap) this.run?.tracker?.pressed();
+    if ((down && !this.trackerJump) || p1.tap || p2.tap || p1.buttons?.includes(true) || p2.buttons?.includes(true)) this.run?.tracker?.pressed();
     this.trackerJump = down;
+    // Each press counts once: outside a two-player level the input queues
+    // every press for both players too, so only player 1's are counted then.
+    // [gdp GJBaseGameLayer::handleButton :464007-464009]
+    if (this.run && this.presses) this.run.taps = (this.run.taps ?? 0) + this.presses.count(sim.state2 && this.run.level.header.twoPlayer ? [p1, p2] : [p1]);
+    const modeBefore = sim.state.mode;
     sim.step(p1, sim.state2 ? p2 : NO_INPUT);
+    // Going into or out of a flying mode throws the waiting checkpoint away.
+    // [gdp PlayerObject::removePendingCheckpoint :150611-150625, from
+    //  toggleFlyMode :152824, toggleBirdMode :152935, toggleDartMode :153037,
+    //  toggleSwingMode :152591]
+    if (sim.state.mode !== modeBefore && (isFlyingMode(modeBefore) || isFlyingMode(sim.state.mode))) this.flightCheckpoint = null;
+    // Player 1 dying just after an automatic checkpoint takes it back.
+    // [gdp GJBaseGameLayer::checkCollisions :465005-465007;
+    //  PlayerObject::removePlacedCheckpoint :143366-143379]
+    if (this.run?.practice && sim.state.dead) this.removePlacedCheckpoint(sim);
     this.mods.stepped(sim);
     // A platformer's checkpoint object lays one down in practice and in a
     // normal run alike; a death goes back to it.
+    // It goes through markCheckpoint like any other, so in practice the
+    // marker before it stops showing; its own marker is moved to where the
+    // respawn will be and never shown.
+    // [gdp PlayLayer::postUpdate :105316 (markCheckpoint), :105337-105340
+    //  (the marker's place), :105345-105346 (makeInvisible)]
     const laid = sim.takePlatformerCheckpoint();
-    if (laid) this.checkpoints.push({ snapshot: laid, tick: sim.tick, x: sim.state.x, y: sim.state.y });
+    if (laid) {
+      const at = sim.platformerCheckpointAt ?? sim.state;
+      this.storeCheckpoint({ snapshot: laid, tick: sim.tick, x: at.x, y: at.y, hidden: true });
+      hidePreviousMarker(this.checkpoints, sim.platformer === true && (this.run?.practice ?? false));
+    }
     this.scene.tick(sim);
     this.countJumps(sim);
     if (this.run?.practice) this.autoCheckpoint(sim);
@@ -878,7 +1300,17 @@ export class Game {
     const events = sim.events;
     if (this.eventCursor > events.length) this.eventCursor = events.length;
     let jumps = 0;
-    for (let i = this.eventCursor; i < events.length; i++) if (countsAsJump(events[i])) jumps++;
+    const run = this.run;
+    for (let i = this.eventCursor; i < events.length; i++) {
+      const e = events[i];
+      if (!countsAsJump(e)) continue;
+      jumps++;
+      if (run && e.player === 1) {
+        run.p1Jumped = true;
+        // The toggle and teleport orbs do not set it. [gdp PlayerObject::ringJump :160273, :160379]
+        if (e.type === "orb" && e.detail !== "toggle" && e.detail !== "teleport") run.p1RingJumped = true;
+      }
+    }
     this.eventCursor = events.length;
     this.jumpsPending += jumps;
     if (this.run) this.run.jumps += jumps;
@@ -894,25 +1326,99 @@ export class Game {
     else this.save.set((save) => void (save.totals.jumps += n));
   }
 
-  /** Practice lays a checkpoint by itself after a stretch on the ground, while Auto-Checkpoints (0027) is ticked. */
+  /**
+   * A death no later than 0.1 s after an automatic checkpoint was laid takes
+   * the newest checkpoint away, whichever that is by then.
+   * [gdp PlayerObject::removePlacedCheckpoint :143366-143379 (+1609), which
+   *  calls PlayLayer::removeCheckpoint(0) :93837-93861 (the last one);
+   *  updateCheckpointTest :150791-150796 (the 0.1 s)]
+   */
+  private removePlacedCheckpoint(sim: Sim): void {
+    const at = this.autoPlacedTick;
+    if (at < 0) return;
+    this.autoPlacedTick = -1;
+    if (sim.tick - at > AUTO_CHECKPOINT_UNDO_STEPS) return;
+    this.removeCheckpoint();
+  }
+
+  /**
+   * Practice's automatic checkpoints, once a step for player 1: on a landing
+   * off a jump, pad, orb or flip, and every 20th step of a flying mode.
+   * [gdp PlayerObject::updateCheckpointTest :150764-150798, called from
+   *  GJBaseGameLayer::update :469992-469993]
+   */
   private autoCheckpoint(sim: Sim): void {
-    if (!gvOn(this.save.get().settings, "0027")) return;
-    if (sim.state.dead || sim.state.finished) return;
-    // A flyer keeps m_isOnGround through its flight, so for one it is the
-    // floor this step met that counts.
-    const flying = sim.state.mode === "ship" || sim.state.mode === "ufo" || sim.state.mode === "wave" || sim.state.mode === "swing";
-    if (!(flying ? sim.onFloor : sim.state.onGround)) {
-      this.groundedSince = 0;
-      return;
+    if (sim.takeCheckpointLanding()) this.tryPlaceCheckpoint(sim, true);
+    if (isFlyingMode(sim.state.mode) && ++this.flySteps >= AUTO_CHECKPOINT_FLY_EVERY) {
+      this.flySteps = 0;
+      this.tryPlaceCheckpoint(sim, false);
     }
-    this.groundedSince += 1 / TICK_RATE;
-    if (this.groundedSince >= AUTO_CHECKPOINT_SECONDS) this.placeCheckpoint();
+    if (this.autoPlacedTick >= 0 && sim.tick - this.autoPlacedTick > AUTO_CHECKPOINT_UNDO_STEPS) this.autoPlacedTick = -1;
+    // The game goes on looking every 20th step while a flyer lies dead, with
+    // the step count it compares stopped at the death. So a waiting
+    // checkpoint already older than the gap is kept at the next look, before
+    // the respawn; the steps do not run here once dead, so it is kept now.
+    // [gdp PlayLayer::destroyPlayer :93190 (+10978 set); GJBaseGameLayer::
+    //  processCommands :464109-464115 (+824 stops, +816 goes on);
+    //  update :469896-469900, :469992-469993 (the test still runs);
+    //  tryPlaceCheckpoint :150713-150727]
+    if (sim.state.dead && !sim.platformer && isFlyingMode(sim.state.mode) && gvOn(this.save.get().settings, "0027")) {
+      const waiting = this.flightCheckpoint;
+      const gap = this.quickCheckpoints ? AUTO_CHECKPOINT_QUICK_GAP : AUTO_CHECKPOINT_GAP;
+      if (waiting && sim.tick - waiting.tick > gap) {
+        this.flightCheckpoint = null;
+        this.storeCheckpoint(waiting);
+      }
+    }
+  }
+
+  /**
+   * The automatic checkpoint's rule, while Auto-Checkpoints (0027) is ticked.
+   * A ground mode that has landed lays one if there is none yet or the last
+   * is more than 500 steps old (100 with Quick-Checkpoints). A flying mode
+   * takes one under the same rule and keeps it only after flying that long
+   * again; in a platformer it lays one at once, always 500 apart.
+   * [gdp PlayerObject::tryPlaceCheckpoint :150642-150747]
+   */
+  private tryPlaceCheckpoint(sim: Sim, landed: boolean): void {
+    if (!gvOn(this.save.get().settings, "0027")) return;
+    const gap = this.quickCheckpoints ? AUTO_CHECKPOINT_QUICK_GAP : AUTO_CHECKPOINT_GAP;
+    const last = this.checkpoints[this.checkpoints.length - 1];
+    let place = false;
+    if (isFlyingMode(sim.state.mode)) {
+      if (sim.platformer) {
+        // [:150680-150690]
+        place = !last || sim.tick - last.tick > AUTO_CHECKPOINT_GAP;
+      } else {
+        // [:150699-150727] One taken while dead is never kept: its stamp
+        // (+816) runs on while the count it is compared with (+824) stands
+        // still, and the respawn drops it. So none is taken then.
+        // [PlayLayer::createCheckpoint :105115; processCommands :464109-464115]
+        if (!this.flightCheckpoint && (!last || sim.tick - last.tick > gap) && !sim.state.dead && !sim.state.finished) {
+          this.flightCheckpoint = { snapshot: sim.snapshot(), tick: sim.tick, x: sim.state.x, y: sim.state.y };
+        }
+        const waiting = this.flightCheckpoint;
+        if (waiting && sim.tick - waiting.tick > gap) {
+          this.flightCheckpoint = null;
+          this.storeCheckpoint(waiting);
+        }
+      }
+    } else if (landed) {
+      // [:150730-150741] The look also spends the flag a jump, pad, orb or
+      // flip set (+1603), so one set since the landing waits for nothing.
+      // [:150732]
+      sim.spendCheckpointJump();
+      place = !last || sim.tick - last.tick > gap;
+    }
+    // [:150692-150697]
+    if (place && this.placeCheckpoint()) this.autoPlacedTick = sim.tick;
   }
 
   private render(frameAlpha: number, dt: number): void {
     // Pinned to the latest tick whenever the simulation is not advancing, so a
     // frozen frame is drawn where the player actually is rather than sliding
     // back and forth between the last two ticks.
+    this.layQueuedCheckpoint();
     const alpha = this.stepping ? frameAlpha : 1;
     this.applyLowDetail();
     this.view = viewportFor(this.gl.gl.drawingBufferWidth, this.gl.gl.drawingBufferHeight);
@@ -921,9 +1427,14 @@ export class Game {
     this.applyMods();
     this.stack.update(dt);
 
+    this.endFrame();
     if (this.sim) {
       const c = this.scene.camera.centre();
-      this.audio?.update(this.sim, [c.x, c.y]);
+      // An attempt's sound still waiting has not taken the level's triggers yet.
+      if (!this.resume.pending) this.audio?.update(this.sim, [c.x, c.y]);
+      // The engine meters the buses every update while the option is on.
+      // [gdp FMODAudioEngine::update :74802, :74817-74818]
+      this.levelTap?.update(dt);
       // Practice's pulse is flat, which is what No Pulse wants too.
       if (this.audio && !this.loading) this.scene.pulse = this.audio.pulse(this.stack.freezesLevel ? 0 : dt, this.practiceMusic() || this.mods.on("noPulse"));
     }
@@ -973,8 +1484,15 @@ export class Game {
     const settings = this.save.get().settings;
     this.scene.particlesEnabled = settings.particles && !mods.on("noParticles");
     this.scene.effectsEnabled = settings.shaders && !mods.on("noShaders");
+    this.scene.lowDetail = lowDetailOn(settings);
     this.scene.orbGuide = settings.orbGuide;
+    this.scene.orbScale = !gvOn(settings, "0140");
+    this.scene.triggerOrbScale = !gvOn(settings, "0141");
     this.scene.portalGuide = !settings.disablePortalGuide;
+    // The option changed while a level is open shows or hides the meters at
+    // once; unchanged, nothing happens. [gdp :496852-496856 ->
+    //  GJBaseGameLayer::toggleAudioVisualizer :434284-434286]
+    if (inLevel) this.visualizer?.toggle(gvOn(settings, "0144"));
     const look = this.scene.mods;
     look.hidePlayer = mods.on("hidePlayer");
     look.noShake = mods.on("noShake");

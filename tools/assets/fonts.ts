@@ -102,6 +102,8 @@ export const fontsStep: StepModule = {
         continue;
       }
       fonts[entry.name] = parseFnt(text, rel);
+      // A face baked at another resolution than the file's says so.
+      if (entry.res !== ctx.opts.res[0]) fonts[entry.name].pxPerUnit = PX_PER_UNIT[entry.res];
       if (!ctx.opts.verify) {
         const c = copyIfChanged(png, join(ctx.out, rel));
         bytes += c.bytes;
