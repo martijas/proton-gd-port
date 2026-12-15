@@ -394,6 +394,9 @@ function hudText(s: Sim): string {
 
 function render(alpha: number): void {
   frameCount++;
+  // The music keeps time with the speed slider (and ?speed=): without this it
+  // played at normal speed while the level ran faster or slower under it.
+  audio?.setMusicSpeed(loop.timeScale);
   if (audio && sim) audio.update(sim);
   const now = performance.now();
   if (now - statsAt >= 1000) {
