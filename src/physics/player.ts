@@ -1277,9 +1277,16 @@ export class Player implements PlayerState {
       if (wasFlying) this.yVel *= FLY_TOGGLE_VELOCITY_FACTOR;
       if (willFly) this.yVel *= FLY_TOGGLE_VELOCITY_FACTOR;
 
+      const turnedFrom = this.rotation;
       if (wasFlying) this.rotation = 0;
       if (left === "swing" || left === "ball") this.rotation = this.flipped ? 180 : 0;
       if (willFly || mode === "robot" || mode === "spider") this.rotation = 0;
+      // setRotation marks the kept box stale when the angle changes, so a
+      // mode portal that turns the player straight hands the rest of the pass
+      // the new mode's box; a size portal, which turns nothing, does not.
+      // [gdp GameObject::setRotation :164462-164476; the toggles' setRotation(0),
+      //  e.g. toggleDartMode :153033]
+      if (this.rotation !== turnedFrom) this.dirtifyRect();
 
       // Both toggles that share the accumulator start it spent, and that is
       // what keeps a robot portal taken in mid-air from handing out a hold: the

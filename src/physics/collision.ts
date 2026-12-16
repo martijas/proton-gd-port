@@ -1130,7 +1130,7 @@ export function collideSolid(
   forced = false,
 ): number {
   const g = p.flipped ? -1 : 1;
-  const half = p.hitboxSize() * 0.5;
+  const half = p.objectRectHalf();
   const flags = o.flags[i];
   const passable = (flags & F_PASSABLE) !== 0;
   const breakable = (flags & F_BREAKABLE) !== 0;

@@ -3461,12 +3461,6 @@ export class SimImpl implements Sim, PlayerWorld {
       }
     }
 
-    // The solids and hazards below go by the size the player has now. (The
-    // game's solid snap works from its kept box too; the port's snap, which
-    // works from the size, would pull a ship that went mini on the floor up
-    // by the difference against the old box.)
-    p.dirtifyRect();
-
     // A spider pad or orb, or a teleport, can have taken the player past what
     // was gathered around it. Look again around where it is now, but still only
     // in the window the pass began with: the game collected its solids and

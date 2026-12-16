@@ -48,11 +48,15 @@ function grow(mode: GameMode, kA31: boolean): Sim {
   return sim;
 }
 
-test("a mini ship under a 20-unit ceiling dies in the pass that grows it, with kA31", () => {
+test("a mini ship under a 20-unit ceiling dies once it has grown, with kA31", () => {
   // The band's floor at 0 and the blocks' undersides at 20: 20 < 0.7 × 30.
+  // The portal grows the ship without marking its kept box stale
+  // (togglePlayerScale; GameObject::getObjectRect2 :170950-170966), so the
+  // pass that takes the portal still meets the blocks with the mini box; the
+  // next step's move gives it the big one, and that pass squeezes it.
   const sim = grow("ship", true);
   assert.equal(sim.state.dead, true);
-  assert.equal(sim.tick, 39);
+  assert.equal(sim.tick, 40);
   assert.equal(p1(sim).killedBy, null, "no object is to blame");
   assert.deepEqual([p1(sim).collideBottom, p1(sim).collideTop], [90, 110], "the floor and ceiling, in the game's space");
   // The blocks pushed the grown ship down to 20 − 15; it dies there, not
