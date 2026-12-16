@@ -1739,7 +1739,11 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
     }
   } else {
     // A ship holding the button is not caught by the tolerance. [gd-ida-decomp.cpp:157484-157497]
-    const boolH = descending ? !isNewSlope && !p.onSlope && (!p.maybeIsBoosted || p.isFlying) && (!p.isShip || !p.holding) : slopeAway;
+    // Going up, only postCollision's snap (`forced`) is caught within the
+    // tolerance: the flag that would add a slope moving away (v30) is never
+    // set on the way here, so a ball riding over the top corner of a slope
+    // that is sinking lets go of it and is launched.
+    const boolH = descending ? !isNewSlope && !p.onSlope && (!p.maybeIsBoosted || p.isFlying) && (!p.isShip || !p.holding) : forced;
     collided = true;
     if (g * p.y >= g * newY) {
       collided = false;
