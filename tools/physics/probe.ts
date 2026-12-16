@@ -106,6 +106,24 @@ async function main(): Promise<void> {
     console.log(`Installed ${mod}`);
   }
 
+  // QOLMod's noclip catches every death before the game (and this mod)
+  // sees it, so a run would record none and the player would pass through
+  // hazards and solids. It is turned off for the run and put back after.
+  const qol = join(SAVE_DIR, "geode/mods/thesillydoggo.qolmod/saved.json");
+  if (existsSync(qol)) {
+    const raw = readFileSync(qol, "utf8");
+    const saved = JSON.parse(raw) as Record<string, unknown>;
+    if (saved["noclip_enabled"] === true) {
+      copyFileSync(qol, join(backup, "qolmod-saved.json"));
+      writeFileSync(qol, JSON.stringify({ ...saved, noclip_enabled: false }));
+      restoreQol = () => {
+        writeFileSync(qol, raw);
+        console.log("QOLMod's noclip put back on");
+      };
+      console.log("QOLMod's noclip turned off for the run");
+    }
+  }
+
   mkdirSync(MOD_SAVE, { recursive: true });
   // --play: played as a level, the way a player plays it, instead of
   // playtested in the editor. Deaths are recorded and ignored.
@@ -178,7 +196,13 @@ async function main(): Promise<void> {
   console.log(`${summary.cases.length} results in ${out}`);
 }
 
-main().catch((e: unknown) => {
-  console.error(e instanceof Error ? e.message : e);
-  process.exit(1);
-});
+/** Puts QOLMod's noclip back once the game has closed, if the run turned it off. */
+let restoreQol: (() => void) | null = null;
+
+main()
+  .then(() => restoreQol?.())
+  .catch((e: unknown) => {
+    restoreQol?.();
+    console.error(e instanceof Error ? e.message : e);
+    process.exit(1);
+  });

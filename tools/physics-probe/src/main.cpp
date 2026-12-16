@@ -66,6 +66,8 @@ struct Runner {
     int stepsThisUpdate = 0;
     std::map<int, int> stepsPerUpdate;
     int deathTick = -1;
+    // [id, x, y, rotation] of the object that caused the first death in play mode, or null.
+    std::string deathObject = "null";
     std::string rows;
     std::vector<std::string> summary;
     // The case's tracked objects, found when its playtest starts (null for
@@ -188,9 +190,9 @@ void endCase() {
     std::vector<std::string> spu;
     for (auto const& [steps, count] : R.stepsPerUpdate) spu.push_back(fmt::format("\"{}\":{}", steps, count));
     std::string out = fmt::format(
-        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
+        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deathObject\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
         "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\",\"objects\",\"camera\"],\"rows\":[{}]}}",
-        c.name, R.tick, R.deathTick, fmt::join(spu, ","), R.rows
+        c.name, R.tick, R.deathTick, R.deathObject, fmt::join(spu, ","), R.rows
     );
     auto file = fmt::format("{:03}-{}.json", R.index, c.name);
     (void)utils::file::writeString(runDir() / file, out);
@@ -215,6 +217,7 @@ void startCase() {
     R.nextInput = 0;
     R.stepsPerUpdate.clear();
     R.deathTick = -1;
+    R.deathObject = "null";
     R.rows.clear();
     R.tracked.clear();
     R.trackFound = false;
@@ -440,7 +443,12 @@ class $modify(ProbePlay, PlayLayer) {
         }
         if (R.deathTick < 0) {
             R.deathTick = R.tick - 1;
-            log::info("Physics Probe: death at step {} (ignored)", R.deathTick);
+            // What killed it, so a death the port misses can be traced to an object.
+            if (object) {
+                auto pos = object->getRealPosition();
+                R.deathObject = fmt::format("[{},{:.6f},{:.6f},{:.3f}]", object->m_objectID, pos.x, pos.y, object->getRotation());
+            }
+            log::info("Physics Probe: death at step {} (ignored), object {}", R.deathTick, R.deathObject);
         }
     }
 };
