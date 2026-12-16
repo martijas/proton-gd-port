@@ -143,6 +143,17 @@ if [ -n "$TOKEN" ] && [ "$TOKEN" != "(saved)" ]; then
 fi
 [ -n "$DOMAIN" ] && printf 'NGROK_DOMAIN=%s\n' "$DOMAIN" >/etc/gd-relay/domain.env
 
+# Always send a picture on HDMI, even when no monitor is detected (an
+# HDMI-to-VGA adapter often can't report one). "D" forces the output on;
+# 1280x1024 at 60 Hz suits old 4:3 and 5:4 monitors and most others accept it.
+# Takes effect from the next boot.
+if ! grep -q 'video=HDMI-A-1:' "$BOOT/cmdline.txt"; then
+  sed -i '1 s/$/ video=HDMI-A-1:1280x1024@60D/' "$BOOT/cmdline.txt"
+fi
+if ! grep -q '^hdmi_force_hotplug=1' "$BOOT/config.txt"; then
+  printf '\n[all]\nhdmi_force_hotplug=1\n' >>"$BOOT/config.txt"
+fi
+
 systemctl daemon-reload
 systemctl enable gd-relay-setup.service gd-relay-update.timer gd-relay-dashboard.service >/dev/null 2>&1
 systemctl start gd-relay-update.timer
