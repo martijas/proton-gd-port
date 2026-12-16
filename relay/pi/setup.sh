@@ -148,6 +148,7 @@ systemctl enable gd-relay-setup.service gd-relay-update.timer gd-relay-dashboard
 systemctl start gd-relay-update.timer
 systemctl enable gd-relay.service >/dev/null 2>&1
 systemctl restart gd-relay.service
+systemctl restart gd-relay-dashboard.service
 
 if [ ! -f /etc/gd-relay/ngrok.yml ] || [ ! -s /etc/gd-relay/domain.env ]; then
   status "Not working yet: NGROK_AUTHTOKEN or NGROK_DOMAIN is empty in gd-relay.txt." \
