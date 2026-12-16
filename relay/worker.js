@@ -1,11 +1,11 @@
-// The relay the GitHub Pages copy of the game reaches RobTop's servers through.
+// The relay every copy of the game reaches RobTop's servers through.
 // Browsers won't read boomlings.com's replies from another site, so this
 // Cloudflare Worker passes the game's requests on and answers with the header
 // that lets them through. It does what server/serve.mjs's /api/robtop-server
 // tunnel does, for a host with no server of its own.
 //
-// It runs on a Raspberry Pi behind ngrok (node-server.mjs, pi/), which
-// .github/pages/host-config.json points the Pages copy at:
+// It runs on a Raspberry Pi behind ngrok (node-server.mjs, pi/), and the game
+// always goes to it (src/online/hostConfig.ts):
 //   https://boomlingsrelay.ngrok.app
 // RobTop's servers refuse requests from Cloudflare Workers, so it can't run
 // there.
@@ -26,8 +26,18 @@ const ENDPOINTS = new Set([
   "getGJComments21.php",
 ]);
 const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
-/** The sites allowed to use the relay. Anything else gets no CORS header, so a browser there can't read the reply. */
-const ORIGINS = [/^https:\/\/martijas\.github\.io$/, /^http:\/\/localhost(:\d+)?$/, /^http:\/\/127\.0\.0\.1(:\d+)?$/];
+/**
+ * The sites allowed to use the relay: the Pages copy, Proton Catalog (its
+ * ngrok address, or a machine on the home network), and a local dev server.
+ * Anything else gets no CORS header, so a browser there can't read the reply.
+ */
+const ORIGINS = [
+  /^https:\/\/martijas\.github\.io$/,
+  /^https:\/\/catalog\.ngrok\.app$/,
+  /^https?:\/\/localhost(:\d+)?$/,
+  /^https?:\/\/127\.0\.0\.1(:\d+)?$/,
+  /^https?:\/\/(10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d+)?$/,
+];
 const MAX_FORM_BYTES = 8 * 1024;
 const MAX_AUDIO_BYTES = 60 * 1024 * 1024;
 const OFFLINE = "The level servers aren't answering right now. Try again in a bit.";

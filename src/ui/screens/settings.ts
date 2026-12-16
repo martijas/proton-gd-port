@@ -13,7 +13,7 @@
 
 import type { Game } from "../../game/game";
 import { assetUrl } from "../../assets/paths";
-import { hostConfig, type HostConfig } from "../../online/hostConfig";
+import { hostConfig } from "../../online/hostConfig";
 import { FRAMES, type FontName } from "../art";
 import { dropDown, label, listRowTint, NO_ART, openLink, shade, sizeOf, spriteButton, tableBars, tableRect, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Screen } from "../screen";
@@ -1132,22 +1132,8 @@ export class InfoScreen implements Screen {
 }
 
 /** What the Server page says about how online levels are reached. */
-export function connectionText(config: HostConfig): string {
-  switch (config.server.mode) {
-    case "direct":
-      return "Straight to RobTop's servers";
-    case "hostApi": {
-      let host = config.server.hostApi;
-      try {
-        host = new URL(host).host;
-      } catch {
-        /* shown as written */
-      }
-      return `Through ${host}`;
-    }
-    default:
-      return "Through this site";
-  }
+export function connectionText(): string {
+  return "RobTop's servers";
 }
 
 /** The host's setup, read-only: where online levels come from and who hosts this copy. */
@@ -1177,7 +1163,7 @@ export class HostInfoScreen implements Screen {
       shade(view, 100 / 255),
       { kind: "panel", rect: rect(cx - INFO_W / 2, cy - h / 2, INFO_W, h), frame: FRAMES.panel },
       label(art, "Server", cx, top - 25, { font: "goldFont", scale: 0.9 }),
-      ...row("Online levels", connectionText(config), top - 58),
+      ...row("Online levels", connectionText(), top - 58),
       ...row("Hosted by", config.hostedBy || "Not set", top - 104),
       label(art, "Set by whoever hosts this copy of the game.", cx, top - 146, { font: "chatFont", scale: 0.7, alpha: 0.7 }),
       textButton(art, "ok", cx, cy - h / 2 + 24, "OK", 40),

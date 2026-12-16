@@ -6,7 +6,6 @@
 
 import { loadLevel } from "../level/decode";
 import type { Level } from "../level/types";
-import { hostConfig } from "./hostConfig";
 import * as robtop from "./robtop";
 import { OnlineError } from "./robtop";
 
@@ -267,11 +266,11 @@ export function downloadLevel(id: number): Promise<Downloaded> {
  */
 export async function songUrl(id: number): Promise<string | null> {
   const source = await robtop.songSource(id);
-  return source ? robtop.audioUrl(source, hostConfig().server.mode === "direct") : null;
+  return source ? robtop.audioUrl(source) : null;
 }
 
 export async function sfxUrl(id: number): Promise<string | null> {
-  return robtop.audioUrl(robtop.sfxSource(id), hostConfig().server.mode === "direct");
+  return robtop.audioUrl(robtop.sfxSource(id));
 }
 
 // --- how a level is described --------------------------------------------------

@@ -1,4 +1,3 @@
 {
-  "server": { "mode": "hostApi", "hostApi": "https://boomlingsrelay.ngrok.app" },
   "hostedBy": "github/martijas"
 }

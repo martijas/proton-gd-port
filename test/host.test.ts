@@ -55,14 +55,11 @@ test("Settings opens a read-only Server page that shows the host's setup", () =>
   assert.ok(pushed[0] instanceof HostInfoScreen);
 
   const page = () => texts(new HostInfoScreen(game).build(VIEW));
-  setHostConfig(parseHostConfig({ server: { mode: "autodetect" }, hostedBy: "Proton" }));
-  assert.ok(page().includes("Through this site"));
+  setHostConfig(parseHostConfig({ hostedBy: "Proton" }));
+  assert.ok(page().includes("RobTop's servers"));
   assert.ok(page().includes("Proton"));
-  setHostConfig(parseHostConfig({ server: { mode: "direct" } }));
-  assert.ok(page().includes("Straight to RobTop's servers"));
+  setHostConfig(DEFAULT_HOST_CONFIG);
   assert.ok(page().includes("Not set"));
-  setHostConfig(parseHostConfig({ server: { mode: "hostApi", hostApi: "https://relay.example/api/robtop-server" } }));
-  assert.ok(page().includes("Through relay.example"));
 
   // Nothing on it changes the setup: OK is its only button.
   const buttons = new HostInfoScreen(game).build(VIEW).filter((w) => w.kind === "button");

@@ -34,11 +34,13 @@ latest `main` from GitHub, builds it, and writes its own host config.
 
 ## Host config
 
-- `host-config.json` (copied next to the page by the build) sets how the game
-  reaches RobTop's servers (`direct`, `hostApi` or `autodetect`) and the
-  "Hosted by" label. The game reads it at boot (`src/online/hostConfig.ts`) and
-  shows it read-only under Settings > Server.
-- Proton Catalog writes its own copy, with `autodetect` and "Proton".
+- The game always reaches RobTop's servers through the relay at
+  `https://boomlingsrelay.ngrok.app` (`relay/`, on the Raspberry Pi), set in
+  `src/online/hostConfig.ts`. There is no per-host server setting.
+- `host-config.json` (copied next to the page by the build) only sets the
+  "Hosted by" label. The game reads it at boot and shows it read-only under
+  Settings > Server.
+- Proton Catalog writes its own copy, with "Proton".
 
 ## Proton Catalog's rules still apply
 

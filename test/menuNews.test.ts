@@ -73,11 +73,10 @@ test("news.dat is base64 of gzip", async () => {
   assert.equal(await decodeNewsFile(raw), feedText());
 });
 
-test("the feed goes through the tunnel, and a direct copy cannot read it", () => {
+test("the feed goes through the relay", () => {
   setHostConfig(DEFAULT_HOST_CONFIG);
-  assert.equal(newsUrl("news.dat", "direct"), null);
-  const url = newsUrl("news_version.txt", "autodetect");
-  assert.ok(url?.includes("/audio?url="));
+  const url = newsUrl("news_version.txt");
+  assert.ok(url?.startsWith("https://boomlingsrelay.ngrok.app/audio?url="));
   assert.ok(decodeURIComponent(url!).endsWith("https://geometrydashfiles.b-cdn.net/news/news_version.txt"));
 });
 

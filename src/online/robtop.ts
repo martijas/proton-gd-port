@@ -529,8 +529,8 @@ const CDN = "https://geometrydashfiles.b-cdn.net";
 /** The only hosts a song or effect is ever fetched from. */
 export const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
 
-/** Where a sound is fetched from: straight from its host when direct, through the tunnel otherwise. */
-export function audioUrl(raw: string, direct: boolean, base = serverBase()): string | null {
+/** Where a sound is fetched from: through the relay, which only passes on the known hosts. */
+export function audioUrl(raw: string, base = serverBase()): string | null {
   let url: URL;
   try {
     url = new URL(raw);
@@ -539,7 +539,7 @@ export function audioUrl(raw: string, direct: boolean, base = serverBase()): str
   }
   url.protocol = "https:";
   if (!AUDIO_HOSTS.some((re) => re.test(url.hostname))) return null;
-  return direct ? url.toString() : `${base}/audio?url=${encodeURIComponent(url.toString())}`;
+  return `${base}/audio?url=${encodeURIComponent(url.toString())}`;
 }
 
 /** The music library's CDN for library ids, the address the servers give for a Newgrounds one. */

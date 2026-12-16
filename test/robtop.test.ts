@@ -1,24 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_HOST_CONFIG, parseHostConfig, ROBTOP_DIRECT, serverBase } from "../src/online/hostConfig";
+import { DEFAULT_HOST_CONFIG, parseHostConfig, serverBase } from "../src/online/hostConfig";
 import { audioUrl, formFor, parseGauntlets, parseLevelPage, parseMapPacks, parseSong } from "../src/online/robtop";
 
-test("each server mode sends requests to its own base", () => {
-  const origin = "https://games.example";
-  assert.equal(serverBase(parseHostConfig({ server: { mode: "direct" } }), origin), ROBTOP_DIRECT);
-  assert.equal(
-    serverBase(parseHostConfig({ server: { mode: "hostApi", hostApi: "https://relay.example/gd/" } }), origin),
-    "https://relay.example/gd",
-  );
-  assert.equal(serverBase(parseHostConfig({ server: { mode: "autodetect" } }), origin), "https://games.example/api/robtop-server");
+test("every request goes through the relay, whatever an old host config says", () => {
+  assert.equal(serverBase(), "https://boomlingsrelay.ngrok.app");
+  assert.deepEqual(parseHostConfig({ server: { mode: "direct" }, hostedBy: "x" }), { hostedBy: "x" });
 });
 
-test("a broken or partial host config falls back to autodetect with no label", () => {
+test("a broken host config falls back to no label", () => {
   assert.deepEqual(parseHostConfig(null), DEFAULT_HOST_CONFIG);
   assert.deepEqual(parseHostConfig("nope"), DEFAULT_HOST_CONFIG);
-  assert.equal(parseHostConfig({ server: { mode: "warp" } }).server.mode, "autodetect");
-  // A host API mode without an address has nowhere to go.
-  assert.equal(parseHostConfig({ server: { mode: "hostApi", hostApi: "" } }).server.mode, "autodetect");
   assert.equal(parseHostConfig({ hostedBy: "  Proton  " }).hostedBy, "Proton");
 });
 
@@ -60,12 +52,11 @@ test("map packs, gauntlets and song info parse", () => {
   assert.equal(song?.available, false);
 });
 
-test("sounds come from the allowed hosts only, through the tunnel unless direct", () => {
+test("sounds come from the allowed hosts only, through the relay", () => {
   const ng = "http://audio.ngfiles.com/467000/467339.mp3";
-  assert.equal(audioUrl(ng, true, "x"), "https://audio.ngfiles.com/467000/467339.mp3");
   assert.equal(
-    audioUrl(ng, false, "https://h/api/robtop-server"),
-    `https://h/api/robtop-server/audio?url=${encodeURIComponent("https://audio.ngfiles.com/467000/467339.mp3")}`,
+    audioUrl(ng, "https://h"),
+    `https://h/audio?url=${encodeURIComponent("https://audio.ngfiles.com/467000/467339.mp3")}`,
   );
-  assert.equal(audioUrl("https://evil.example/a.mp3", false, "x"), null);
+  assert.equal(audioUrl("https://evil.example/a.mp3", "x"), null);
 });

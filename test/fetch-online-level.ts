@@ -7,7 +7,7 @@
 // (e.g. http://localhost:3000/api/robtop-server) to go through one instead.
 
 import { mkdirSync, writeFileSync } from "node:fs";
-import { setHostConfig } from "../src/online/hostConfig";
+import { setServerBase } from "../src/online/hostConfig";
 import { downloadLevel } from "../src/online/robtop";
 import { projectPath } from "./helpers";
 
@@ -23,7 +23,7 @@ globalThis.fetch = (input, init) => {
 const id = Number(process.argv[2]);
 if (!Number.isInteger(id)) throw new Error("usage: fetch-online-level.ts <levelId>");
 const tunnel = process.env.GD_SERVER;
-setHostConfig({ server: tunnel ? { mode: "hostApi", hostApi: tunnel } : { mode: "direct", hostApi: "" }, hostedBy: "" });
+setServerBase(tunnel ?? "https://www.boomlings.com/database");
 const got = await downloadLevel(id);
 if (!got) throw new Error(`No level ${id}`);
 mkdirSync(projectPath("test/levels"), { recursive: true });

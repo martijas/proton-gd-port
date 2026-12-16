@@ -12,7 +12,6 @@
 //  downloadNewsFeed, onDownloadNewsFeedCompleted, parseNewsFeed,
 //  downloadNewsImage, hasUnreadNews]
 
-import { hostConfig } from "./hostConfig";
 import { audioUrl } from "./robtop";
 
 /** The game's custom content address. [2209 MusicDownloadManager::getCustomContentURL] */
@@ -123,11 +122,9 @@ export async function decodeNewsFile(raw: string): Promise<string> {
   return await new Response(stream).text();
 }
 
-/** Where a file on the content CDN is read from: the tunnel, or nowhere when the copy reaches RobTop directly. */
-export function newsUrl(path: string, mode = hostConfig().server.mode): string | null {
-  // Straight from the CDN the browser refuses to read it (no CORS headers).
-  if (mode === "direct") return null;
-  return audioUrl(`${NEWS_BASE}/news/${path}`, false);
+/** Where a file on the content CDN is read from: the relay (straight from the CDN the browser refuses to read it). */
+export function newsUrl(path: string): string | null {
+  return audioUrl(`${NEWS_BASE}/news/${path}`);
 }
 
 /** Why the feed is not there: it could not be read, or there was nothing newer. [2209 NewsPopup::musicActionFailed 9/11, 10] */
