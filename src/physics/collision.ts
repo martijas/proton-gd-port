@@ -1747,7 +1747,11 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
     collided = true;
     if (g * p.y >= g * newY) {
       collided = false;
-      if (boolH && g * p.y < g * (newY + floatG)) collided = p.isUfo ? g * p.yVel <= 0 : true;
+      // The tolerance reaches toward the slope: below the surface for a
+      // player the right way up, above it for one upside down.
+      // [gdp collidedWithSlopeInternal: upright `y < newY + v24`, flipped
+      //  `y > newY - v24`, gd-ida-decomp.cpp:157485-157500]
+      if (boolH && g * p.y < g * newY + floatG) collided = p.isUfo ? g * p.yVel <= 0 : true;
     }
     // A flying player holding the button up a floor slope (any way in a
     // platformer) is put on it but keeps its velocity: no hitGround, no
