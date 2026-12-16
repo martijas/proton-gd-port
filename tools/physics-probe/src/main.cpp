@@ -189,7 +189,7 @@ void endCase() {
     for (auto const& [steps, count] : R.stepsPerUpdate) spu.push_back(fmt::format("\"{}\":{}", steps, count));
     std::string out = fmt::format(
         "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
-        "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\",\"objects\"],\"rows\":[{}]}}",
+        "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\",\"objects\",\"camera\"],\"rows\":[{}]}}",
         c.name, R.tick, R.deathTick, fmt::join(spu, ","), R.rows
     );
     auto file = fmt::format("{:03}-{}.json", R.index, c.name);
@@ -400,10 +400,17 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         }
         std::vector<std::string> objs;
         for (auto obj : R.tracked) {
-            objs.push_back(obj ? fmt::format("[{:.6f},{:.6f}]", obj->getRealPosition().x, obj->getRealPosition().y) : std::string("null"));
+            // [x, y, group disabled, disabled, disabled2, activated, invisible, hide]:
+            // what decides whether the game still tests the object.
+            objs.push_back(obj ? fmt::format("[{:.6f},{:.6f},{},{},{},{},{},{}]", obj->getRealPosition().x, obj->getRealPosition().y,
+                                             obj->m_isGroupDisabled ? 1 : 0, obj->m_isDisabled ? 1 : 0, obj->m_isDisabled2 ? 1 : 0,
+                                             obj->m_isActivated ? 1 : 0, obj->m_isInvisible ? 1 : 0, obj->m_isHide ? 1 : 0)
+                               : std::string("null"));
         }
         if (!R.rows.empty()) R.rows += ",";
-        R.rows += fmt::format("[{},{:.9f},{},{},[{}]]", R.tick, dt, playerRow(m_player1), p2, fmt::join(objs, ","));
+        // The camera (bottom-left corner and zoom) as a sixth column.
+        R.rows += fmt::format("[{},{:.9f},{},{},[{}],[{:.3f},{:.3f},{:.4f}]]", R.tick, dt, playerRow(m_player1), p2, fmt::join(objs, ","),
+                              m_gameState.m_cameraPosition.x, m_gameState.m_cameraPosition.y, m_gameState.m_cameraZoom);
         if (R.tick >= c.ticks || (R.deathTick >= 0 && !R.playMode)) {
             R.inCase = false;
             queueInMainThread([] { endCase(); });
