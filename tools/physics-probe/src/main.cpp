@@ -9,7 +9,9 @@
 // Output: <save dir>/results/<runId>/<nnn>-<name>.json per case, then done.json.
 // A run whose done.json exists is not played again.
 //
-// Each case is its level opened in the editor and playtested. GJBaseGameLayer::update
+// Each case is its level opened in the editor and playtested, or with
+// "mode": "play" in cases.json, played as a level (PlayLayer) the way a
+// player plays it, with deaths recorded but ignored. GJBaseGameLayer::update
 // gets a fixed 1/240 s, so each frame is one physics step at the port's tick
 // rate; processCommands (one call per physics step) feeds that step's inputs
 // first and records the players after.
@@ -18,6 +20,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
 
 #include <array>
 #include <cmath>
@@ -48,6 +51,8 @@ struct Runner {
     bool loaded = false;
     bool active = false;
     bool quitWhenDone = true;
+    // Played as a level (PlayLayer) instead of playtested in the editor.
+    bool playMode = false;
     std::string runId;
     std::vector<Case> cases;
     size_t index = 0;
@@ -115,6 +120,7 @@ void loadCases() {
     auto& root = json.unwrap();
     R.runId = root["runId"].asString().unwrapOr("run");
     R.quitWhenDone = root["quitWhenDone"].asBool().unwrapOr(true);
+    R.playMode = root["mode"].asString().unwrapOr("editor") == "play";
     if (utils::file::readString(runDir() / "done.json")) {
         log::info("Physics Probe: run {} already done", R.runId);
         return;
@@ -212,7 +218,13 @@ void startCase() {
     R.rows.clear();
     R.tracked.clear();
     R.trackFound = false;
-    CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
+    if (R.playMode) {
+        // A level of the player's own, so nothing about it goes online.
+        level->m_levelType = GJLevelType::Editor;
+        CCDirector::get()->replaceScene(PlayLayer::scene(level, false));
+    } else {
+        CCDirector::get()->replaceScene(LevelEditorLayer::scene(level, false));
+    }
 }
 
 // Between cases the editor is closed by going back to the main menu, and the
@@ -221,6 +233,11 @@ void startCase() {
 // new one was made, cleared the game's pointer to the current editor, and the
 // new one's playtest then read colours through it.
 void leaveEditor() {
+    if (auto play = PlayLayer::get()) {
+        // Out of the level without its pause menu or end screen.
+        play->stopAllActions();
+        play->unscheduleAllSelectors();
+    }
     if (auto editor = LevelEditorLayer::get()) {
         if (editor->m_playbackMode != PlaybackMode::Not) editor->onStopPlaytest();
     }
@@ -228,7 +245,10 @@ void leaveEditor() {
     CCDirector::get()->replaceScene(MenuLayer::scene(false));
 }
 
+// Whether this layer is the one playing the case: the editor's playtest, or
+// in play mode the level itself.
 bool playtesting(GJBaseGameLayer* layer) {
+    if (R.playMode) return typeinfo_cast<PlayLayer*>(layer) != nullptr;
     auto editor = typeinfo_cast<LevelEditorLayer*>(layer);
     return editor && editor->m_playbackMode == PlaybackMode::Playing;
 }
@@ -318,6 +338,10 @@ class $modify(ProbeEditor, LevelEditorLayer) {
 
 class $modify(ProbeGame, GJBaseGameLayer) {
     void update(float dt) {
+        if (R.active && R.playMode && R.awaitingEditor && typeinfo_cast<PlayLayer*>(this)) {
+            R.awaitingEditor = false;
+            R.inCase = true;
+        }
         // The editor stops the playtest itself when it sees a death the
         // flag check missed: that is a death too, and the case ends there
         // instead of waiting for steps that never come.
@@ -380,7 +404,7 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         }
         if (!R.rows.empty()) R.rows += ",";
         R.rows += fmt::format("[{},{:.9f},{},{},[{}]]", R.tick, dt, playerRow(m_player1), p2, fmt::join(objs, ","));
-        if (R.tick >= c.ticks || R.deathTick >= 0) {
+        if (R.tick >= c.ticks || (R.deathTick >= 0 && !R.playMode)) {
             R.inCase = false;
             queueInMainThread([] { endCase(); });
             GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
@@ -394,5 +418,22 @@ class $modify(ProbeGame, GJBaseGameLayer) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         R.stepsThisUpdate++;
         R.tick++;
+    }
+};
+
+class $modify(ProbePlay, PlayLayer) {
+    // In play mode a death is recorded (the first one, at the step it
+    // happened in) and then ignored, so the case runs to its end the way the
+    // port's noclip replay does. The anticheat spike PlayLayer kills at the
+    // start is left alone, as noclip mods do.
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        if (!R.active || !R.inCase || !R.playMode || (object && object == m_anticheatSpike)) {
+            PlayLayer::destroyPlayer(player, object);
+            return;
+        }
+        if (R.deathTick < 0) {
+            R.deathTick = R.tick - 1;
+            log::info("Physics Probe: death at step {} (ignored)", R.deathTick);
+        }
     }
 };

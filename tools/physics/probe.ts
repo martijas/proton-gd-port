@@ -1,7 +1,7 @@
 // Runs a physics suite in the real game through the Physics Probe mod and
 // collects the results into data/physics-gd/<runId>/.
 //
-//   npm run physics:probe -- --suite=smoke [--mod=path/to/proton.physics-probe.geode]
+//   npm run physics:probe -- --suite=smoke [--play] [--mod=path/to/proton.physics-probe.geode]
 //
 // It writes the cases where the mod reads them, backs up the game's save
 // files, installs the mod if given (keeping any older copy as .geode.bak),
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const runId = `${suiteName}-${stamp}`;
+  const runId = `${suiteName}${process.argv.includes("--play") ? "-play" : ""}-${stamp}`;
   let cases;
   if (levelId !== undefined) {
     const { existsSync } = await import("node:fs");
@@ -107,7 +107,10 @@ async function main(): Promise<void> {
   }
 
   mkdirSync(MOD_SAVE, { recursive: true });
-  writeFileSync(join(MOD_SAVE, "cases.json"), JSON.stringify({ runId, quitWhenDone: true, cases }));
+  // --play: played as a level, the way a player plays it, instead of
+  // playtested in the editor. Deaths are recorded and ignored.
+  const mode = process.argv.includes("--play") ? "play" : "editor";
+  writeFileSync(join(MOD_SAVE, "cases.json"), JSON.stringify({ runId, quitWhenDone: true, mode, cases }));
   console.log(`${cases.length} cases written as run ${runId}`);
 
   // GD under Proton now and then hangs while loading, before the main menu.

@@ -154,8 +154,33 @@ export function deaths(): PhysicsCase[] {
   ];
 }
 
+/**
+ * A platformer cube walking up a slope and letting go partway, to check
+ * whether it slides back down: a 45 degree slope (289) and, as the control,
+ * a 22.5 degree one (291), each with a block at the top. Right is held from
+ * step 30 to a different step in each case, then nothing is pressed.
+ * [gdp PlayerObject::performSlideCheck]
+ */
+export function platformerSlopes(): PhysicsCase[] {
+  const out: PhysicsCase[] = [];
+  const slopes = [
+    { name: "45", objs: [object(289, 165, 15), object(1, 195, 15)] },
+    { name: "22", objs: [object(291, 180, 15), object(1, 225, 15)] },
+  ];
+  for (const sl of slopes)
+    for (const release of [90, 120, 150, 180, 240])
+      out.push({
+        name: `plat-slope${sl.name}-release${release}`,
+        level: level({ mode: "cube", speed: 0, platformer: true }, sl.objs),
+        ticks: 600,
+        inputs: press(30, release, 3),
+      });
+  return out;
+}
+
 export const SUITES: Record<string, () => PhysicsCase[]> = {
   deaths,
+  slopes: platformerSlopes,
   smoke,
   modes: modeMatrix,
 };
