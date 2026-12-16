@@ -68,6 +68,10 @@ struct Runner {
     int deathTick = -1;
     // [id, x, y, rotation] of the object that caused the first death in play mode, or null.
     std::string deathObject = "null";
+    // The player check running when the game called destroyPlayer: which one
+    // and the object it was testing, so a death with no object can be traced.
+    std::string checking;
+    std::string deathCheck = "null";
     std::string rows;
     std::vector<std::string> summary;
     // The case's tracked objects, found when its playtest starts (null for
@@ -190,9 +194,9 @@ void endCase() {
     std::vector<std::string> spu;
     for (auto const& [steps, count] : R.stepsPerUpdate) spu.push_back(fmt::format("\"{}\":{}", steps, count));
     std::string out = fmt::format(
-        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deathObject\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
+        "{{\"name\":\"{}\",\"gd\":\"2.2091\",\"ticks\":{},\"deathTick\":{},\"deathObject\":{},\"deathCheck\":{},\"deaths\":true,\"stepsPerUpdate\":{{{}}},"
         "\"columns\":[\"tick\",\"dt\",\"p1\",\"p2\",\"objects\",\"camera\"],\"rows\":[{}]}}",
-        c.name, R.tick, R.deathTick, R.deathObject, fmt::join(spu, ","), R.rows
+        c.name, R.tick, R.deathTick, R.deathObject, R.deathCheck, fmt::join(spu, ","), R.rows
     );
     auto file = fmt::format("{:03}-{}.json", R.index, c.name);
     (void)utils::file::writeString(runDir() / file, out);
@@ -218,6 +222,8 @@ void startCase() {
     R.stepsPerUpdate.clear();
     R.deathTick = -1;
     R.deathObject = "null";
+    R.deathCheck = "null";
+    R.checking.clear();
     R.rows.clear();
     R.tracked.clear();
     R.trackFound = false;
@@ -431,6 +437,43 @@ class $modify(ProbeGame, GJBaseGameLayer) {
     }
 };
 
+// Notes which player check is running, and on which object, so a death the
+// game reports without an object (a player's own collision code kills it)
+// still says where it came from. Only in play mode, only during a case.
+namespace {
+std::string checkLabel(char const* fn, GameObject* object) {
+    if (!object) return fmt::format("[\"{}\",null]", fn);
+    auto pos = object->getRealPosition();
+    return fmt::format("[\"{}\",{},{:.6f},{:.6f},{:.3f}]", fn, object->m_objectID, pos.x, pos.y, object->getRotation());
+}
+struct Checking {
+    std::string saved;
+    Checking(char const* fn, GameObject* object) : saved(R.checking) {
+        if (R.active && R.inCase && R.playMode) R.checking = checkLabel(fn, object);
+    }
+    ~Checking() { R.checking = saved; }
+};
+}
+
+class $modify(ProbePlayer, PlayerObject) {
+    void collidedWithSlopeInternal(float dt, GameObject* object, bool forced) {
+        Checking c("slope", object);
+        PlayerObject::collidedWithSlopeInternal(dt, object, forced);
+    }
+    bool collidedWithObjectInternal(float dt, GameObject* object, cocos2d::CCRect rect, bool skipCheck) {
+        Checking c("object", object);
+        return PlayerObject::collidedWithObjectInternal(dt, object, rect, skipCheck);
+    }
+    bool preSlopeCollision(float dt, GameObject* object) {
+        Checking c("preSlope", object);
+        return PlayerObject::preSlopeCollision(dt, object);
+    }
+    void postCollision(float dt, bool betweenSteps) {
+        Checking c("postCollision", nullptr);
+        PlayerObject::postCollision(dt, betweenSteps);
+    }
+};
+
 class $modify(ProbePlay, PlayLayer) {
     // In play mode a death is recorded (the first one, at the step it
     // happened in) and then ignored, so the case runs to its end the way the
@@ -448,7 +491,8 @@ class $modify(ProbePlay, PlayLayer) {
                 auto pos = object->getRealPosition();
                 R.deathObject = fmt::format("[{},{:.6f},{:.6f},{:.3f}]", object->m_objectID, pos.x, pos.y, object->getRotation());
             }
-            log::info("Physics Probe: death at step {} (ignored), object {}", R.deathTick, R.deathObject);
+            if (!R.checking.empty()) R.deathCheck = R.checking;
+            log::info("Physics Probe: death at step {} (ignored), object {}, during {}", R.deathTick, R.deathObject, R.deathCheck);
         }
     }
 };
