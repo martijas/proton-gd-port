@@ -2783,7 +2783,7 @@ export class SimImpl implements Sim, PlayerWorld {
         // box's corners and the circle's centre. Either way it reads the
         // player's box as it is now, not the one collisionCheckObjects took at
         // the start of the section. [gd-ida-decomp.cpp:419666-419758]
-        const h = p.hitboxSize() * 0.5;
+        const h = p.objectRectHalf();
         if (this.circleFix) return circleHitsCircle(p.x, p.y, h, o.cx[i], o.cy[i], o.hw[i]);
         if (!rectCornersHitCircle(p.x - h, p.y - h, p.x + h, p.y + h, o.cx[i], o.cy[i], o.hw[i])) return false;
         // Turned by a trigger, it is oriented, and without kA39 the two boxes
@@ -2812,7 +2812,7 @@ export class SimImpl implements Sim, PlayerWorld {
    *  :140253-140256]
    */
   private playerBoxMeets(p: Player, cx: number, cy: number, hw: number, hh: number, cosR: number, sinR: number): boolean {
-    const half = p.hitboxSize() * 0.5;
+    const half = p.objectRectHalf();
     if (p.rotation % 90 === 0) return rectHitsObb(p.x - half, p.y - half, p.x + half, p.y + half, cx, cy, hw, hh, cosR, sinR);
     const r = p.rotation * DEG;
     let cos = Math.cos(r);
@@ -2938,6 +2938,8 @@ export class SimImpl implements Sim, PlayerWorld {
   }
 
   private collide(p: Player): void {
+    // The step's move set the player's position, which marks its box stale.
+    p.dirtifyRect();
     p.wasOnSlope = p.onSlope;
     p.onSlope = false;
     // preCollision: whether it was on the ground, and standing on ground that
@@ -3414,7 +3416,7 @@ export class SimImpl implements Sim, PlayerWorld {
       }
       if (reread) {
         reread = false;
-        const half = p.hitboxSize() * 0.5;
+        const half = p.objectRectHalf();
         px0 = p.x - half;
         py0 = p.y - half;
         px1 = p.x + half;
@@ -3459,6 +3461,12 @@ export class SimImpl implements Sim, PlayerWorld {
       }
     }
 
+    // The solids and hazards below go by the size the player has now. (The
+    // game's solid snap works from its kept box too; the port's snap, which
+    // works from the size, would pull a ship that went mini on the floor up
+    // by the difference against the old box.)
+    p.dirtifyRect();
+
     // A spider pad or orb, or a teleport, can have taken the player past what
     // was gathered around it. Look again around where it is now, but still only
     // in the window the pass began with: the game collected its solids and
@@ -3480,7 +3488,7 @@ export class SimImpl implements Sim, PlayerWorld {
       const slot = o.slot[i];
       if (slot >= 0 && (this.objState[slot] & ST_DESTROYED) !== 0) continue;
       if (lookForMoving && this.testForMoving(p, o, i)) lookForMoving = false;
-      const half = p.hitboxSize() * 0.5;
+      const half = p.objectRectHalf();
       if (!rectsTouch(p.x - half, p.y - half, p.x + half, p.y + half, o.x0[i], o.y0[i], o.x1[i], o.y1[i])) continue;
       const r = collideSolid(p, o, i, plat);
       if (r === R_DIE) {
@@ -3499,7 +3507,7 @@ export class SimImpl implements Sim, PlayerWorld {
 
     // D. Hazards, first met first, against the box the solids left. The first
     // one touched kills. [:465008-465057]
-    const half = p.hitboxSize() * 0.5;
+    const half = p.objectRectHalf();
     const hx0 = p.x - half;
     const hy0 = p.y - half;
     const hx1 = p.x + half;

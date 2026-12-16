@@ -1185,6 +1185,38 @@ export class Player implements PlayerState {
   }
 
   /**
+   * Half the side of the box getObjectRect gives the collision pass. The game
+   * keeps it (+708) and works it out again only once the box is marked stale
+   * (+724), which setPosition, setRotation and a few others do; a size or
+   * mode portal changes the scale (+764/+768) without marking it. So a mini
+   * portal taken in a pass leaves the box full size until the player next
+   * moves: a portal beside it is still met with the big box, and a slope's
+   * re-read does not shrink it. Moving the player (a teleport, a landing)
+   * marks it stale, which the position check stands for; collide() marks it
+   * at the start of each pass, after the step's move.
+   * [gdp GameObject::getObjectRect2 :170950-170966; dirtied by
+   *  PlayerObject::setPosition :143979, not by togglePlayerScale
+   *  :150364-150460]
+   */
+  objectRectHalf(): number {
+    if (this.rectHalf < 0 || this.x !== this.rectX || this.y !== this.rectY) {
+      this.rectHalf = this.hitboxSize() * 0.5;
+      this.rectX = this.x;
+      this.rectY = this.y;
+    }
+    return this.rectHalf;
+  }
+
+  /** Marks the kept box stale (GameObject::dirtifyObjectRect). */
+  dirtifyRect(): void {
+    this.rectHalf = -1;
+  }
+
+  private rectHalf = -1;
+  private rectX = 0;
+  private rectY = 0;
+
+  /**
    * Inner solid-death rect side: getObjectRect(0.3, 0.3), which scales the
    * unscaled box and never the vehicle scale — 9 for every mode at both sizes,
    * spider 8.1, wave 3. [gdp GameObject::getObjectRect(float, float),
@@ -1818,55 +1850,19 @@ export class Player implements PlayerState {
   }
 
   /**
-   * Platformer x velocity: a linear ramp to the classic speed over
-   * PLATFORMER_ACCEL_FRAMES frames and a symmetric stop, in Vel units,
-   * towards the direction held. [meas]
-   *
-   * While a force block's push slides out (forceSlide) it is updateMove's own
-   * branch instead: the button held still steers, but only up to the top
-   * speed and never clamped to it, and then the x velocity loses a share of
-   * itself, 0.05 of it per 60th of the step (`dtMove`, update's 0.9 step)
-   * with boost slide or a button held, 0.2 without; under 0.5 the slide is
-   * over, and under 0.01 the player stops. The steering step is the ramp's.
-   * [gdp PlayerObject::updateMove, gd-ida-decomp.cpp:149234-149236 (the
-   *  steer), :149258-149286 (+2372 and the share), :149433-149455 (the ease);
-   *  called with update's a2 × 0.9 :161043]
+   * Platformer x velocity: GD's updateMove, all of it (updateSlideX), with
+   * the step's a2 × 0.9. Held, the x velocity gains half the step (0.1125 a
+   * 240th at speed 1x), one and a half times that against the way it moves,
+   * while under the top speed; let go, it eases by a share of itself that
+   * grows the longer nothing is held. A steep slope's slide, a force block's
+   * push and a run's momentum are the same function's other branches.
+   * (This used to be a measured six-frame linear ramp and stop, about twice
+   * as quick as the game, which GD 2.209 recordings showed wrong.)
+   * [gdp PlayerObject::updateMove, gd-ida-decomp.cpp:149030-149457; called
+   *  with update's a2 × 0.9 :161043]
    */
-  private updatePlatformerX(dt: number, dtMove: number): void {
-    // A steep slope's slide, and what one leaves behind, is updateMove's own
-    // arithmetic from the first line to the last.
-    if (this.slideLeft || this.slideRight || this.slideMoving || this.slideMomentum || this.slopeRun) {
-      this.updateSlideX(dtMove);
-      return;
-    }
-    const max = this.speedMultiplier * this.playerSpeed * PLATFORMER_MAX_SPEED_FACTOR;
-    const dir = this.heldDirection();
-    if (this.forceSlide) {
-      if (dir > 0 ? this.xVel < max : dir < 0 && this.xVel > -max) this.xVel += dir * (max / PLATFORMER_ACCEL_FRAMES) * dt;
-      if (Math.abs(this.xVel) < FORCE_SLIDE_END) {
-        this.forceSlide = false;
-        if (dir !== 0) return;
-      } else {
-        const share = this.world.boostSlide || dir !== 0 ? FORCE_SLIDE_EASE : FORCE_SLIDE_EASE_FREE;
-        this.xVel += -(share * this.xVel) * dtMove;
-        if (Math.abs(this.xVel) < FORCE_SLIDE_STOP) {
-          this.xVel = 0;
-          this.forceSlide = false;
-        }
-        return;
-      }
-    }
-    if (dir !== 0) {
-      const a = (max / PLATFORMER_ACCEL_FRAMES) * dt * this.slideAirControl(dir < 0);
-      this.xVel += dir * a;
-      if (this.xVel > max) this.xVel = max;
-      if (this.xVel < -max) this.xVel = -max;
-    } else {
-      const d = (max / PLATFORMER_DECEL_FRAMES) * dt;
-      if (this.xVel > d) this.xVel -= d;
-      else if (this.xVel < -d) this.xVel += d;
-      else this.xVel = 0;
-    }
+  private updatePlatformerX(_dt: number, dtMove: number): void {
+    this.updateSlideX(dtMove);
   }
 
   /**

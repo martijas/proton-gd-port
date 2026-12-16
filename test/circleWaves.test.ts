@@ -182,13 +182,24 @@ test("an orb the player stays in powers on once; leaving and coming back powers 
   assert.deepEqual(names(run(sim, 4)), ["ringPower"]);
   // A platformer walks into one, back out of it and in again.
   const walk = simOn(emptyLevel([{ id: YELLOW_ORB, x: 90, y: 45 }], makeHeader({ platformer: true })));
+  // Right until well inside it, left until well clear of it, then right
+  // into it again: by position, not by time, so the walking speed doesn't
+  // matter.
   const steps: number[] = [];
-  for (let t = 0; t < 200; t++) {
-    walk.step(t < 40 ? RIGHT : t < 100 ? LEFT : RIGHT);
+  let leg = 0;
+  let turnedAt = -1;
+  for (let t = 0; t < 2000 && leg < 3; t++) {
+    const x = walk.state.x;
+    if (leg === 0 && x > 95) leg = 1;
+    else if (leg === 1 && x < 40) {
+      leg = 2;
+      turnedAt = walk.tick;
+    } else if (leg === 2 && x > 95) leg = 3;
+    walk.step(leg === 1 ? LEFT : RIGHT);
     if (walk.waves.some((w) => w.cause === "ringPower")) steps.push(walk.tick);
   }
   assert.equal(steps.length, 2, `powered on at ${steps.join(", ")}`);
-  assert.ok(steps[0] < 100 && steps[1] > 100, "once on the way in, once on the way back");
+  assert.ok(steps[0] < turnedAt && steps[1] > turnedAt, "once on the way in, once on the way back");
 });
 
 test("a restore powers every ring off, as the game's reset does", () => {

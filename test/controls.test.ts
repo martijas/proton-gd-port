@@ -116,7 +116,7 @@ test("only the direction pressed last comes back with the controls", () => {
     { start: { x: 15, y: STANDING_Y, mode: "cube" } },
   );
   // Walk right into the lock.
-  runPast(sim, RIGHT, 110);
+  for (let guard = 0; guard < 4000 && !controls(sim).controlsOff; guard++) stepN(sim, RIGHT, 1);
   assert.equal(controls(sim).controlsOff, true);
   assert.equal(controls(sim).rightHeld, false, "the lock lets go of right");
   assert.equal(controls(sim).downDir, 3, "which the map keeps");
