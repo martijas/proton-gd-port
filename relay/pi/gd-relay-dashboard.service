@@ -7,10 +7,11 @@ Before=getty@tty1.service
 
 [Service]
 # A console font with the box and block characters the screen draws with,
-# 10x20 so a 1080p monitor shows 192 x 54. "+" runs it with full rights.
-ExecStartPre=-+/usr/bin/setfont -C /dev/tty1 /usr/share/consolefonts/Uni2-TerminusBold20x10.psf.gz
+# 10x20 on a 1280-wide screen or bigger (1080p shows 192 x 54), 8x16 below
+# that (1024x768 shows 128 x 48). "+" runs it with full rights.
+ExecStartPre=-+/bin/sh -c 'w=$$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size); f=Uni2-TerminusBold20x10; [ "$${w:-0}" -lt 1280 ] && f=Uni2-TerminusBold16; /usr/bin/setfont -C /dev/tty1 /usr/share/consolefonts/$$f.psf.gz'
 # Wake the screen if the console left it blanked (powered down).
-ExecStartPre=-+/bin/sh -c 'for f in /sys/class/graphics/fb*/blank; do echo 0 > "$f"; done'
+ExecStartPre=-+/bin/sh -c 'for f in /sys/class/graphics/fb*/blank; do echo 0 > "$$f"; done'
 ExecStart=/usr/bin/node /opt/gd-relay/dashboard.mjs
 Restart=always
 RestartSec=5
