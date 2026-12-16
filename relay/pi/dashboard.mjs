@@ -282,6 +282,16 @@ function draw() {
 
   // Home, draw over the old frame (no flicker), no trailing newline.
   process.stdout.write(ESC + "H" + out.slice(0, H).join("\n"));
+  spin();
+}
+
+// A spinner in the bottom-right corner: shows at a glance that the screen is
+// live, not frozen. Second-to-last column, so the console never wraps.
+const SPINNER = ["|", "/", "-", "\\"];
+function spin() {
+  const W = process.stdout.columns || 120, H = process.stdout.rows || 40;
+  const frame = SPINNER[Math.floor(Date.now() / 250) % SPINNER.length];
+  process.stdout.write(ESC + `${H};${W - 1}H` + c.cyan + frame + c.reset);
 }
 
 // --- commands ----------------------------------------------------------------
@@ -464,5 +474,6 @@ else followJournal();
 checkHealth();
 setInterval(checkHealth, 5000);
 setInterval(draw, 1000);
+setInterval(spin, 250);
 process.stdout.on("resize", () => process.stdout.write(ESC + "2J"));
 draw();
