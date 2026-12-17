@@ -1716,7 +1716,11 @@ export function collideSlope(p: Player, o: ObjectSet, i: number, plat: boolean, 
   if (slopeUpsideDown) {
     let floatP = descending ? 0 : floatG;
     if (p.isFlying && p.holding) floatP = p.wasOnSlope ? SLOPE_FLY_HOLD_TOLERANCE_ON_SLOPE : SLOPE_FLY_HOLD_TOLERANCE;
-    collided = !p.onSlope && !isNewSlope && (!p.isFlying || plat || !descending) && g * p.y > g * (newY - floatP);
+    // As in the other branch, the tolerance reaches toward the slope: for a
+    // player upside down it is added above the surface, not taken off.
+    // [gdp collidedWithSlopeInternal: upright `y > newY - v24`, flipped
+    //  `y < newY + v24`, gd-ida-decomp.cpp:157592-157610]
+    collided = !p.onSlope && !isNewSlope && (!p.isFlying || plat || !descending) && g * p.y > g * newY - floatP;
     if (g * p.y > g * newY) collided = true;
     boolI = (p.isFlying || p.isBall) && !p.holding && descending && p.wasOnSlope && !plat;
     if (collided && !p.isFlying && !p.isBall && !plat && p.stateHitHead <= 0) {
