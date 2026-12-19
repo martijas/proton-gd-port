@@ -59,7 +59,9 @@ function run(sim: Sim, input: PlayerInput = NO_INPUT, max = 4000): Run {
 test("the portal takes the player 300 before it and completes the level a second later", () => {
   const r = run(makeSim(level(), undefined, { start: { x: 15, y: 45 } }));
   assert.ok(r.sim.state.finished && !r.sim.state.dead);
-  assert.ok(r.lockX >= LOCK_X && r.lockX < LOCK_X + 2, `locked at x ${r.lockX}`);
+  // GD ends the level from where the player was when the step that reached
+  // the spawn point began, so the lock falls within a step short of it.
+  assert.ok(r.lockX < LOCK_X && r.lockX >= LOCK_X - 2, `locked at x ${r.lockX}`);
   assert.equal(r.finishTick - r.lockTick, TICKS_PER_SECOND, "one second of flight");
   assert.ok(Math.abs(r.sim.state.x - (END_X + 50)) < 1e-3, `ends 50 past the portal, x ${r.sim.state.x}`);
   assert.ok(Math.abs(r.sim.state.y - (END_Y - 20)) < 1e-3, `and 20 under it, y ${r.sim.state.y}`);
@@ -71,7 +73,7 @@ test("the flight lasts a second at every speed", () => {
   for (const speed of [0, 1, 2, 3, 4] as Speed[]) {
     const r = run(makeSim(level(), undefined, { start: { x: 15, y: 45, speed } }));
     assert.ok(r.sim.state.finished, `speed ${speed} finishes`);
-    assert.ok(r.lockX >= LOCK_X && r.lockX < LOCK_X + 5, `speed ${speed} locked at x ${r.lockX}`);
+    assert.ok(r.lockX < LOCK_X && r.lockX >= LOCK_X - 5, `speed ${speed} locked at x ${r.lockX}`);
     assert.equal(r.finishTick - r.lockTick, TICKS_PER_SECOND, `speed ${speed}`);
   }
 });
@@ -120,7 +122,7 @@ test("a short level's portal stands 300 past a screen's width", () => {
   const short = buildLevel(floor(0, 300));
   const r = run(makeSim(short, undefined, { start: { x: 15, y: 45 } }));
   const endX = (320 * 16) / 9 + 300;
-  assert.ok(r.lockX >= endX - 300 && r.lockX < endX - 298, `locked at x ${r.lockX}`);
+  assert.ok(r.lockX < endX - 300 && r.lockX >= endX - 302, `locked at x ${r.lockX}`);
   assert.ok(Math.abs(r.sim.state.x - (endX + 50)) < 1e-3);
 });
 

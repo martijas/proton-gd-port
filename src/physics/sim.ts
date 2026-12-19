@@ -1866,6 +1866,14 @@ export class SimImpl implements Sim, PlayerWorld {
     const cam = this.triggers.camera;
     const spawnX = Math.fround(this.endX - Math.fround(END_PORTAL_REACH / Math.fround(cam.zoom)));
     if (!(spawnX <= Math.fround(p1.worldX))) return;
+    // The step that reaches the spawn point does not move the players: the
+    // game ends the level from where they were when the step began. On
+    // GRIEF, real GD holds the player at x 55,764.19 (the step before) when
+    // the end starts, not at the 55,765.24 the step would have reached.
+    for (const p of this.p2 ? [p1, this.p2] : [p1]) {
+      p.setX(p.lastX);
+      p.setY(p.lastY);
+    }
     const centreY = this.camera.centre().y;
     const endY = cam.staticY.on ? centreY - cam.offsetY : p1.isShip || centreY > END_PORTAL_Y ? centreY : END_PORTAL_Y;
     this.triggers.stopLevelTime();
