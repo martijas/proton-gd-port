@@ -419,6 +419,18 @@ class $modify(ProbeGame, GJBaseGameLayer) {
                 auto pl = typeinfo_cast<PlayLayer*>(this);
                 log::info("Physics Probe: level length {:.4f}, end x {:.4f}, end portal x {:.4f}", m_levelLength,
                           pl ? pl->m_endXPosition : -1.f, pl && pl->m_endPortal ? pl->m_endPortal->getPositionX() : -1.f);
+                // The point the player has to pass for the end to start, and
+                // the scales that could divide its 300.
+                if (pl && pl->m_endPortal) {
+                    auto spawn = pl->m_endPortal->getSpawnPos();
+                    auto gm = GameManager::get();
+                    auto win = CCDirector::get()->getWinSize();
+                    log::info("Physics Probe: end spawn ({:.4f}, {:.4f}); game layer scale {:.6f} ({:.6f}, {:.6f}); object layer scale {:.6f}; "
+                              "content scale {:.6f}; win size {:.3f} x {:.3f}; camera zoom {:.6f}; gm game layer {}",
+                              spawn.x, spawn.y, getScale(), getScaleX(), getScaleY(), m_objectLayer ? m_objectLayer->getScale() : -1.f,
+                              CCDirector::get()->getContentScaleFactor(), win.width, win.height, m_gameState.m_cameraZoom,
+                              gm->m_gameLayer == this ? "is this" : "other");
+                }
                 for (auto obj : {furthest, farReal}) {
                     if (!obj) continue;
                     auto pos = obj->getPosition();
