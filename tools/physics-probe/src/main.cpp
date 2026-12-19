@@ -410,16 +410,16 @@ class $modify(ProbeGame, GJBaseGameLayer) {
             // Where the game puts the level's end, and the positions the
             // furthest object gives, to match the port's level length.
             if (R.playMode) {
-                GameObject* far = nullptr;
+                GameObject* furthest = nullptr;
                 GameObject* farReal = nullptr;
                 for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
-                    if (!far || obj->m_startPosition.x > far->m_startPosition.x) far = obj;
+                    if (!furthest || obj->m_startPosition.x > furthest->m_startPosition.x) furthest = obj;
                     if (!farReal || obj->getRealPosition().x > farReal->getRealPosition().x) farReal = obj;
                 }
                 auto pl = typeinfo_cast<PlayLayer*>(this);
                 log::info("Physics Probe: level length {:.4f}, end x {:.4f}, end portal x {:.4f}", m_levelLength,
                           pl ? pl->m_endXPosition : -1.f, pl && pl->m_endPortal ? pl->m_endPortal->getPositionX() : -1.f);
-                for (auto obj : {far, farReal}) {
+                for (auto obj : {furthest, farReal}) {
                     if (!obj) continue;
                     auto pos = obj->getPosition();
                     auto real = obj->getRealPosition();
