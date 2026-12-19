@@ -407,6 +407,30 @@ class $modify(ProbeGame, GJBaseGameLayer) {
                 }
                 R.tracked.push_back(found);
             }
+            // Where the game puts the level's end, and the positions the
+            // furthest object gives, to match the port's level length.
+            if (R.playMode) {
+                GameObject* far = nullptr;
+                GameObject* farReal = nullptr;
+                for (auto obj : CCArrayExt<GameObject*>(m_objects)) {
+                    if (!far || obj->m_startPosition.x > far->m_startPosition.x) far = obj;
+                    if (!farReal || obj->getRealPosition().x > farReal->getRealPosition().x) farReal = obj;
+                }
+                auto pl = typeinfo_cast<PlayLayer*>(this);
+                log::info("Physics Probe: level length {:.4f}, end x {:.4f}, end portal x {:.4f}", m_levelLength,
+                          pl ? pl->m_endXPosition : -1.f, pl && pl->m_endPortal ? pl->m_endPortal->getPositionX() : -1.f);
+                for (auto obj : {far, farReal}) {
+                    if (!obj) continue;
+                    auto pos = obj->getPosition();
+                    auto real = obj->getRealPosition();
+                    auto start = obj->getStartPos();
+                    auto unmod = obj->getUnmodifiedPosition();
+                    log::info("Physics Probe: furthest object {} start ({:.4f}, {:.4f}) position ({:.4f}, {:.4f}) real ({:.4f}, {:.4f}) "
+                              "getStartPos ({:.4f}, {:.4f}) unmodified ({:.4f}, {:.4f}) rotation {:.2f}",
+                              obj->m_objectID, obj->m_startPosition.x, obj->m_startPosition.y, pos.x, pos.y, real.x, real.y,
+                              start.x, start.y, unmod.x, unmod.y, obj->getRotation());
+                }
+            }
         }
         std::vector<std::string> objs;
         for (auto obj : R.tracked) {
