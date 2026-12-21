@@ -1,0 +1,1146 @@
+{
+ "framerate": 240,
+ "seed": 1,
+ "inputs": [
+  {
+   "frame": 163,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 354,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 397,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 560,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 597,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 648,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 705,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 757,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 797,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 851,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 907,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 968,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1013,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1029,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1199,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1259,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1272,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1326,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1363,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1398,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1432,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1443,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1478,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1502,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1544,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1584,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1676,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1813,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 1923,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 1974,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2081,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2120,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2181,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2204,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2393,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2458,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2506,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2556,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2595,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2628,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2668,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2669,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2733,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2784,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 2896,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 2937,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3001,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3100,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3238,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3378,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3411,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3583,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3618,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3721,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3782,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3893,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 3917,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3951,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 3999,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4047,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4083,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4108,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4212,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4218,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4246,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4289,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4324,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4426,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4449,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4480,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4592,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4593,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4637,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4669,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 4714,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4768,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 4785,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5009,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 5063,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5139,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5172,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 5251,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5292,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 5542,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5580,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 5743,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 5775,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6050,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6206,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6338,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6373,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6411,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6470,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6545,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6582,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6613,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6658,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6696,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 6751,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6839,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 6963,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7014,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7062,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7070,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7318,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7343,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7469,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7487,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7576,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7635,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7676,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7794,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 7919,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 7967,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8015,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8085,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8134,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8177,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8207,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8241,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8425,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8456,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8504,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8532,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8609,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8636,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8648,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8719,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8770,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 8898,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 8916,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 9060,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 9114,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 9170,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 9589,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 11170,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 16632,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 16964,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 17024,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 17582,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 17636,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 17668,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 17754,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 17789,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 17872,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 17937,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18001,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18039,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18222,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18263,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18291,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18362,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18414,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18449,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18536,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18570,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18673,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18693,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18693,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18733,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18803,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18843,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 18861,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 18970,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 19006,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 19109,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 19150,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 19357,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 19389,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 19662,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 19707,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 19838,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 19958,
+   "button": 1,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 19979,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20016,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20189,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20212,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20401,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20426,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20611,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20627,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20718,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20731,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20791,
+   "button": 3,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20806,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20861,
+   "button": 3,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 20925,
+   "button": 2,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 20960,
+   "button": 2,
+   "player2": false,
+   "down": false
+  },
+  {
+   "frame": 21009,
+   "button": 1,
+   "player2": false,
+   "down": true
+  },
+  {
+   "frame": 21075,
+   "button": 1,
+   "player2": false,
+   "down": false
+  }
+ ]
+}

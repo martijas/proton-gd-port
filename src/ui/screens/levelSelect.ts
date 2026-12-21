@@ -9,7 +9,7 @@
 // blended into the next one's as the pages slide.
 
 import { OFFICIAL_LEVELS } from "../../assets/levels";
-import { DEMO_LEVELS, demoLevel } from "../../game/demoLevel";
+import { demoLevel } from "../../game/demoLevel";
 import type { Game } from "../../game/game";
 import { awardedOrbs, baseOrbs } from "../../game/orbs";
 import { LEVEL_SELECT_COIN, progressOf } from "../../save/unlocks";
@@ -45,10 +45,11 @@ const TITLE_MAX_WIDTH = 250;
 const SETTLE_RATE = 12;
 
 /**
- * Secret coins a level asks for before it opens: Clubstep, 10.
- * [2209 LevelTools::getLevel: +0x454 = 10 for level 14 only]
+ * Secret coins a level asks for before it opens: Clubstep 10, Theory of
+ * Everything 2 20, Deadlocked 30.
+ * [gdp LevelTools::getLevel :120724 (14), :120974 (18), :120986 (20); +182]
  */
-const REQUIRED_COINS: Readonly<Record<number, number>> = { 14: 10 };
+const REQUIRED_COINS: Readonly<Record<number, number>> = { 14: 10, 18: 20, 20: 30 };
 
 export function requiredCoins(id: number): number {
   return REQUIRED_COINS[id] ?? 0;
@@ -139,17 +140,14 @@ type Page = { kind: "level"; id: number; name: string; colour: number } | { kind
 
 /**
  * The game's order: the 22 main levels, the Tower, then Coming Soon last.
- * The Challenge and the online demo levels (demoLevel.ts) sit after the
- * Tower, where they don't move any of the game's pages.
- * [gdp LevelSelectLayer::init :339312-339344]
+ * The Challenge isn't a page: the game opens it from the Vault of Secrets.
+ * [gdp LevelSelectLayer::init :339312-339344; SecretLayer2::onSecretLevel]
  */
 const PAGES: readonly Page[] = (() => {
   const main = OFFICIAL_LEVELS.filter((l) => l.id <= 22);
-  const extras = [...OFFICIAL_LEVELS.filter((l) => l.id > 22 && l.id < 5000), ...DEMO_LEVELS];
   return [
     ...main.map((l, i): Page => ({ kind: "level", id: l.id, name: l.name, colour: i })),
     { kind: "tower", colour: 22 },
-    ...extras.map((l, i): Page => ({ kind: "level", id: l.id, name: l.name, colour: 24 + i })),
     { kind: "soon", colour: 23 },
   ];
 })();

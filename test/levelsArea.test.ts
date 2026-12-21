@@ -31,9 +31,13 @@ class Memory implements KeyValueStore {
   }
 }
 
-test("Clubstep wants 10 secret coins, and nothing else is locked", () => {
-  assert.equal(requiredCoins(14), 10);
-  for (let id = 1; id <= 22; id++) if (id !== 14) assert.equal(requiredCoins(id), 0, `level ${id}`);
+test("Clubstep wants 10 secret coins, Theory of Everything 2 20 and Deadlocked 30; nothing else is locked", () => {
+  const wanted: Record<number, number> = { 14: 10, 18: 20, 20: 30 };
+  for (let id = 1; id <= 22; id++) assert.equal(requiredCoins(id), wanted[id] ?? 0, `level ${id}`);
+  assert.equal(levelLocked(18, 19), true);
+  assert.equal(levelLocked(18, 20), false);
+  assert.equal(levelLocked(20, 29), true);
+  assert.equal(levelLocked(20, 30), false);
   assert.equal(levelLocked(14, 9), true);
   assert.equal(levelLocked(14, 10), false);
   assert.equal(levelLocked(1, 0), false);
