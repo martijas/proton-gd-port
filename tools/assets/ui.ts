@@ -26,7 +26,7 @@
 // shipped.
 
 import { createCanvas, loadImage, type CanvasRenderingContext2D, type Image } from "canvas";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SceneryImage, UiArtFile } from "../../src/assets/miscTypes";
 import { PX_PER_UNIT } from "./config";
@@ -84,8 +84,10 @@ const WANTED: readonly string[] = [
  * Frames GD 2.209 added to sheets the port ships (GJ_GameSheet03 and 04) and
  * the secret rooms' sheets. The port's gameplay atlas predates them, so they
  * ride on this page rather than rebuilding the gameplay sheets. Each is read
- * from the best resolution whose sheet actually lists it: the 2.209 Android
- * art has hd and sd only, so these come in at hd.
+ * from the best resolution whose sheet actually lists it. Build them from a
+ * 2.209 PC install (GD_RESOURCES), which has them at uhd like the rest of the
+ * interface; the 2.209 Android art has hd and sd only, and at hd they look
+ * blurred next to everything else.
  */
 const NEW_IN_2209: readonly { sheet: string; frame: string }[] = [
   // The main menu's News button and the news popup's video badge
@@ -185,7 +187,10 @@ const MENU = {
  * page is 512 square. About two million pixels, so one page this size holds
  * it with room to spare.
  */
-const PAGE = 2048;
+// 4096 across since 2.209's additions come in at uhd too (from the Steam
+// install's sheets; the Android art only has them at hd): the page is cut
+// down to the height it uses.
+const PAGE = 4096;
 const PADDING = 2;
 
 function fileFor(name: string, present: Set<string>): string | null {
@@ -275,10 +280,9 @@ export const uiStep: StepModule = {
       for (const sheet of sheetsFor(ctx.src, cut.sheet, present)) sheets.add(sheet.plist).add(sheet.png);
     }
     out.push(...sheets);
-    for (const font of PACKED_FONTS) {
-      const file = fileFor(font, present);
-      if (file) out.push(join(ctx.src, file));
-    }
+    // A packed font's page is the fonts step's own, so it always matches the
+    // glyph metrics that step wrote to fonts.json.
+    for (const font of PACKED_FONTS) out.push(join(ctx.out, `fonts/${font}.png`));
     for (const image of Object.values(MENU)) {
       if (present.has(`${image.name}-hd.png`)) out.push(join(ctx.src, `${image.name}-hd.png`));
     }
@@ -289,7 +293,7 @@ export const uiStep: StepModule = {
     const present = new Set(listFiles(ctx.src, (n) => n.endsWith(".png") || n.endsWith(".plist")));
     const found: { name: string; file: string }[] = [];
     const absent: string[] = [];
-    for (const name of [...WANTED, ...PACKED_FONTS]) {
+    for (const name of WANTED) {
       const file = fileFor(name, present);
       if (file) found.push({ name, file });
       else absent.push(name);
@@ -304,6 +308,18 @@ export const uiStep: StepModule = {
     const pieces: Piece[] = await Promise.all(
       found.map(async (f) => ({ ...f, pxPerUnit: pxPerUnitOf(f.file), image: await loadImage(join(ctx.src, f.file)) })),
     );
+    // The fonts step's pages, at its own resolution: a source's -uhd page can
+    // be bigger than the one its metrics were taken from.
+    const fontsFile = join(ctx.out, "fonts/fonts.json");
+    const fontPx = existsSync(fontsFile) ? (JSON.parse(readFileSync(fontsFile, "utf8")) as { pxPerUnit: number }).pxPerUnit : PX_PER_UNIT.uhd;
+    for (const font of PACKED_FONTS) {
+      const file = join(ctx.out, `fonts/${font}.png`);
+      if (!existsSync(file)) {
+        absent.push(font);
+        continue;
+      }
+      pieces.push({ name: font, file: `fonts/${font}.png`, pxPerUnit: fontPx, image: await loadImage(file) });
+    }
     const plists = new Map<string, PlistDict>();
     const sheetImages = new Map<string, Promise<Image>>();
     for (const cut of CUT) {
