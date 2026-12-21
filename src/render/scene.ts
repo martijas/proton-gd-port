@@ -35,6 +35,7 @@ import type { GameMode, Level } from "../level/types";
 import { STREAK_OFF, STREAK_ON, STREAK_SOFT_OFF, TICK_RATE, type PlayerState, type Sim, type SimWave } from "../physics/types";
 import { streakHead, streakStyle, TrailRenderer } from "./trail";
 import { MINI_SCALE } from "../physics/constants";
+import { drawnSize } from "../physics/sizeTween";
 import { affine, lerp, lerpAngle } from "../engine/math";
 import { easedValue } from "../triggers/easing";
 import { Camera, artMirroredAt, corridorArt, viewPointOf } from "./camera";
@@ -542,6 +543,8 @@ export class Scene {
     // A platformer's ship is the jetpack, whose page the players then need.
     // [gdp PlayerObject::toggleFlyMode :152828-152841]
     this.player.platformer = sim?.platformer === true;
+    this.playerParticles.platformer = this.player.platformer;
+    this.playerParticles2.platformer = this.player.platformer;
     this.forgetPlayerPages();
     // Forget which pages are bound: a level change rebinds the sheets, and the
     // icon units have to be claimed again after it.
@@ -1437,7 +1440,7 @@ export class Scene {
         if (seen >= 0 && resets > seen && (FLYING_MODES.has(p.mode) || style.ignoresSoftStop)) trail.reset();
         this.streakResetsSeen[i] = resets;
         const on = p.streak === STREAK_ON || (p.streak === STREAK_SOFT_OFF && style.ignoresSoftStop) || this.mods.alwaysTrail;
-        trail.track(streakHead(p, p.mini ? MINI_SCALE : 1), seconds, on && !p.dead && !hidden && !this.mods.noTrail, style);
+        trail.track(streakHead(p, p.mini ? MINI_SCALE : 1, this.player.platformer, drawnSize(p)), seconds, on && !p.dead && !hidden && !this.mods.noTrail, style);
       } else if (!trail.empty) {
         trail.track({ x: 0, y: 0 }, seconds, false, style);
       }

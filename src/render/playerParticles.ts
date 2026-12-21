@@ -1,21 +1,30 @@
-// The effects that follow the player: the dust under it, the puff when it
-// lands, the ship's exhaust and the dash's spray.
+// The effects that follow the player: the dust under it, the puffs when it
+// lands, the vehicles' thruster fire and floor sparks, the dash's spray, the
+// UFO's burst and the swing's sparks.
 //
 // This is what a cube actually leaves behind in the game. It has no ribbon —
 // `trail.ts` draws one for the wave and for a level that switches one on — and
 // what reads as a trail in a clip is `dragEffect`: thirty small additive
-// squares thrown backwards from the cube's feet while it runs.
+// squares thrown up off the floor under the cube while it runs.
 //
-// All four definitions ship already. They are cocos particle plists out of the
+// The definitions ship already. They are cocos particle plists out of the
 // install, built into `particles.json` beside the level-string ones, and they
 // are written in the plist's own field names rather than the level string's, so
 // they are converted here into the one definition the emitter understands.
-// All four name `square.png`, which is on the interface's packed page, so they
+// They all name `square.png`, which is on the interface's packed page, so they
 // cost no texture unit of their own.
+//
+// The player owns eleven systems, made in PlayerObject::init: dragEffect three
+// times (the dust +438, the thruster's idle fire +439 and its hold fire +440),
+// dashEffect +444, burstEffect +442, burstEffect2 +443 (the robot's boost,
+// not drawn here), swingBurstEffect twice (+445, +446), shipDragEffect +441
+// and landEffect twice (+448, +449).
+// [gdp PlayerObject::init :162364-162514]
 
 import type { ParticleFile } from "../assets/miscTypes";
 import type { GameMode } from "../level/types";
 import type { PlayerState } from "../physics/types";
+import { drawnSize } from "../physics/sizeTween";
 import { INSTANCE_FLOATS } from "../engine/gl/spriteBatch";
 import { ParticleEmitter, type BakedQuad, type ParticleDef } from "./particles";
 import type { EffectQuad } from "./effects";
@@ -23,9 +32,11 @@ import type { Rgb } from "./colors";
 import { affine, apply, compose } from "../engine/math";
 import { artLayer } from "./player";
 import { SWING_FLAMES } from "./swingFire";
+import { MINI_SIZE, fireAnchor, vehicleSpriteY } from "./playerAnchors";
 
-/** The four the player itself uses, by their name in `particles.json`. */
+/** The plists the player uses, by their name in `particles.json`. */
 export const PLAYER_EFFECTS = {
+  /** The dust (+438), and twice more recoloured as the thruster fire (+439, +440). */
   drag: "dragEffect",
   land: "landEffect",
   shipDrag: "shipDragEffect",
@@ -55,10 +66,14 @@ const BURST_ANGLE_ROTATED = 240;
 const BURST_ANGLE_ROTATED_FLIPPED = 60;
 const BURST_SPREAD = { x: 5, y: 1 } as const;
 
-/** Whether a UFO click's burst is still emitting. */
+/**
+ * Whether a UFO click's burst is still emitting. A death does not stop it:
+ * stopParticles leaves +442 alone, and the 0.12 s stop still comes.
+ * [gdp PlayerObject::stopParticles :142216-142223; playerDestroyed :149948]
+ */
 function bursting(s: PlayerState): boolean {
   const at = s.burstAt ?? -1;
-  return at >= 0 && !s.dead && s.clock >= at && s.clock - at < BURST_TICKS;
+  return at >= 0 && s.clock >= at && s.clock - at < BURST_TICKS;
 }
 
 /**
@@ -76,50 +91,41 @@ const SPARK_START: [number, number, number, number] = [1, Math.fround(100 / 255)
 const SPARK_END: [number, number, number, number] = [1, 0, 0, 1];
 
 /**
- * Where each effect sits, in units from the player's centre, with the sign
- * already turned over for a flipped player.
- *
- * `updatePlayerArt` puts the drag system at `(0, 2)` in the player's own space
- * every frame and gives the other three no position at all. The constant is
- * two; what it is two *from* is the player node's origin, which this port has
- * never had to know — it positions its own player by the centre.
- *
- * Reading it from the centre puts the dust at the cube's waist and reading the
- * feet as the floor line sprays it through the ground; both were tried against
- * the game and both are visibly wrong. Two above the feet is what is left, and
- * it is what the game shows. The two effects that do not touch the ground stay
- * on the body, because nothing observed says otherwise and a ship's exhaust
- * coming off the floor would be its own kind of wrong.
- * [gdp PlayerObject::updatePlayerArt, gd-ida-decomp.cpp:145484-145491;
- *  the same value once at creation, :162399 and :162416]
+ * The thruster fire's colours: the idle fire (+439) from orange (1,
+ * 0x3EC8C8C9 = 100/255, 0) and the hold fire (+440) from yellow-orange (1,
+ * 0x3F3EBEBF = 190/255, 0), both to red. In the UFO the idle fire is the
+ * player's strengthened colour 2 from start to end; leaving the UFO
+ * (resetPlayerIcon) gives the orange back.
+ * [gdp PlayerObject::init :162439-162464; toggleBirdMode :152954-152965;
+ *  resetPlayerIcon :148124-148136]
  */
-const DRAG_ABOVE_FEET = 2;
-/** Half the player's hitbox, which is square, and what mini multiplies it by. */
-const PLAYER_HALF_SIZE = 15;
-const MINI_SCALE = 0.6;
-
-/** Half the player's size, as it stands. */
-function halfSizeOf(state: PlayerState): number {
-  return PLAYER_HALF_SIZE * (state.mini ? MINI_SCALE : 1);
-}
+const FIRE_IDLE_START: [number, number, number, number] = [1, Math.fround(100 / 255), 0, 1];
+const FIRE_HOLD_START: [number, number, number, number] = [1, Math.fround(190 / 255), 0, 1];
+const FIRE_END: [number, number, number, number] = [1, 0, 0, 1];
 
 /**
- * Which way the player is travelling: +1 forward through the level, -1 back.
- *
- * Not "left", which is what a level with a reverse portal in it would make a
- * liar of. In classic mode the direction is the reversed flag the portals set;
- * in platformer the player steers, so it is the sign of its own velocity, with
- * the flag as the answer for standing still. `mirrored` is deliberately not
- * part of this: a mirror portal turns the *view* over and leaves the player
- * advancing the same way in the world the particles live in.
+ * How long the dust keeps coming after the player leaves the ground: the game
+ * stops it through a 0.06 s CCDelayTime (action tag 3), which landing again
+ * in time cancels. [gdp PlayerObject::update :161124-161145 (0x3D75C28F)]
+ */
+const DRAG_TAIL = 0.06;
+/**
+ * A platformer player this slow (|xVel| at most 2.5) kicks up no dust.
+ * [gdp PlayerObject::update :161121 (+2336, double 277 = +2216)]
+ */
+const PLATFORMER_STILL = 2.5;
+
+/**
+ * Which way the player faces: −1 reversed, +1 otherwise (reverseMod, +1970).
+ * In a platformer the steering sets the same flag (doReversePlayer, mirrored
+ * in physics/player.ts), so this is not the sign of the velocity: a knockback
+ * or a slide after a turn does not move the dust to the other side. A mirror
+ * portal turns the *view* over and is no part of it.
+ * [gdp PlayerObject::reverseMod :143698-143703; setPosition :144092-144097]
  */
 export function facingOf(state: PlayerState): number {
-  if (state.xVel > 0) return 1;
-  if (state.xVel < 0) return -1;
   return state.reversed ? -1 : 1;
 }
-/** How long the landing burst is left running before it is switched off again. */
-const LAND_BURST = 0.25;
 
 type PlistFields = Record<string, number | string | boolean>;
 
@@ -224,49 +230,83 @@ export function defFromPlist(p: PlistFields): ParticleDef {
   };
 }
 
-/** The modes that trail exhaust rather than kick up dust. */
+/** The modes that throw sparks off a floor they touch rather than kick up dust. */
 const EXHAUST_MODES: ReadonlySet<GameMode> = new Set<GameMode>(["ship", "ufo", "swing"]);
+/** The modes whose idle thruster fire runs: the game resets +439 on entering them. */
+const FIRE_MODES: ReadonlySet<GameMode> = new Set<GameMode>(["ship", "ufo", "swing"]);
+
+/** What a slot's emitter was made from: the plist's values, before anything the player does to them. */
+interface Plist {
+  posVarX: number;
+  posVarY: number;
+  speed: number;
+  speedVar: number;
+  startSize: number;
+  startSizeVar: number;
+  endSize: number;
+  angle: number;
+  gravityX: number;
+  gravityY: number;
+}
 
 interface Slot {
+  /** Which of the player's systems it is, for a test to find. */
+  name: string;
   emitter: ParticleEmitter;
   /**
    * Drawn over the player rather than under it. The landing puffs and the
-   * ship's exhaust sit at z 61 among the object layer's children, the dust and
-   * the dash spray at 39, and the player at 59 between them.
-   * [gdp PlayerObject::addAllParticles :141835-141880; which system is which,
-   *  PlayerObject::init :162364-162512]
+   * ship's floor sparks sit at z 61 among the object layer's children, the
+   * rest at 39, and the player at 59 between them.
+   * [gdp PlayerObject::addAllParticles :141835-141880]
    */
   over: boolean;
-  /** The plist's own gravity and emission angle, before the player's are applied. */
-  driftsAt: number;
-  fallsAt: number;
-  aimedAt: number;
-  /** Whether it should be emitting right now, given the player's state and the swing flame that burns. */
-  on(state: PlayerState, landing: boolean, burning: "upper" | "lower" | null): boolean;
-  /** Where it sits relative to the player. */
-  offset(state: PlayerState, flipped: boolean): { x: number; y: number };
-  /**
-   * Its emission angle, set every frame, for a system its owner turns by hand;
-   * one that has it also follows the player while switched off, as its
-   * particles are grouped with it.
-   */
-  aim?(state: PlayerState): number;
-  /** Its owner sets its angle itself: the re-signing with the player's gravity skips it. */
-  own?: boolean;
+  /** The plist's own values (initWithDictionary's saved defaults). */
+  plist: Plist;
+  /** The definition as init left it, to go back to on a reset. */
+  init: ParticleDef;
 }
 
 export class PlayerParticles {
+  /** In addAllParticles's order: at one z a later system draws over an earlier one. */
   private slots: Slot[] = [];
-  private land: Slot | null = null;
   private drag: Slot | null = null;
-  private dash: Slot | null = null;
   private burst: Slot | null = null;
+  private dash: Slot | null = null;
+  private fireIdle: Slot | null = null;
+  private fireHold: Slot | null = null;
+  private shipDrag: Slot | null = null;
+  private lands: Slot[] = [];
+  private sparkLower: Slot | null = null;
+  private sparkUpper: Slot | null = null;
+  /** The level is a platformer: its ship is the jetpack, and a still player kicks up no dust. */
+  platformer = false;
   /** The pair the effects were last tinted with. */
   private tinted: { p1: Rgb; p2: Rgb } | null = null;
   private wasOnGround = false;
+  /**
+   * The last floor met was the player's own (+2073): set by a landing,
+   * cleared by a gravity flip. While it is set the floor sparks follow the
+   * player, in the air too, so the sparks already out ride with the vehicle
+   * after it takes off. The port cannot tell a ceiling landing (which leaves
+   * it clear in the game) from a floor landing, so any landing sets it.
+   * [gdp PlayerObject::hitGround :150165; flipGravity :151152;
+   *  setPosition :144154]
+   */
+  private ownFloor = false;
+  /** Gravity on the last frame, to see a flip. */
   private wasFlipped = false;
-  private wasRotated = false;
-  private landFor = 0;
+  /** What updatePlayerArt last ran for, or null to run it on the next frame. */
+  private artKey: string | null = null;
+  /** The size loadScaledDefaults last ran with (+2016). */
+  private scaledAt = 1;
+  /** The mode on the last frame, for the thruster fire's colour. */
+  private lastMode: GameMode | null = null;
+  /** The vehicle sprite's place in the art layer, which outlasts the vehicle. */
+  private spriteY = 0;
+  /** Seconds the dust keeps coming after the player left the ground. */
+  private dragTail = 0;
+  /** Which landing puff the next landing takes (+1788). */
+  private landNext = 0;
   /** The player was hidden on the last frame, so its particles are already cleared. */
   private isHidden = false;
   /** There was a player on the last frame. */
@@ -277,69 +317,92 @@ export class PlayerParticles {
   data = new Float32Array(1);
   private bytes = new Uint8Array(this.data.buffer);
 
-  /** Builds the four emitters. `quad` is the art all of them are drawn with. */
+  /** Builds the emitters. `quad` is the art all of them are drawn with. */
   load(file: ParticleFile, quad: EffectQuad): void {
-    const make = (name: string, index: number): ParticleEmitter | null => {
-      const effect = file.effects[name];
-      return effect ? new ParticleEmitter(defFromPlist(effect), 0, 0, index) : null;
-    };
-    // The offset turns over with the player, feet included: a child node of a
-    // flipped player is flipped with it. In rotated gameplay the game trades
-    // the two halves, so the floor is a wall and forward is up.
-    // [gdp updatePlayerArt :145483-145491]
-    const at = (from: (state: PlayerState) => number, behind = false) =>
-      (state: PlayerState, flipped: boolean): { x: number; y: number } => {
-        // Behind means behind the way it is going, so a reverse portal moves
-        // the dust to the other side of the player rather than leaving it
-        // streaming out in front.
-        const forward = behind ? -facingOf(state) * halfSizeOf(state) : 0;
-        const up = flipped ? -from(state) : from(state);
-        return state.rotated ? { x: state.x + up, y: state.y + forward } : { x: state.x + forward, y: state.y + up };
+    const make = (name: string, plistName: string, index: number, over: boolean, change?: (def: ParticleDef) => void): Slot | null => {
+      const effect = file.effects[plistName];
+      if (!effect) return null;
+      const def = defFromPlist(effect);
+      const plist: Plist = {
+        posVarX: def.posVarX,
+        posVarY: def.posVarY,
+        speed: def.speed,
+        speedVar: def.speedVar,
+        startSize: def.startSize,
+        startSizeVar: def.startSizeVar,
+        endSize: def.endSize,
+        angle: def.angle,
+        gravityX: def.gravityX,
+        gravityY: def.gravityY,
       };
-    const justBehindAndAboveFeet = at((state) => -(halfSizeOf(state) - DRAG_ABOVE_FEET), true);
-    const feet = at((state) => -halfSizeOf(state));
-    const body = at(() => 0);
-    const behindBody = at(() => 0, true);
-
-    const land = wrap(make(PLAYER_EFFECTS.land, 2), (_s, landing) => landing, feet, true);
-    // A death stops the dust and the exhaust where they are; what is already
-    // out fades on its own. The landing puff and the dash spray are not
-    // among the systems it stops.
-    // [gdp PlayerObject::stopParticles :142216-142223; deactivateParticle
-    //  :140630-140639; called by playerDestroyed :149948]
-    // Nor does the dust run while a mirror portal's flip is mid-tween.
-    // [gdp PlayerObject::update :161116-161123 (levelFlipping at :161119)]
-    const drag = wrap(make(PLAYER_EFFECTS.drag, 1), (s) => !s.dead && grounded(s.mode) && s.onGround && !s.dashing && !s.flipping, justBehindAndAboveFeet, false);
-    // The UFO's burst: under the player (z 39) and where the dust is, as
-    // setPosition copies the dust system's position to it. The game aims it
-    // by hand, so the re-signing below leaves it alone.
-    // [gdp PlayerObject::init :162377-162382; addAllParticles :141843-141846;
-    //  setPosition :144024-144027]
-    const burst = wrap(make(PLAYER_EFFECTS.burst, 7), (s) => bursting(s), justBehindAndAboveFeet, false);
-    if (burst) burst.own = true;
-    const dash = wrap(make(PLAYER_EFFECTS.dash, 4), (s) => s.dashing, body, false);
-    const built: Array<Slot | null> = [
-      drag,
-      // A landing puff is the puff of hitting the ground, so it comes off the
-      // part that hit it.
-      land,
-      // Exhaust comes out of the back of the ship for the same reason. It
-      // runs while m_isOnGround is set, which a flyer keeps from its first
-      // floor on, and stops while it falls faster than 1 (rises, upside
-      // down). [gdp PlayerObject::update, gd-ida-decomp.cpp:161329-161357]
-      wrap(make(PLAYER_EFFECTS.shipDrag, 3), (s) => !s.dead && EXHAUST_MODES.has(s.mode) && s.onGround && (s.flipped ? s.yVel < 1 : s.yVel > -1), behindBody, true),
-      dash,
-      // The swing's two spark systems, under the player with the dust.
-      sparks(file, "lower", 5),
-      sparks(file, "upper", 6),
-      burst,
-    ];
+      change?.(def);
+      const emitter = new ParticleEmitter(def, 0, 0, index);
+      // Every one of them is made stopped. [gdp PlayerObject::init :162368 on]
+      emitter.setEmitting(false);
+      return { name, emitter, over, plist, init: copyDef(def) };
+    };
+    // The dust: relative, which with the object layer as its parent is this
+    // port's free. [gdp init :162364-162369]
+    const drag = make("drag", PLAYER_EFFECTS.drag, 1, false);
+    // The UFO's burst and the dash's spray, relative too. [:162370-162382]
+    const burst = make("burst", PLAYER_EFFECTS.burst, 7, false);
+    const dash = make("dash", PLAYER_EFFECTS.dash, 4, false);
+    // The thruster fire. The idle one (+439) runs at a fifth of the plist's
+    // speed; the hold one (+440) at twice it, with twice the spread of angle
+    // and half as big again. Both spread (0, 2), set again by updatePlayerArt.
+    // [gdp init :162389-162464 (520/524 the speed, 528/532 its variance,
+    //  500/504 the angle's variance, 636/640 and 644/648 the start size and
+    //  its variance, 472 the position variance, 672/688 the colours)]
+    const fireIdle = make("fireIdle", PLAYER_EFFECTS.drag, 8, false, (def) => {
+      def.posVarX = 0;
+      def.posVarY = 2;
+      def.speed *= 0.2;
+      def.speedVar *= 0.2;
+      def.startColor = [...FIRE_IDLE_START];
+      def.endColor = [...FIRE_END];
+    });
+    const fireHold = make("fireHold", PLAYER_EFFECTS.drag, 9, false, (def) => {
+      def.posVarX = 0;
+      def.posVarY = 2;
+      def.speed *= 2;
+      def.speedVar *= 2;
+      def.angleVar *= 2;
+      def.startSize *= 1.5;
+      def.startSizeVar *= 1.5;
+      def.startColor = [...FIRE_HOLD_START];
+      def.endColor = [...FIRE_END];
+    });
+    // The floor sparks under a vehicle and the two landing puffs are grouped:
+    // their particles ride with the system. [gdp init :162492-162514 (776 is
+    // setPositionType, 2 grouped)]
+    const shipDrag = make("shipDrag", PLAYER_EFFECTS.shipDrag, 3, true, (def) => {
+      def.positionType = 2;
+    });
+    const land0 = make("land0", PLAYER_EFFECTS.land, 2, true, (def) => {
+      def.positionType = 2;
+    });
+    const land1 = make("land1", PLAYER_EFFECTS.land, 10, true, (def) => {
+      def.positionType = 2;
+    });
+    const sparkLower = sparks(file, "lower", 5);
+    const sparkUpper = sparks(file, "upper", 6);
+    // addAllParticles: 438, 442, 444, (443), 439, 440 at z 39; 441, 448, 449
+    // at z 61; 445, 446 at z 39. [gdp :141835-141880]
+    const built: Array<Slot | null> = [drag, burst, dash, fireIdle, fireHold, shipDrag, land0, land1, sparkLower, sparkUpper];
     this.slots = built.filter((s): s is Slot => s !== null);
-    this.land = land;
     this.drag = drag;
-    this.dash = dash;
     this.burst = burst;
+    this.dash = dash;
+    this.fireIdle = fireIdle;
+    this.fireHold = fireHold;
+    this.shipDrag = shipDrag;
+    this.lands = [land0, land1].filter((s): s is Slot => s !== null);
+    this.sparkLower = sparkLower;
+    this.sparkUpper = sparkUpper;
     this.tinted = null;
+    this.artKey = null;
+    this.scaledAt = 1;
+    this.lastMode = null;
     this.quad = { u0: quad.u0, v0: quad.v0, du: quad.du, dv: quad.dv, sheet: quad.unit, rotated: 0 };
     const cap = this.slots.reduce((n, s) => n + s.emitter.capacity, 0);
     this.data = new Float32Array(Math.max(1, cap) * INSTANCE_FLOATS);
@@ -352,10 +415,15 @@ export class PlayerParticles {
 
   /**
    * Tints the effects with the player's strengthened colours, as the game
-   * does whenever they change: the dust and the landing puff start in colour
-   * 1, and the dash spray runs from colour 2 to colour 2 at half alpha
-   * (colour 1 with option 0062, which the port does not offer). The UFO's
-   * burst starts and ends in colour 1. The exhaust keeps the plist's own.
+   * does whenever they change: the dust and the landing puffs start in
+   * colour 1, the dash spray runs from colour 2 to colour 2 at half alpha
+   * (colour 1 with option 0062, which the port does not offer), and the
+   * UFO's burst starts and ends in colour 1. The floor sparks and the fire
+   * keep their own (the idle fire takes colour 2 in the UFO: see update).
+   *
+   * The colours go to the emitter itself (setColours): it reads its own copy
+   * of the definition's colours, made when it was built, so writing the
+   * definition alone left every one of these white.
    * [gdp PlayerObject::updateGlowColor :146162-146212 (the burst, +442, at
    *  :146197-146198)]
    */
@@ -364,14 +432,29 @@ export class PlayerParticles {
     if (was && sameRgb(was.p1, p1) && sameRgb(was.p2, p2)) return;
     this.tinted = { p1: { ...p1 }, p2: { ...p2 } };
     const start = (c: Rgb, alpha: number): [number, number, number, number] => [c.r / 255, c.g / 255, c.b / 255, alpha];
-    for (const slot of [this.drag, this.land]) if (slot) slot.emitter.def.startColor = start(p1, 1);
-    if (this.burst) {
-      this.burst.emitter.def.startColor = start(p1, 1);
-      this.burst.emitter.def.endColor = start(p1, 1);
-    }
-    if (this.dash) {
-      this.dash.emitter.def.startColor = start(p2, 1);
-      this.dash.emitter.def.endColor = start(p2, 0.5);
+    const set = (slot: Slot | null, from: [number, number, number, number], to: number[]): void => {
+      if (!slot) return;
+      slot.emitter.def.startColor = from;
+      slot.emitter.def.endColor = [to[0], to[1], to[2], to[3]];
+      slot.emitter.setColours(from, to);
+    };
+    for (const slot of [this.drag, ...this.lands]) if (slot) set(slot, start(p1, 1), slot.emitter.def.endColor);
+    set(this.burst, start(p1, 1), start(p1, 1));
+    set(this.dash, start(p2, 1), start(p2, 0.5));
+    // The UFO's fire takes the new colour 2 at once.
+    if (this.lastMode !== null) this.fireColour(this.lastMode);
+  }
+
+  /** The idle fire's colours for `mode`: colour 2 in the UFO, orange to red otherwise. */
+  private fireColour(mode: GameMode): void {
+    const slot = this.fireIdle;
+    if (!slot) return;
+    if (mode === "ufo" && this.tinted) {
+      const c = this.tinted.p2;
+      const both: [number, number, number, number] = [c.r / 255, c.g / 255, c.b / 255, 1];
+      slot.emitter.setColours(both, both);
+    } else {
+      slot.emitter.setColours(FIRE_IDLE_START, FIRE_END);
     }
   }
 
@@ -382,8 +465,11 @@ export class PlayerParticles {
    * [gdp PlayerObject::resetAllParticles :142181-142198]
    */
   clear(): void {
-    for (const slot of this.slots) slot.emitter.reset();
-    this.landFor = 0;
+    for (const slot of this.slots) {
+      slot.emitter.reset();
+      slot.emitter.setEmitting(false);
+    }
+    this.dragTail = 0;
     this.count = 0;
     this.under = 0;
   }
@@ -399,6 +485,7 @@ export class PlayerParticles {
     if (!this.isHidden) this.clear();
     this.isHidden = true;
     this.wasOnGround = state.onGround;
+    this.wasFlipped = state.flipped;
     this.count = 0;
     this.under = 0;
     return 0;
@@ -422,24 +509,105 @@ export class PlayerParticles {
   }
 
   reset(): void {
-    for (const slot of this.slots) slot.emitter.reset();
+    for (const slot of this.slots) {
+      Object.assign(slot.emitter.def, copyDef(slot.init));
+      slot.emitter.reset();
+      slot.emitter.setEmitting(false);
+      slot.emitter.rescale(1);
+      slot.emitter.aim(slot.init.angle);
+    }
+    if (this.tinted) {
+      const t = this.tinted;
+      this.tinted = null;
+      this.tint(t.p1, t.p2);
+    }
     this.isHidden = false;
     this.wasOnGround = false;
+    this.ownFloor = false;
     this.wasFlipped = false;
-    this.landFor = 0;
+    this.artKey = null;
+    this.scaledAt = 1;
+    this.lastMode = null;
+    this.spriteY = 0;
+    this.dragTail = 0;
+    this.landNext = 0;
     this.count = 0;
     this.under = 0;
-    this.wasRotated = false;
-    for (const slot of this.slots) {
-      slot.emitter.def.gravityX = slot.driftsAt;
-      slot.emitter.def.gravityY = slot.fallsAt;
-      slot.emitter.def.angle = slot.aimedAt;
-    }
   }
 
   /** The UFO burst's emitter, for a test to look at. */
   get burstEmitter(): ParticleEmitter | null {
     return this.burst ? this.burst.emitter : null;
+  }
+
+  /**
+   * togglePlayerScale's loadScaledDefaults, on every system: each one's
+   * sizes, spread and speed become the plist's own times the new size. That
+   * is the plist's, not what init or updatePlayerArt made of them, so the
+   * fire loses its init speeds and sizes (the hold fire keeps its doubled
+   * angle spread, which loadScaledDefaults does not touch), and every spread
+   * is the plist's times the size until updatePlayerArt runs again. A player
+   * that has never changed size never gets here.
+   * [gdp togglePlayerScale :150393-150417 (no change, no call), :150440-150454;
+   *  CCParticleSystem::loadScaledDefaults :846625-846642]
+   */
+  private loadScaledDefaults(size: number): void {
+    for (const slot of this.slots) {
+      const def = slot.emitter.def;
+      const p = slot.plist;
+      def.startSize = p.startSize;
+      def.startSizeVar = p.startSizeVar;
+      def.endSize = p.endSize;
+      def.posVarX = p.posVarX;
+      def.posVarY = p.posVarY;
+      if (def.emitterMode === 0) {
+        def.speed = p.speed;
+        def.speedVar = p.speedVar;
+      }
+      // The emitter multiplies all of these by its scale as it adds a particle.
+      slot.emitter.rescale(size);
+    }
+  }
+
+  /**
+   * updatePlayerArt's aims and spreads, run when the mode, gravity, reverse
+   * or rotation changes. The dust and the fire are thrown at 90 (−90 upside
+   * down), or 0 (180 upside down) in rotated gameplay, and fall at 300
+   * toward the player's floor, the halves traded when rotated. The fire
+   * spreads (0, 2), the burst (5, 1), and the dust (5, 1) — a flat strip
+   * along the floor — or (15, 0) under the robot and the spider; each pair
+   * traded when rotated. A spread set here is the value itself, not times
+   * the size. The angles go through aim(): the emitter reads its angle once
+   * when it is built.
+   * [gdp PlayerObject::updatePlayerArt :145447-145532 (496 setAngle, 516
+   *  setGravity, 472 setPosVar); called from modeDidChange :145571,
+   *  doReversePlayer :148336, flipGravity :151179, rotateGameplay :152491]
+   */
+  private playerArt(state: PlayerState, flipped: boolean): void {
+    const flip = flipped ? -1 : 1;
+    const rotated = state.rotated;
+    const angle = rotated ? (flipped ? 180 : 0) : 90 * flip;
+    const fall = -300 * flip;
+    const raw = (slot: Slot, x: number, y: number): void => {
+      const size = this.scaledAt;
+      slot.emitter.def.posVarX = (rotated ? y : x) / size;
+      slot.emitter.def.posVarY = (rotated ? x : y) / size;
+    };
+    for (const slot of [this.drag, this.fireIdle, this.fireHold]) {
+      if (!slot) continue;
+      setAngle(slot, angle);
+      slot.emitter.def.gravityX = rotated ? fall : 0;
+      slot.emitter.def.gravityY = rotated ? 0 : fall;
+    }
+    for (const slot of [this.fireIdle, this.fireHold]) if (slot) raw(slot, 0, 2);
+    if (this.burst) {
+      setAngle(this.burst, rotated ? (flipped ? BURST_ANGLE_ROTATED_FLIPPED : BURST_ANGLE_ROTATED) : BURST_ANGLE * flip);
+      raw(this.burst, BURST_SPREAD.x, BURST_SPREAD.y);
+    }
+    if (this.drag) {
+      const wide = state.mode === "robot" || state.mode === "spider";
+      raw(this.drag, wide ? 15 : 5, wide ? 0 : 1);
+    }
   }
 
   /**
@@ -457,69 +625,155 @@ export class PlayerParticles {
     const quad = this.quad;
     if (!quad) return 0;
     this.isHidden = false;
+    const platformer = this.platformer;
+    const mode = state.mode;
+    const size = state.mini ? MINI_SIZE : 1;
+    const node = drawnSize(state);
+    const rev = facingOf(state);
+    const flip = flipped ? -1 : 1;
+    const flipping = state.flipping === true;
 
-    // The landing puff is a burst: its plist gives it two hundredths of a
-    // second of duration, so it is restarted on the tick the player touches
-    // down and left to finish.
-    // A landing while a mirror portal's flip is mid-tween throws none.
-    // [gdp PlayerObject::hitGround :150096]
-    if (!this.wasOnGround && state.onGround && !state.flipping) {
-      if (this.land) this.land.emitter.reset();
-      this.landFor = LAND_BURST;
+    // A size portal, then whatever updatePlayerArt runs for.
+    if (size !== this.scaledAt) {
+      this.scaledAt = size;
+      this.loadScaledDefaults(size);
+    }
+    const key = `${mode}|${flipped}|${state.reversed}|${state.rotated}|${platformer}`;
+    if (key !== this.artKey) {
+      this.artKey = key;
+      this.playerArt(state, flipped);
+    }
+    if (mode !== this.lastMode) {
+      this.lastMode = mode;
+      this.fireColour(mode);
+    }
+    this.spriteY = vehicleSpriteY(mode, platformer) ?? this.spriteY;
+    // A grounded offset, its halves traded in rotated gameplay, where the
+    // floor is a wall and forward is up.
+    const offset = (dx: number, dy: number): { x: number; y: number } =>
+      state.rotated ? { x: state.x + dy, y: state.y + dx } : { x: state.x + dx, y: state.y + dy };
+
+    // The dust (+438). It runs on the ground in the modes that do not fly,
+    // while no mirror flip runs and, in a platformer, while the player moves
+    // faster than 2.5; off the ground it keeps coming for 0.06 s. A flying
+    // mode stops it at once (each toggle calls deactivateParticle), and so
+    // does a death (stopParticles). Dashing is not part of it.
+    // [gdp PlayerObject::update :161114-161145; toggleSwingMode :152611,
+    //  toggleFlyMode :152868, toggleBirdMode :152968, toggleDartMode :153056;
+    //  stopParticles :142216-142223]
+    let dragOn = false;
+    if (this.drag) {
+      const runs = state.onGround && !flipping && !(platformer && Math.abs(state.xVel) <= PLATFORMER_STILL);
+      if (state.dead || EXHAUST_MODES.has(mode) || mode === "wave") this.dragTail = 0;
+      else if (runs) this.dragTail = DRAG_TAIL;
+      dragOn = this.dragTail > 0;
+      if (!runs) this.dragTail = Math.max(0, this.dragTail - dt);
+      // It is moved only while on the ground, so the tail comes off the last
+      // floor it stood on: 10 behind the centre and 13 under it (15 under the
+      // robot), times the size, turned over with gravity. Not turned with the
+      // player's spin. (On a slope the game turns the point with the slope,
+      // from fields this port does not have; the flat point stands in.)
+      // [gdp PlayerObject::setPosition :144081-144097 (v127 (0, -2) for the
+      //  robot), :144139-144151 (+2044); the slope's :144108-144138]
+      if (state.onGround) {
+        const swingFlip = mode === "swing" ? 1 : flip;
+        const where = offset(-10 * size * rev, -(mode === "robot" ? 15 : 13) * size * swingFlip);
+        this.drag.emitter.x = where.x;
+        this.drag.emitter.y = where.y;
+      }
+    }
+
+    // +439's point, which the fire, the burst and the dash all sit at.
+    const anchor = fireAnchor(state, size, node, platformer, this.spriteY);
+    for (const slot of [this.fireIdle, this.fireHold, this.burst, this.dash]) {
+      if (!slot) continue;
+      slot.emitter.x = anchor.x;
+      slot.emitter.y = anchor.y;
+    }
+    // The idle fire runs in the ship, the UFO and the swing until the mode is
+    // left or the player dies; the hold fire while a ship holds, and no
+    // mirror flip runs. [gdp toggleFlyMode :152863, toggleBirdMode :152967,
+    //  toggleSwingMode :152606; resetPlayerIcon :148113-148121;
+    //  stopParticles :142219; update :161314-161328]
+    const fireIdleOn = !state.dead && FIRE_MODES.has(mode);
+    const fireHoldOn = !state.dead && mode === "ship" && state.holding && !flipping;
+
+    // The floor sparks under a vehicle (+441), grouped. While its last floor
+    // was its own, it sits 1 ahead of the centre (times the size) at the
+    // bottom of the hitbox, 15 under it, the halves traded in rotated
+    // gameplay; aimed at 110, or 290 upside down; falling (-350, -300) with
+    // gravity's sign; and turned a quarter as a whole in rotated gameplay,
+    // mirrored by the reverse. It throws while on the ground, not in the wave,
+    // unless falling faster than 1 away from its floor.
+    // [gdp PlayerObject::setPosition :144154-144186 (+2073: 0x43910000 = 290,
+    //  0x42DC0000 = 110, 0x42B40000 = 90); doReversePlayer :148330-148337;
+    //  update :161329-161357]
+    let shipDragOn = false;
+    if (this.shipDrag) {
+      const e = this.shipDrag.emitter;
+      if (flipped !== this.wasFlipped) this.ownFloor = false;
+      if (state.onGround && !this.wasOnGround) this.ownFloor = true;
+      if (this.ownFloor) {
+        const where = offset(size * rev, -15 * size * flip);
+        e.follow(where.x, where.y, state.rotated ? 90 : 0, rev * (state.rotated ? -1 : 1), 1, false);
+        setAngle(this.shipDrag, flipped ? 290 : 110);
+        e.def.gravityX = -350;
+        e.def.gravityY = -300 * flip;
+      }
+      shipDragOn = !state.dead && EXHAUST_MODES.has(mode) && state.onGround && (flipped ? state.yVel < 1 : state.yVel > -1);
+    }
+
+    // A landing throws a puff from one of two grouped systems, taking turns,
+    // and only from one that is all but empty. It is placed once, at the
+    // bottom of the hitbox, aimed and falling with gravity's sign, turned a
+    // quarter in rotated gameplay, and left there. None while a mirror
+    // portal's flip runs. (A slope's turn needs its angle, which the port's
+    // player state does not carry.)
+    // [gdp PlayerObject::hitGround :150096-150141]
+    if (!this.wasOnGround && state.onGround && !flipping && this.lands.length > 0) {
+      const slot = this.lands[this.landNext % this.lands.length];
+      this.landNext ^= 1;
+      if (slot.emitter.count <= 2) {
+        setAngle(slot, slot.plist.angle * flip);
+        slot.emitter.def.gravityX = slot.plist.gravityX;
+        slot.emitter.def.gravityY = slot.plist.gravityY * flip;
+        const where = offset(0, -15 * size * flip);
+        slot.emitter.follow(where.x, where.y, state.rotated ? 90 : 0, 1, 1, false);
+        slot.emitter.restart();
+      }
     }
     this.wasOnGround = state.onGround;
-    if (this.landFor > 0) this.landFor -= dt;
+    this.wasFlipped = flipped;
 
-    // The game re-signs these effects with the player's own gravity every
-    // frame. Both halves turn over together: upside down the dust is thrown
-    // away from the ceiling the player is standing on and falls back toward
-    // it, which is the same picture as upright.
-    // In rotated gameplay both turn a quarter clockwise with the floor: the
-    // gravity's halves are traded and the angle is 0, or 180 upside down.
-    // [gdp updatePlayerArt, gd-ida-decomp.cpp:145477-145482 — CCPoint(0, -300 *
-    //  flipMod) for the gravity, traded when rotated, and :145447-145473 for
-    //  the angle]
-    if (flipped !== this.wasFlipped || state.rotated !== this.wasRotated) {
-      this.wasFlipped = flipped;
-      this.wasRotated = state.rotated;
-      for (const slot of this.slots) {
-        if (slot.aim || slot.own) continue;
-        const fall = flipped ? -slot.fallsAt : slot.fallsAt;
-        const aim = flipped ? -slot.aimedAt : slot.aimedAt;
-        slot.emitter.def.gravityX = state.rotated ? fall : slot.driftsAt;
-        slot.emitter.def.gravityY = state.rotated ? 0 : fall;
-        slot.emitter.def.angle = state.rotated ? aim - 90 : aim;
-      }
+    // The swing's sparks follow their flames, emitting or not.
+    for (const [slot, side] of [[this.sparkLower, "lower"], [this.sparkUpper, "upper"]] as const) {
+      if (!slot) continue;
+      const scale = state.mini ? MINI_SIZE : 1;
+      const body = compose(affine(state.x, state.y, state.rotation, 1, 1), artLayer("swing", state.rotated, scale, scale));
+      const flame = SWING_FLAMES[side];
+      const at = apply(body, flame.x, flame.y);
+      slot.emitter.x = at.x;
+      slot.emitter.y = at.y;
+      setAngle(slot, side === "lower" ? 45 - state.rotation - 180 : -state.rotation - 45 - 180);
     }
 
-    // The burst's aim and spread, set every frame.
-    // [gdp PlayerObject::updatePlayerArt :145492-145517]
-    if (this.burst) {
-      const def = this.burst.emitter.def;
-      def.angle = state.rotated ? (flipped ? BURST_ANGLE_ROTATED_FLIPPED : BURST_ANGLE_ROTATED) : flipped ? -BURST_ANGLE : BURST_ANGLE;
-      def.posVarX = state.rotated ? BURST_SPREAD.y : BURST_SPREAD.x;
-      def.posVarY = state.rotated ? BURST_SPREAD.x : BURST_SPREAD.y;
-    }
-
+    const emitting = new Map<Slot | null, boolean>([
+      [this.drag, dragOn],
+      [this.burst, bursting(state)],
+      [this.dash, state.dashing],
+      [this.fireIdle, fireIdleOn],
+      [this.fireHold, fireHoldOn],
+      [this.shipDrag, shipDragOn],
+      [this.sparkLower, mode === "swing" && !state.dead && burning === "lower"],
+      [this.sparkUpper, mode === "swing" && !state.dead && burning === "upper"],
+    ]);
     let budget = this.data.length / INSTANCE_FLOATS;
     for (const slot of this.slots) {
-      const on = slot.on(state, this.landFor > 0, burning);
+      const land = this.lands.includes(slot);
+      // A landing puff runs out on its own (a 0.02 s duration).
+      const on = land ? slot.emitter.running : emitting.get(slot) === true;
+      if (!land) slot.emitter.setEmitting(on);
       if (!on && slot.emitter.count === 0) continue;
-      if (slot.aim) {
-        // Moved and turned every frame, emitting or not: its particles are
-        // grouped with it. [PlayerObject::setPosition :144059-144080;
-        //  update :161264-161280]
-        const where = slot.offset(state, flipped);
-        slot.emitter.x = where.x;
-        slot.emitter.y = where.y;
-        slot.emitter.aim(slot.aim(state));
-      } else if (on) {
-        // Only a running emitter follows the player. Particles keep the
-        // position they were born at, so the ones already out stay put.
-        const where = slot.offset(state, flipped);
-        slot.emitter.x = where.x;
-        slot.emitter.y = where.y;
-      }
       budget = slot.emitter.step(dt, budget, on);
     }
     let at = 0;
@@ -544,13 +798,24 @@ export class PlayerParticles {
   }
 }
 
-function sameRgb(a: Rgb, b: Rgb): boolean {
-  return a.r === b.r && a.g === b.g && a.b === b.b;
+/** Sets a system's emission angle as setAngle does: the emitter reads its own, so both are set. */
+function setAngle(slot: Slot, angle: number): void {
+  slot.emitter.def.angle = angle;
+  slot.emitter.aim(angle);
 }
 
-/** True for the modes that run along a surface rather than fly. */
-function grounded(mode: GameMode): boolean {
-  return mode === "cube" || mode === "ball" || mode === "robot" || mode === "spider";
+function copyDef(def: ParticleDef): ParticleDef {
+  return {
+    ...def,
+    startColor: [...def.startColor],
+    startColorVar: [...def.startColorVar],
+    endColor: [...def.endColor],
+    endColorVar: [...def.endColorVar],
+  };
+}
+
+function sameRgb(a: Rgb, b: Rgb): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b;
 }
 
 /**
@@ -573,31 +838,22 @@ function sparks(file: ParticleFile, side: "upper" | "lower", index: number): Slo
   const effect = file.effects[PLAYER_EFFECTS.swingBurst];
   if (!effect) return null;
   const def = defFromPlist(effect);
+  const plist: Plist = {
+    posVarX: def.posVarX,
+    posVarY: def.posVarY,
+    speed: def.speed,
+    speedVar: def.speedVar,
+    startSize: def.startSize,
+    startSizeVar: def.startSizeVar,
+    endSize: def.endSize,
+    angle: def.angle,
+    gravityX: def.gravityX,
+    gravityY: def.gravityY,
+  };
   def.positionType = 2;
   def.startColor = [...SPARK_START];
   def.endColor = [...SPARK_END];
   const emitter = new ParticleEmitter(def, 0, 0, index);
-  const flame = SWING_FLAMES[side];
-  const slot = wrap(
-    emitter,
-    (s, _landing, burning) => s.mode === "swing" && !s.dead && burning === side,
-    (s) => {
-      const scale = s.mini ? MINI_SCALE : 1;
-      const body = compose(affine(s.x, s.y, s.rotation, 1, 1), artLayer("swing", s.rotated, scale, scale));
-      return apply(body, flame.x, flame.y);
-    },
-    false,
-  );
-  if (!slot) return null;
-  slot.aim = (s) => (side === "lower" ? 45 - s.rotation - 180 : -s.rotation - 45 - 180);
-  return slot;
-}
-
-function wrap(
-  emitter: ParticleEmitter | null,
-  on: Slot["on"],
-  offset: Slot["offset"],
-  over: boolean,
-): Slot | null {
-  return emitter ? { emitter, over, driftsAt: emitter.def.gravityX, fallsAt: emitter.def.gravityY, aimedAt: emitter.def.angle, on, offset } : null;
+  emitter.setEmitting(false);
+  return { name: side === "lower" ? "sparkLower" : "sparkUpper", emitter, over: false, plist, init: copyDef(def) };
 }

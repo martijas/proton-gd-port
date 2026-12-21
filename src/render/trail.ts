@@ -19,6 +19,9 @@
 import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS } from "../engine/gl/spriteBatch";
 import type { Rgb } from "./colors";
 import type { EffectQuad } from "./effects";
+import type { GameMode } from "../level/types";
+import { apply } from "../engine/math";
+import { ART_MIRROR_X, artBody, fireAnchor, vehicleSpriteY } from "./playerAnchors";
 
 /** The most points kept; the minimum segment and the fade keep it far below this. */
 const MAX_POINTS = 256;
@@ -90,16 +93,43 @@ export function streakStyle(id: number): StreakStyle {
 }
 
 /**
- * Where the streak is laid from: two units behind the player at full size,
- * four ahead of it in the ship, and on it in the UFO and the swing, along
- * the direction of travel (up the screen in rotated gameplay).
- * [gdp PlayerObject::setPosition :144187-144278]
+ * Where the streak is laid from.
+ *
+ * The cube, ball, robot, spider and wave lay it two units (times the size)
+ * behind the player along the direction of travel (up the screen in rotated
+ * gameplay). The vehicles hang it off a point in the art layer instead, so it
+ * turns with the player's tilt, turns over with gravity and sits down at the
+ * vehicle, not on the centre line:
+ * - the ship at its thruster, +439's point (-12s, -4) off the ship sprite at
+ *   (0, -5), and then 4 further along in the world;
+ * - the jetpack at (-10s, -12s);
+ * - the UFO at its sprite, (0, -7);
+ * - the swing at +439's point, (-10s, 0).
+ * `scale` is the player's size (+2016), which the game puts into those points
+ * by hand; `node` is the size the player node is drawn at, which follows a
+ * size portal's bounce. The ship's 4 along is turned with the art's mirror
+ * (playerAnchors.ts), so it stays at the back of the ship as drawn.
+ * [gdp PlayerObject::setPosition :144187-144201 (jetpack), :144203-144215
+ *  (ship: +439's position + (4·reverseMod, 0), halves traded when rotated),
+ *  :144236-144255 (UFO), :144257-144262 (swing), :144263-144278 (the rest);
+ *  +439's point :143983-144012]
  */
 export function streakHead(
-  p: { x: number; y: number; mode: string; reversed: boolean; rotated: boolean },
+  p: { x: number; y: number; mode: GameMode; reversed: boolean; rotated: boolean; rotation?: number; flipped?: boolean },
   scale: number,
+  platformer = false,
+  node = scale,
 ): { x: number; y: number } {
-  const along = p.mode === "ship" ? 4 : p.mode === "ufo" || p.mode === "swing" ? 0 : -2 * scale;
+  const posed = { x: p.x, y: p.y, mode: p.mode, rotated: p.rotated, rotation: p.rotation ?? 0, flipped: p.flipped ?? false };
+  if (p.mode === "ship") {
+    if (platformer) return apply(artBody(posed, node), -10 * scale, -12 * scale);
+    const at = fireAnchor(posed, scale, node, false, vehicleSpriteY("ship", false) ?? 0);
+    const d = 4 * ART_MIRROR_X;
+    return p.rotated ? { x: at.x, y: at.y + d } : { x: at.x + d, y: at.y };
+  }
+  if (p.mode === "ufo") return apply(artBody(posed, node), 0, vehicleSpriteY("ufo", false) ?? 0);
+  if (p.mode === "swing") return fireAnchor(posed, scale, node, platformer, 0);
+  const along = -2 * scale;
   const d = p.reversed ? -along : along;
   return p.rotated ? { x: p.x, y: p.y + d } : { x: p.x + d, y: p.y };
 }

@@ -112,18 +112,26 @@ test("the burst emits for 0.12 s from the click and then only fades", { skip: SK
   const p = loaded();
   const emitter = p.burstEmitter;
   assert.ok(emitter, "burstEffect is loaded");
-  // No click yet: nothing.
-  for (let t = 0; t < 20; t++) assert.equal(p.frame(ufoAt({ clock: t }), false, DT), 0);
+  // The UFO's idle thruster fire runs the whole time (+439), so the burst is
+  // counted on its own emitter. No click yet: nothing.
+  for (let t = 0; t < 20; t++) {
+    p.frame(ufoAt({ clock: t }), false, DT);
+    assert.equal(emitter!.count, 0);
+  }
   // A click at 100: particles come while the clock is within 0.12 s of it.
   const ticks = Math.round(BURST_SECONDS * 240);
   let last = 0;
-  for (let t = 100; t < 100 + ticks; t++) last = p.frame(ufoAt({ clock: t, burstAt: 100 }), false, DT);
+  for (let t = 100; t < 100 + ticks; t++) {
+    p.frame(ufoAt({ clock: t, burstAt: 100 }), false, DT);
+    last = emitter!.count;
+  }
   assert.ok(last > 5, `emitting: ${last}`);
-  assert.equal(p.underCount, last, "all of it under the player");
+  assert.equal(p.underCount, p.instances, "all of it under the player");
   // After it, no more are born: the count only falls, to nothing.
   let prev = last;
   for (let t = 100 + ticks; t < 100 + ticks + 240; t++) {
-    const n = p.frame(ufoAt({ clock: t, burstAt: 100 }), false, DT);
+    p.frame(ufoAt({ clock: t, burstAt: 100 }), false, DT);
+    const n = emitter!.count;
     assert.ok(n <= prev, `${n} after ${prev} at ${t}`);
     prev = n;
   }

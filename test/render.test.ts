@@ -777,10 +777,25 @@ test("the seven streaks' settings and where the streak leaves the player", () =>
   const at = { x: 100, y: 50, reversed: false, rotated: false };
   assert.deepEqual(streakHead({ ...at, mode: "cube" }, 1), { x: 98, y: 50 });
   assert.deepEqual(streakHead({ ...at, mode: "cube" }, 0.6), { x: 98.8, y: 50 });
-  assert.deepEqual(streakHead({ ...at, mode: "ship" }, 1), { x: 104, y: 50 });
-  assert.deepEqual(streakHead({ ...at, mode: "ufo" }, 1), { x: 100, y: 50 });
-  assert.deepEqual(streakHead({ ...at, mode: "ship", reversed: true }, 1), { x: 96, y: 50 });
+  // The ship's comes off its thruster: +439's point (-12, -4) off the ship
+  // sprite at (0, -5), then 4 along. [gdp PlayerObject::setPosition
+  //  :143983-144012, :144203-144215]
+  assert.deepEqual(streakHead({ ...at, mode: "ship" }, 1), { x: 92, y: 41 });
+  // Upside down the art layer turns over, and the thruster with it.
+  assert.deepEqual(streakHead({ ...at, mode: "ship", flipped: true }, 1), { x: 92, y: 59 });
+  // Mini puts the size in twice: by hand into the point, and by the node.
+  const mini = streakHead({ ...at, mode: "ship" }, 0.6);
+  assert.ok(Math.abs(mini.x - (100 - 12 * 0.36 + 4)) < 1e-9 && Math.abs(mini.y - (50 - 9 * 0.6)) < 1e-9, JSON.stringify(mini));
+  // Nose up (cocos turns clockwise, so -90), the thruster swings round to
+  // under the ship's tail: below the centre, on the belly's side.
+  const nose = streakHead({ ...at, mode: "ship", rotation: -90 }, 1);
+  assert.ok(Math.abs(nose.x - (100 + 9 + 4)) < 1e-9 && Math.abs(nose.y - (50 - 12)) < 1e-9, JSON.stringify(nose));
+  // The jetpack's at (-10, -12); the UFO's at its sprite, (0, -7); the swing's 10 behind.
+  assert.deepEqual(streakHead({ ...at, mode: "ship" }, 1, true), { x: 90, y: 38 });
+  assert.deepEqual(streakHead({ ...at, mode: "ufo" }, 1), { x: 100, y: 43 });
+  assert.deepEqual(streakHead({ ...at, mode: "swing" }, 1), { x: 90, y: 50 });
   assert.deepEqual(streakHead({ ...at, mode: "cube", rotated: true }, 1), { x: 100, y: 48 });
+  assert.deepEqual(streakHead({ ...at, mode: "cube", reversed: true }, 1), { x: 102, y: 50 });
 });
 
 test("the streak adds as the game's CCMotionStreak does, or covers by the same weights", () => {
@@ -1086,8 +1101,12 @@ test("a ship trails exhaust instead of dust", { skip: NO_PARTICLES }, () => {
   // is falling faster than 1. [gdp PlayerObject::update :161330-161357]
   const ship = stepped({ mode: "ship", onGround: true, yVel: 0, y: 150 });
   assert.ok(ship.instances > 0, "the ship should be trailing something");
+  // Off any floor it trails only its thruster's idle fire (+439), all of it
+  // under the player; the floor sparks (z 61, over it) need a floor.
+  // [gdp toggleFlyMode :152863; update :161329-161357]
   const unlanded = stepped({ mode: "ship", onGround: false, yVel: 0, y: 150 });
-  assert.equal(unlanded.instances, 0, "a ship that has never met a floor trails nothing");
+  assert.ok(unlanded.instances > 0, "the thruster fire runs in the air");
+  assert.equal(unlanded.underCount, unlanded.instances, "and no floor sparks over the player");
   // (The first update's touch-down puff is there either way.)
   const diving = stepped({ mode: "ship", onGround: true, yVel: -2, y: 150 });
   assert.ok(diving.instances < ship.instances, "nor one falling faster than 1");
@@ -1095,7 +1114,9 @@ test("a ship trails exhaust instead of dust", { skip: NO_PARTICLES }, () => {
   assert.equal(cube.instances, 0, "a cube in the air leaves nothing behind");
 });
 
-test("a dash sprays, and the dust stops while it does", { skip: NO_PARTICLES }, () => {
+// The game's dust gate has no dash in it (update :161116-161122), so a dash
+// along the floor sprays on top of the dust.
+test("a dash sprays on top of the dust", { skip: NO_PARTICLES }, () => {
   const dashing = stepped({ dashing: true, onGround: true });
   const plain = stepped({ dashing: false, onGround: true });
   assert.ok(dashing.instances > 0, "a dash should be spraying");
@@ -1107,8 +1128,10 @@ test("the dust and the puff start in colour 1, the dash spray runs from colour 2
   const p = new PlayerParticles();
   p.load(particleFile(), SQUARE);
   p.tint({ r: 255, g: 0, b: 51 }, { r: 0, g: 102, b: 255 });
-  const defs = (p as unknown as { slots: Array<{ emitter: { def: { startColor: number[]; endColor: number[] } } }> }).slots.map((s) => s.emitter.def);
-  const [drag, land, , dash] = defs;
+  const slots = (p as unknown as { slots: Array<{ name: string; emitter: { def: { startColor: number[]; endColor: number[] } } }> }).slots;
+  const def = (name: string) => slots.find((s) => s.name === name)!.emitter.def;
+  const [drag, land, dash] = [def("drag"), def("land0"), def("dash")];
+  assert.deepEqual(def("land1").startColor, [1, 0, 0.2, 1]);
   assert.deepEqual(drag.startColor, [1, 0, 0.2, 1]);
   assert.deepEqual(land.startColor, [1, 0, 0.2, 1]);
   assert.deepEqual(dash.startColor, [0, 0.4, 1, 1]);
@@ -1148,9 +1171,9 @@ test("the dust and dash spray go under the player, the landing puff and exhaust 
   const running = stepped({ onGround: true }, 120);
   assert.ok(running.instances > 0);
   assert.equal(running.underCount, running.instances, "all dust");
+  // A ship on a floor: the thruster fire under it (z 39), the floor sparks over it.
   const ship = stepped({ mode: "ship", onGround: true, yVel: 0, y: 150 });
-  assert.ok(ship.instances > 0);
-  assert.equal(ship.underCount, 0, "all exhaust");
+  assert.ok(ship.underCount > 0 && ship.underCount < ship.instances, `fire under and sparks over (${ship.underCount} of ${ship.instances})`);
   const p = new PlayerParticles();
   p.load(particleFile(), SQUARE);
   for (let i = 0; i < 30; i++) p.update(playerAt({ onGround: false, y: 80 }), 1 / 60, false);
@@ -1226,8 +1249,12 @@ test("the dust comes off the trailing edge, whichever way the level runs", { ski
   assert.ok(spawnX({}) < -5, "running forward, the dust should be behind on the left");
   // A reverse portal turns the level around; the dust has to follow.
   assert.ok(spawnX({ reversed: true }) > 5, "running backward, the dust should be behind on the right");
-  assert.ok(spawnX({ xVel: -50 }) > 5, "a platformer player walking left trails to its right");
+  // A platformer's steering sets the reverse flag itself (physics/player.ts),
+  // so the velocity alone does not move the dust. [gdp setPosition
+  //  :144092-144097 (reverseMod)]
+  assert.ok(spawnX({ xVel: -50, reversed: true }) > 5, "a platformer player walking left trails to its right");
   assert.ok(spawnX({ xVel: 50 }) < -5, "and to its left walking right");
+  assert.ok(spawnX({ xVel: -50 }) < -5, "a knockback the wrong way does not turn it round");
 });
 
 test("facing follows the reverse flag, and the mirror does not touch it", { skip: NO_PARTICLES }, () => {
@@ -1237,7 +1264,7 @@ test("facing follows the reverse flag, and the mirror does not touch it", { skip
   assert.equal(facingOf(playerAt({ reversed: true })), -1);
   assert.equal(facingOf(playerAt({ mirrored: true })), 1);
   assert.equal(facingOf(playerAt({ reversed: true, mirrored: true })), -1);
-  assert.equal(facingOf(playerAt({ xVel: -2, reversed: false })), -1, "the platformer steers for itself");
+  assert.equal(facingOf(playerAt({ xVel: -2, reversed: false })), 1, "the velocity is not the facing");
 });
 
 test("upside down, the dust is thrown the other way and falls back the other way", { skip: NO_PARTICLES }, () => {

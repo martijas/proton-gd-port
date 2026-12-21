@@ -24,6 +24,7 @@ import {
 } from "../src/render/swingFire";
 import { PlayerRenderer, gravitySign } from "../src/render/player";
 import { PlayerParticles } from "../src/render/playerParticles";
+import type { ParticleEmitter } from "../src/render/particles";
 import type { EffectArt, EffectQuad } from "../src/render/effects";
 import { IconSet } from "../src/assets/icons";
 import type { IconFile } from "../src/assets/iconTypes";
@@ -249,17 +250,25 @@ const PARTICLES = builtPath("assets/particles.json");
 const NO_PARTICLES = existsSync(PARTICLES) ? false : "run `npm run assets` first";
 const SQUARE: EffectQuad = { u0: 0, v0: 0, du: 0.01, dv: 0.01, unit: 13, w: 32, h: 32 };
 
-function sparksFor(state: PlayerState, burning: "upper" | "lower" | null, ticks = 12): { p: PlayerParticles; ys: number[]; xs: number[] } {
+function sparksFor(state: PlayerState, burning: "upper" | "lower" | null, ticks = 12): { p: PlayerParticles; ys: number[]; xs: number[]; out: Uint8Array; n: number } {
   const p = new PlayerParticles();
   p.load(JSON.parse(readFileSync(PARTICLES, "utf8")) as ParticleFile, SQUARE);
   for (let i = 0; i < ticks; i++) p.update(state, 1 / 60, state.flipped, burning);
+  // Only the two spark systems: the swing's idle thruster fire (+439) is
+  // under the player too. [gdp toggleSwingMode :152606]
+  const slots = (p as unknown as { slots: Array<{ name: string; emitter: ParticleEmitter }> }).slots;
+  const out = new Float32Array(400 * INSTANCE_FLOATS);
+  const bytes = new Uint8Array(out.buffer);
+  const quad = { u0: 0, v0: 0, du: 0.01, dv: 0.01, sheet: 13, rotated: 0 };
+  let n = 0;
+  for (const slot of slots) if (slot.name.startsWith("spark")) n = slot.emitter.bake(out, bytes, n, quad);
   const xs: number[] = [];
   const ys: number[] = [];
-  for (let i = 0; i < p.underCount; i++) {
-    xs.push(p.data[i * INSTANCE_FLOATS + 4]);
-    ys.push(p.data[i * INSTANCE_FLOATS + 5]);
+  for (let i = 0; i < n; i++) {
+    xs.push(out[i * INSTANCE_FLOATS + 4]);
+    ys.push(out[i * INSTANCE_FLOATS + 5]);
   }
-  return { p, xs, ys };
+  return { p, xs, ys, out: bytes, n };
 }
 
 const mean = (v: number[]): number => v.reduce((a, b) => a + b, 0) / v.length;
@@ -267,7 +276,7 @@ const mean = (v: number[]): number => v.reduce((a, b) => a + b, 0) / v.length;
 test("only the burning side sparks, up and back from the upper flame, down and back from the lower", { skip: NO_PARTICLES }, () => {
   const state = playerAt("swing");
   const none = sparksFor(state, null);
-  assert.equal(none.p.underCount, 0, "no sparks without a burning flame");
+  assert.equal(none.n, 0, "no sparks without a burning flame");
   const upper = sparksFor(state, "upper");
   assert.ok(upper.ys.length > 0, "the upper flame sparks");
   assert.ok(mean(upper.ys) > 105 + 10 && mean(upper.xs) < 300 - 9.5, `upper sparks at ${mean(upper.xs)}, ${mean(upper.ys)}`);
@@ -276,14 +285,13 @@ test("only the burning side sparks, up and back from the upper flame, down and b
   assert.ok(mean(lower.ys) < 105 - 10 && mean(lower.xs) < 300 - 9.5, `lower sparks at ${mean(lower.xs)}, ${mean(lower.ys)}`);
   // A dead swing stops them.
   const dead = sparksFor(playerAt("swing", { dead: true }), "upper");
-  assert.equal(dead.p.underCount, 0);
+  assert.equal(dead.n, 0);
 });
 
 test("the sparks run orange to red", { skip: NO_PARTICLES }, () => {
-  const { p } = sparksFor(playerAt("swing"), "upper", 3);
-  assert.ok(p.underCount > 0);
-  const bytes = new Uint8Array(p.data.buffer);
-  for (let i = 0; i < p.underCount; i++) {
+  const { out: bytes, n } = sparksFor(playerAt("swing"), "upper", 3);
+  assert.ok(n > 0);
+  for (let i = 0; i < n; i++) {
     const o = i * INSTANCE_BYTES;
     assert.ok(bytes[o + 40] > bytes[o + 41] && bytes[o + 42] < 64, `spark ${i} is ${bytes[o + 40]},${bytes[o + 41]},${bytes[o + 42]}`);
   }
