@@ -99,9 +99,10 @@ export type Widget =
   /**
    * The main menu's scrolling sky and ground. `offset` is how far the ground
    * has travelled; the sky follows at a tenth of it. `groundTop` is the line
-   * the ground hangs from.
+   * the ground hangs from. `noSky` draws the ground alone and `noGround` the
+   * sky alone, for a screen that puts something between the two.
    */
-  | { kind: "backdrop"; tint: Tint; groundTint: Tint; offset: number; groundTop: number; noSky?: boolean }
+  | { kind: "backdrop"; tint: Tint; groundTint: Tint; offset: number; groundTop: number; noSky?: boolean; noGround?: boolean }
   /** A player icon, drawn from the icon pages with the player's colours. */
   | {
       kind: "icon";

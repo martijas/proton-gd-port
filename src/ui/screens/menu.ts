@@ -15,8 +15,18 @@ import { parseLevel } from "../../level/decode";
 import type { GameMode, Level, Speed } from "../../level/types";
 import { xSpeedFor } from "../../physics/constants";
 import { createSim } from "../../physics/index";
-import { TICK_RATE, type Sim } from "../../physics/types";
+import { STREAK_ON, TICK_RATE, type Sim } from "../../physics/types";
+import { MINI_SCALE } from "../../physics/constants";
+import { drawnSize } from "../../physics/sizeTween";
+import { fetchAsset } from "../../assets/paths";
+import type { ParticleFile } from "../../assets/miscTypes";
+import { INSTANCE_FLOATS } from "../../engine/gl/spriteBatch";
+import { playerChannelColours } from "../../render/colors";
+import { EFFECT_FRAMES, type EffectArt, type EffectQuad } from "../../render/effects";
 import { HardStreak } from "../../render/hardStreak";
+import { PlayerParticles } from "../../render/playerParticles";
+import { SwingFire } from "../../render/swingFire";
+import { streakHead, streakStyle, TrailRenderer } from "../../render/trail";
 import { clipFor, gravitySign, skeletalRate } from "../../render/player";
 import { MENU_CUBE_SECRETS } from "../../save/unlocks";
 import { FRAMES } from "../art";
@@ -265,6 +275,16 @@ interface Spark {
 /** The music pulse the menu's player keeps. [gdp MenuGameLayer::init :237864] */
 const MENU_PULSE = 0.5;
 
+/**
+ * The streak the menu's player wears: always the first, whatever the icon kit
+ * says. MenuGameLayer::init sets the save's streak to 1 (and its glow off)
+ * just to build the player, and puts them back straight after, so setupStreak
+ * reads 1: streak_01_001, fading over 0.3 s, 10 wide, in colour 2, additive.
+ * [gdp MenuGameLayer::init :237829-237838, :237874-237880; PlayerObject::
+ *  setupStreak :160680-160696 (+1808), :160708-160766, blend :160803-160806]
+ */
+export const MENU_STREAK = streakStyle(1);
+
 /** The disc that grows where the runner was destroyed. */
 interface Burst {
   x: number;
@@ -339,8 +359,55 @@ export class MainMenuScreen implements Screen {
    *  :142132-142135 (HardStreak::updateStroke)]
    */
   private readonly band = new HardStreak();
+  /**
+   * The runner's ribbon, laid in screen units like the band, so a ribbon left
+   * behind by a destroyed runner fades where it was. A flying mode's toggle
+   * turns it on (ship, UFO, wave, swing); the cube, ball, robot and spider
+   * never get it on the menu's empty level. [gdp resetPlayer :237238-237336;
+   *  toggleFlyMode :152875, toggleBirdMode :152975, toggleDartMode :153054,
+   *  toggleSwingMode :152612]
+   */
+  private readonly trail = new TrailRenderer();
+  /** The ribbon's clock: seconds of the runners' steps, across runners. */
+  private trailClock = 0;
+  /**
+   * The runner's dust, fire, sparks, landing puffs and UFO burst: the
+   * gameplay systems, which addAllParticles puts on the MenuGameLayer under
+   * the player (z 39) and over it (z 61). [gdp MenuGameLayer::init :237843;
+   *  PlayerObject::addAllParticles :141835-141890]
+   */
+  private readonly particles = new PlayerParticles();
+  /** How many of the particles were baked this frame, and how many of them go under the icon. */
+  private particleCount = 0;
+  private particleUnder = 0;
+  /** Only for which side a swing burns on, which its sparks follow; the icon draws no flames. */
+  private readonly swing = new SwingFire();
+  /** The interface page as effect art (the streaks and the square), once it is up. */
+  private effects: EffectArt | null = null;
+  private particlesLoading = false;
 
   constructor(private readonly game: Game) {}
+
+  /** The streak and particle art, and particles.json once, when the interface's page is up. */
+  private effectArt(): EffectArt | null {
+    if (this.effects) return this.effects;
+    const art = this.game.ui?.levelArt?.()?.art ?? null;
+    if (!art) return null;
+    this.effects = art;
+    const square = art.quad(EFFECT_FRAMES.white);
+    if (square && !this.particlesLoading) {
+      this.particlesLoading = true;
+      fetchAsset<ParticleFile>("particles.json")
+        .then((file) => this.loadParticles(file, square))
+        .catch(() => undefined);
+    }
+    return art;
+  }
+
+  /** Builds the runner's particle systems. */
+  loadParticles(file: ParticleFile, square: EffectQuad): void {
+    this.particles.load(file, square);
+  }
 
   enter(): void {
     void this.game.audio.playMenuMusic("menu");
@@ -403,6 +470,16 @@ export class MainMenuScreen implements Screen {
     // comes in. [gdp MenuGameLayer::resetPlayer :237405-237410 (resetStreak,
     //  placeStreakPoint, updateEffects(0))]
     this.band.reset();
+    // resetAllParticles: what is in the air goes at once, and each system
+    // starts over for the new mode and size. The ribbon is not touched: the
+    // old one stops laying and fades where it is, or is dropped at once by
+    // a flyer's first point, more than 50 away.
+    // [gdp resetPlayer :237203-237214 (deactivateStreak, deactivateParticle,
+    //  resetAllParticles :142181-142198); CCMotionStreak::update :836485-836500]
+    this.particles.reset();
+    this.particleCount = 0;
+    this.particleUnder = 0;
+    this.swing.clear();
     const sim = createSim(emptyLevel(), this.game.objectTable, {
       visuals: false,
       start: { x: 0, y: 15, mode, speed: rollSpeed(), mini },
@@ -487,8 +564,11 @@ export class MainMenuScreen implements Screen {
     while (this.runnerSteps >= 1) {
       this.runnerSteps -= 1;
       r.sim.step({ jump: r.hold, left: false, right: false });
+      this.trailClock += 1 / TICK_RATE;
       this.trackBand(r);
+      this.trackTrail(r);
     }
+    this.stepParticles(r, wall);
     if (r.x0 + r.sim.state.x > this.game.view.width + 100) {
       this.runner = this.newRunner();
       this.bindRunnerPages();
@@ -527,6 +607,39 @@ export class MainMenuScreen implements Screen {
       additive,
       colour,
     );
+  }
+
+  /**
+   * One step of the ribbon, from the same point a level lays it from. A
+   * runner in a mode the menu turns it on for lays; any other lets what is
+   * there fade.
+   */
+  private trackTrail(r: Runner): void {
+    const s = r.sim.state;
+    const at = this.runnerAt(r);
+    const head = streakHead({ ...s, x: at.x, y: at.y }, s.mini ? MINI_SCALE : 1, false, drawnSize(s));
+    this.trail.track(head, this.trailClock, s.streak === STREAK_ON && !s.dead, MENU_STREAK);
+    this.swing.step(s, this.trailClock);
+  }
+
+  /**
+   * A frame of the runner's particles, in its own colours strengthened as a
+   * level's P1 and P2 are, in the player's own units (drawn moved onto the
+   * screen). [gdp MenuGameLayer::update :237461-237481 (PlayerObject::update,
+   *  hitGround); updateGlowColor :146162-146212]
+   */
+  private stepParticles(r: Runner, dt: number): void {
+    this.particleCount = 0;
+    this.particleUnder = 0;
+    this.effectArt();
+    if (!this.particles.ready) return;
+    const strings = this.game.strings;
+    if (strings) {
+      const strong = playerChannelColours(strings.playerColour(r.colour1), strings.playerColour(r.colour2));
+      this.particles.tint(strong.p1, strong.p2);
+    }
+    this.particleCount = this.particles.frame(r.sim.state, false, dt, this.swing.burning);
+    this.particleUnder = Math.min(this.particleCount, this.particles.underCount);
   }
 
   /** Where the runner is on the screen. */
@@ -579,6 +692,29 @@ export class MainMenuScreen implements Screen {
     this.game.announceAchievements(before);
   }
 
+  /**
+   * The disc and the squares of the last destructions. The disc fades as it
+   * grows; each square fades to nothing and shrinks to nothing over its
+   * life, which is what the plist's black, size-0 finish does under additive
+   * blending.
+   */
+  private explosion(art: ArtLookup): Widget[] {
+    const out: Widget[] = [];
+    const circle = art.quad(FRAMES.circle)?.w ?? 1;
+    for (const b of this.bursts) {
+      const t = b.age / BURST_SECONDS;
+      const radius = BURST_FROM + (BURST_TO - BURST_FROM) * t;
+      out.push({ kind: "sprite", x: b.x, y: b.y, frame: FRAMES.circle, scale: (radius * 2) / circle, tint: b.tint, alpha: 1 - t });
+    }
+    const square = art.quad(FRAMES.white)?.w ?? 1;
+    for (const p of this.sparks) {
+      const left = 1 - p.age / p.life;
+      const tint = { r: p.tint.r * left, g: p.tint.g * left, b: p.tint.b * left, additive: true };
+      out.push({ kind: "sprite", x: p.x, y: p.y, frame: FRAMES.white, scale: (p.size * left) / square, tint, alpha: p.alpha });
+    }
+    return out;
+  }
+
   /** The sky right now: the colour it is leaving blended into the one it is reaching. */
   private skyTint(): Tint {
     const pick = (i: number): Tint => {
@@ -600,21 +736,41 @@ export class MainMenuScreen implements Screen {
     const sky = this.skyTint();
     const out: Widget[] = [];
 
-    out.push({ kind: "backdrop", tint: sky, groundTint: shaded(sky, GROUND_SHADE), offset: this.travelled, groundTop: MENU_GROUND_TOP });
-    out.push(...groundEdge(view, MENU_GROUND_TOP));
+    // The sky first; the ground goes over the runner and everything it leaves,
+    // as the ground layer is at z 100 in the MenuGameLayer, over the player
+    // (60), its particles (39, 61), its streaks and the explosion.
+    // [gdp MenuGameLayer::init :237771 (background, z -100), :237819-237826
+    //  (ground, z 100), :237842 (player, z 60)]
+    const groundTint = shaded(sky, GROUND_SHADE);
+    out.push({ kind: "backdrop", tint: sky, groundTint, offset: this.travelled, groundTop: MENU_GROUND_TOP, noGround: true });
 
     const r = this.runner;
     if (r) {
       const s = r.sim.state;
       const at = this.runnerAt(r);
-      // The band, under the icon. The menu holds its player's pulse at 0.5.
-      // [gdp MenuGameLayer::init :237864 (+2156 = 0.5); PlayerObject::update
-      //  :161151-161153]
+      // The ribbon, then the band, both under the icon. The ribbon takes the
+      // runner's colour 2 and adds; the menu holds its player's pulse at 0.5.
+      // [gdp setupStreak :160769-160772, :160803-160818; updateGlowColor
+      //  :146213-146216; MenuGameLayer::init :237864 (+2156 = 0.5);
+      //  PlayerObject::update :161151-161153; toggleDartMode :153086-153092]
+      const effects = this.effects;
+      const streakQuad = effects?.quad(MENU_STREAK.frame);
+      if (streakQuad && !this.trail.empty) {
+        const colour = this.game.strings ? this.game.strings.playerColour(r.colour2) : { r: 255, g: 255, b: 255 };
+        const width = MENU_STREAK.stroke * (s.mini ? MINI_SCALE : 1) * (s.mode === "wave" ? 0.8 : 1);
+        const count = this.trail.build(streakQuad, colour, this.trailClock, true, width, MENU_STREAK.fade);
+        if (count > 0) out.push({ kind: "instances", x: 0, y: 0, data: this.trail.data, count });
+      }
       const white = art.quad(FRAMES.white);
       if (white && !this.band.empty) {
         const count = this.band.build(white, r.clock, MENU_PULSE, at);
         if (count > 0) out.push({ kind: "instances", x: 0, y: 0, data: this.band.data, count });
       }
+      // The particles under the player, in its own units moved onto the screen.
+      const data = this.particles.data;
+      if (this.particleUnder > 0) out.push({ kind: "instances", x: r.x0, y: MENU_GROUND_TOP, data, count: this.particleUnder });
+      // The explosion is z 0 and 1, under the player too. [gdp destroyPlayer :237559-237591]
+      out.push(...this.explosion(art));
       const kind = MODE_ICON[r.mode];
       const entity = kind === "robot" || kind === "spider" ? this.game.scene.player.entityFor(kind) : undefined;
       out.push({
@@ -636,23 +792,17 @@ export class MainMenuScreen implements Screen {
         colour2: r.colour2,
         glow: r.glow,
       });
+      // The rest over it: the ship's floor sparks and the landing puffs.
+      const over = this.particleCount - this.particleUnder;
+      if (over > 0) {
+        out.push({ kind: "instances", x: r.x0, y: MENU_GROUND_TOP, data: data.subarray(this.particleUnder * INSTANCE_FLOATS), count: over });
+      }
+    } else {
+      out.push(...this.explosion(art));
     }
 
-    // The disc fades as it grows; each square fades to nothing and shrinks
-    // to nothing over its life, which is what the plist's black, size-0
-    // finish does under additive blending.
-    const circle = art.quad(FRAMES.circle)?.w ?? 1;
-    for (const b of this.bursts) {
-      const t = b.age / BURST_SECONDS;
-      const radius = BURST_FROM + (BURST_TO - BURST_FROM) * t;
-      out.push({ kind: "sprite", x: b.x, y: b.y, frame: FRAMES.circle, scale: (radius * 2) / circle, tint: b.tint, alpha: 1 - t });
-    }
-    const square = art.quad(FRAMES.white)?.w ?? 1;
-    for (const p of this.sparks) {
-      const left = 1 - p.age / p.life;
-      const tint = { r: p.tint.r * left, g: p.tint.g * left, b: p.tint.b * left, additive: true };
-      out.push({ kind: "sprite", x: p.x, y: p.y, frame: FRAMES.white, scale: (p.size * left) / square, tint, alpha: p.alpha });
-    }
+    out.push({ kind: "backdrop", tint: sky, groundTint, offset: this.travelled, groundTop: MENU_GROUND_TOP, noSky: true });
+    out.push(...groundEdge(view, MENU_GROUND_TOP));
 
     const logoWidth = art.quad(FRAMES.logo)?.w ?? 425;
     out.push({ kind: "sprite", x: cx, y: h - 50, frame: FRAMES.logo, scale: Math.min(1, (w - 20) / logoWidth) });

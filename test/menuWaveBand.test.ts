@@ -43,8 +43,10 @@ function runnerOf(menu: MainMenuScreen, roll: number): void {
   }
 }
 
-function bandOf(widgets: Widget[]): Extract<Widget, { kind: "instances" }> | undefined {
-  return widgets.find((w): w is Extract<Widget, { kind: "instances" }> => w.kind === "instances");
+/** The band's own instances; the ribbon, drawn just before it, is another. */
+function bandOf(menu: MainMenuScreen, widgets = menu.build(view)): Extract<Widget, { kind: "instances" }> | undefined {
+  const band = (menu as unknown as { band: { data: Float32Array } }).band.data;
+  return widgets.find((w): w is Extract<Widget, { kind: "instances" }> => w.kind === "instances" && w.data.buffer === band.buffer);
 }
 
 test("a wave runner draws its band under its icon, in its colour 1", () => {
@@ -59,10 +61,10 @@ test("a wave runner draws its band under its icon, in its colour 1", () => {
     Math.random = random;
   }
   const widgets = menu.build(view);
-  const band = bandOf(widgets);
+  const band = bandOf(menu, widgets);
   assert.ok(band && band.count > 0, "the band is drawn");
   const iconAt = widgets.findIndex((w) => w.kind === "icon");
-  assert.ok(widgets.indexOf(band) < iconAt, "under the icon");
+  assert.ok(widgets.indexOf(band) >= 0 && widgets.indexOf(band) < iconAt, "under the icon");
   const batch = new UiBatch();
   batch.instances(band.data, band.count);
   assert.equal(batch.count, band.count);
@@ -80,9 +82,9 @@ test("a cube runner draws no band, and a new runner drops the old one's", () => 
   const menu = new MainMenuScreen(fakeGame());
   runnerOf(menu, 0.4);
   for (let i = 0; i < 30; i++) menu.update(1 / 60);
-  assert.ok(bandOf(menu.build(view)));
+  assert.ok(bandOf(menu));
   runnerOf(menu, 0.9); // past every roll: the cube
-  assert.equal(bandOf(menu.build(view)), undefined, "the old band is gone at once");
+  assert.equal(bandOf(menu), undefined, "the old band is gone at once");
   for (let i = 0; i < 30; i++) menu.update(1 / 60);
-  assert.equal(bandOf(menu.build(view)), undefined);
+  assert.equal(bandOf(menu), undefined);
 });

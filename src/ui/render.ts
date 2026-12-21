@@ -421,7 +421,7 @@ export class UiRenderer {
   private backdrop(w: Extract<Widget, { kind: "backdrop" }>, view: UiViewport): void {
     const gl = this.gl.gl;
     const sky = w.noSky ? null : this.sky;
-    const ground = this.ground;
+    const ground = w.noGround ? null : this.ground;
     if (sky) {
       gl.activeTexture(gl.TEXTURE0 + SHEET_BACKGROUND);
       gl.bindTexture(gl.TEXTURE_2D, sky.texture);
