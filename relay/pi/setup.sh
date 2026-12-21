@@ -121,8 +121,10 @@ fi
 
 # --- The relay ---------------------------------------------------------------
 install -d -m 755 /opt/gd-relay
-for f in worker.js node-server.mjs dashboard.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
+for f in worker.js node-server.mjs cache.mjs dashboard.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
 install -m 755 "$SRC/update.sh" /opt/gd-relay/update.sh
+# The relay's own user, which owns the cache drive.
+id -u gd-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gd-relay
 # The status screen's own user: no home, no shell, no password. (A dynamic
 # user has no name here, since Pi OS doesn't resolve systemd's users, and
 # the polkit rule needs one.)
@@ -153,6 +155,47 @@ if ! grep -q 'video=HDMI-A-1:' "$BOOT/cmdline.txt"; then
 fi
 if ! grep -q '^hdmi_force_hotplug=1' "$BOOT/config.txt"; then
   printf '\n[all]\nhdmi_force_hotplug=1\n' >>"$BOOT/config.txt"
+fi
+
+# --- Cache drive ---------------------------------------------------------------
+# A USB drive the relay keeps levels and songs on (relay/cache.mjs), mounted
+# at /mnt/gd-cache. The one labelled GDCACHE, or else the biggest ext4
+# partition on a USB drive that isn't the Pi's own; that one is labelled
+# GDCACHE so it's found again. Nothing on it is erased: the relay only adds
+# its own folders. CACHE_DRIVE=off in gd-relay.txt turns this off.
+CACHE=/mnt/gd-cache
+if [ "$(get CACHE_DRIVE)" != off ]; then
+  dev=$(blkid -L GDCACHE 2>/dev/null)
+  if [ -z "$dev" ]; then
+    rootdisk=$(lsblk -npo PKNAME "$(findmnt -no SOURCE /)")
+    best=; bestsize=0
+    while read -r line; do
+      NAME=; TYPE=; FSTYPE=; PKNAME=; SIZE=0
+      eval "$line"
+      [ "$TYPE" = part ] && [ "$FSTYPE" = ext4 ] && [ -n "$PKNAME" ] && [ "$PKNAME" != "$rootdisk" ] || continue
+      [ "$(lsblk -dno TRAN "$PKNAME")" = usb ] || continue
+      [ "$SIZE" -gt "$bestsize" ] && { best=$NAME; bestsize=$SIZE; }
+    done < <(lsblk -bnpPo NAME,TYPE,FSTYPE,PKNAME,SIZE)
+    if [ -n "$best" ]; then
+      e2label "$best" GDCACHE && dev=$best && echo "cache drive: $best labelled GDCACHE"
+    fi
+  fi
+  if [ -n "$dev" ]; then
+    install -d -m 755 "$CACHE"
+    grep -q '^LABEL=GDCACHE ' /etc/fstab ||
+      echo 'LABEL=GDCACHE /mnt/gd-cache ext4 defaults,noatime,nofail,x-systemd.device-timeout=15s 0 2' >>/etc/fstab
+    systemctl daemon-reload
+    mountpoint -q "$CACHE" || mount "$CACHE"
+    if mountpoint -q "$CACHE"; then
+      touch "$CACHE/.gd-relay-cache"
+      chown gd-relay:gd-relay "$CACHE" "$CACHE/.gd-relay-cache"
+      for d in levels audio api; do [ -d "$CACHE/$d" ] && chown gd-relay:gd-relay "$CACHE/$d"; done
+    else
+      echo "cache drive: $dev didn't mount"
+    fi
+  else
+    echo "cache drive: none plugged in (an ext4 partition on a USB drive); running without a cache"
+  fi
 fi
 
 systemctl daemon-reload

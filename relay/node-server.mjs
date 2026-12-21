@@ -3,16 +3,32 @@
 // on the same machine, is what the internet reaches it through.
 //
 //   node node-server.mjs            (HOST and PORT from the environment,
-//                                    default 127.0.0.1:8787)
+//                                    default 127.0.0.1:8787; CACHE_DIR, the
+//                                    cache drive's folder, see cache.mjs)
 
 import http from "node:http";
-import relay from "./worker.js";
+import { openCache } from "./cache.mjs";
+import relay, { corsHeaders } from "./worker.js";
 
 const HOST = process.env.HOST ?? "127.0.0.1";
 const PORT = Number(process.env.PORT ?? 8787);
 /** The game's forms are a few hundred bytes; worker.js allows 8 KB. */
 const MAX_BODY = 16 * 1024;
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "transfer-encoding", "upgrade", "host", "content-length"]);
+
+const cache = await openCache(process.env.CACHE_DIR, (request) => relay.fetch(request)).catch((e) => {
+  console.error("cache: " + e);
+  return null;
+});
+/**
+ * What the cache holds, once a minute, for pi/dashboard.mjs: "CACHE {...}",
+ * or "CACHE {"on":false}" when there's no cache drive.
+ */
+function logCache() {
+  console.log("CACHE " + JSON.stringify(cache ? { on: true, ...cache.stats() } : { on: false }));
+}
+logCache();
+setInterval(logCache, 60_000).unref();
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -54,6 +70,10 @@ function logRequest(req, res, started) {
     b: Number(res.getHeader("content-length")) || res.bytesOut || 0,
     o: origin,
     a: res.writableFinished ? 0 : 1,
+    // Where the answer came from (cache.mjs's tags; "" when not cached) and
+    // which level or song it was.
+    c: res.cacheTag ?? "",
+    k: res.cacheLabel ?? "",
   };
   console.log("REQ " + JSON.stringify(line));
 }
@@ -85,7 +105,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
     const request = new Request(new URL(req.url ?? "/", "http://relay.local"), { method: req.method, headers, body });
-    const response = await relay.fetch(request);
+    let response;
+    const cached = cache ? await cache.fetch(request, body ? body.toString() : "", corsHeaders(request)) : null;
+    if (cached) {
+      response = cached.response;
+      res.cacheTag = cached.tag;
+      res.cacheLabel = cached.label ?? "";
+      cache.count(cached.tag);
+    } else {
+      response = await relay.fetch(request);
+    }
     const out = {};
     response.headers.forEach((value, name) => {
       out[name] = value;

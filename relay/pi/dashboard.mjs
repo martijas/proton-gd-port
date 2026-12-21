@@ -3,7 +3,8 @@
 // the Pi's health, request and error rates, and a per-minute chart. Bottom
 // half: requests as they arrive.
 //
-// It reads the relay's "REQ {...}" lines (node-server.mjs) from the journal,
+// It reads the relay's "REQ {...}" and "CACHE {...}" lines (node-server.mjs)
+// from the journal,
 // so it never touches the relay itself: if this crashes, the relay keeps going.
 //
 //   node dashboard.mjs              (on the Pi, as the service runs it)
@@ -22,8 +23,12 @@ const recent = [];
 /** The newest requests, for the live list. */
 const feed = [];
 const FEED_MAX = 200;
-const total = { n: 0, err: 0, ms: 0, bytes: 0, first: 0 };
+const total = { n: 0, err: 0, cached: 0, ms: 0, bytes: 0, first: 0 };
 const health = { relay: "…", ngrok: "…", url: "", temp: "", wifi: "", throttled: "" };
+/** The relay's last "CACHE {...}" line: whether there's a cache drive, and what's on it. */
+let cacheInfo = null;
+/** Answered from the cache drive, without downloading from RobTop. */
+const fromCache = (r) => r.c === "hit" || r.c === "checked" || r.c === "stale";
 
 // --- input -------------------------------------------------------------------
 
@@ -35,11 +40,19 @@ function add(r) {
   total.n++;
   if (!total.first || r.t < total.first) total.first = r.t;
   if (r.err) total.err++;
+  if (fromCache(r)) total.cached++;
   total.ms += r.ms;
   total.bytes += r.b;
 }
 
 function onLine(line) {
+  const k = line.indexOf("CACHE {");
+  if (k >= 0) {
+    try {
+      cacheInfo = JSON.parse(line.slice(k + 6));
+    } catch {}
+    return;
+  }
   const i = line.indexOf("REQ {");
   if (i < 0) return;
   try {
@@ -67,14 +80,21 @@ function followJournal() {
 }
 
 function demoTraffic() {
-  const paths = ["/getGJLevels21.php", "/downloadGJLevel22.php", "/getGJSongInfo.php", "/audio", "/getGJUserInfo20.php"];
+  const paths = ["/getGJLevels21.php", "/downloadGJLevel22.php", "/getGJSongInfo.php", "/audio", "/getGJUsers20.php"];
+  const tags = ["hit", "hit", "hit", "checked", "miss", "miss", "updated", "stale"];
+  cacheInfo = { on: true, levels: 18342, songs: 2210, other: 940, bytes: 14.2 * 1024 ** 3, free: 207 * 1024 ** 3, size: 234 * 1024 ** 3 };
   const sites = ["martijas.github.io", "localhost:5199"];
   const one = (t) => {
     const p = paths[Math.floor(Math.random() * paths.length)];
     const bad = Math.random() < 0.04;
+    let tag = bad ? "" : tags[Math.floor(Math.random() * tags.length)];
+    if (tag === "checked" && p !== "/downloadGJLevel22.php") tag = "hit";
+    if (tag === "updated" && p === "/audio") tag = "miss";
+    const quick = tag === "hit" || tag === "stale";
     add({
-      t, m: "POST", p, s: bad ? 502 : 200, u: bad ? "403" : "",
-      ms: Math.round((p === "/audio" ? 900 : 180) * (0.5 + Math.random())),
+      t, m: "POST", p, s: bad ? 502 : 200, u: bad ? "403" : "", c: tag,
+      k: p === "/downloadGJLevel22.php" ? String(Math.floor(Math.random() * 1.2e8)) : p === "/audio" ? Math.floor(Math.random() * 1e6) + ".mp3" : "",
+      ms: Math.round((quick ? 4 : tag === "checked" ? 160 : p === "/audio" ? 900 : 180) * (0.5 + Math.random())),
       b: p === "/audio" ? 4e6 + Math.random() * 4e6 : 300 + Math.random() * 20000,
       o: sites[Math.floor(Math.random() * sites.length)],
     });
@@ -166,18 +186,19 @@ const statusColour = (s) => (s >= 500 || s === 0 ? c.red : s >= 400 ? c.yellow :
 
 function stats(ms) {
   const from = Date.now() - ms;
-  let n = 0, err = 0, sum = 0, b = 0;
+  let n = 0, err = 0, sum = 0, b = 0, cached = 0;
   const times = [];
   for (let i = recent.length - 1; i >= 0 && recent[i].t >= from; i--) {
     const r = recent[i];
     n++;
     if (r.err) err++;
+    if (fromCache(r)) cached++;
     sum += r.ms;
     b += r.b;
     times.push(r.ms);
   }
   times.sort((x, y) => x - y);
-  return { n, err, avg: n ? Math.round(sum / n) : 0, p95: n ? times[Math.min(n - 1, Math.floor(n * 0.95))] : 0, b };
+  return { n, err, cached, avg: n ? Math.round(sum / n) : 0, p95: n ? times[Math.min(n - 1, Math.floor(n * 0.95))] : 0, b };
 }
 
 /** A bar of width w for an error rate; full at 20 %, green / yellow / red. */
@@ -213,6 +234,28 @@ function chart(cols, rows) {
   return { lines, peak };
 }
 
+/** Where a request's answer came from, 20 wide. */
+function source(r) {
+  const [col, text] = r.u ? [c.red, `RobTop ${r.u}`]
+    : { hit: [c.green, "cache"], checked: [c.green, "cache, checked"], stale: [c.yellow, "cache, RobTop down"],
+        miss: [c.cyan, "RobTop, kept"], updated: [c.cyan, "RobTop, newer"] }[r.c] ?? [c.dim, r.err ? "–" : "RobTop"];
+  return col + padR("  " + text, 20) + c.reset;
+}
+
+/** The cache drive: on or off, what it holds, and how much room is left. */
+function cacheLine() {
+  if (!cacheInfo) return c.dim + "Cache …" + c.reset;
+  if (!cacheInfo.on) return `Cache ${c.yellow}○ off${c.reset}  ${c.dim}no cache drive: plug in a USB drive with an ext4 partition, then REBOOT${c.reset}`;
+  const used = cacheInfo.size ? 1 - cacheInfo.free / cacheInfo.size : 0;
+  const h = stats(HOUR);
+  return (
+    `Cache ${c.green}● on${c.reset}   ${cacheInfo.levels.toLocaleString("en-US")} ${c.dim}levels${c.reset}  ${cacheInfo.songs.toLocaleString("en-US")} ${c.dim}songs${c.reset}  ` +
+    `${cacheInfo.other.toLocaleString("en-US")} ${c.dim}other${c.reset}  ${bytes(cacheInfo.bytes)} ${c.dim}kept${c.reset}   ` +
+    `${(used >= 0.95 ? c.red : "") + bytes(cacheInfo.free) + c.reset} ${c.dim}free of${c.reset} ${bytes(cacheInfo.size)}   ` +
+    `${c.green}${h.n ? Math.round((h.cached / h.n) * 100) + "%" : "–"}${c.reset} ${c.dim}from cache (last hour)${c.reset}`
+  );
+}
+
 function draw() {
   const W = process.stdout.columns || 120, H = process.stdout.rows || 40;
   // Forget what's older than the chart and the hour figures need.
@@ -230,21 +273,22 @@ function draw() {
       `${c.dim}Memory${c.reset} ${Math.round((1 - os.freemem() / os.totalmem()) * 100)}%   ${c.dim}Wi-Fi${c.reset} ${health.wifi}   ` +
       `${c.dim}Power${c.reset} ${health.throttled === "ok" ? c.green + "ok" : c.yellow + health.throttled}${c.reset}`,
   );
+  line(cacheLine());
   line();
 
-  const barW = Math.max(10, Math.min(40, W - 92));
-  line(c.dim + padR("", 14) + pad("requests", 9) + pad("errors", 9) + "  " + padR("error rate", barW + 8) + pad("avg", 8) + pad("p95", 8) + pad("data", 11) + c.reset);
+  const barW = Math.max(10, Math.min(40, W - 102));
+  line(c.dim + padR("", 14) + pad("requests", 9) + pad("errors", 9) + "  " + padR("error rate", barW + 8) + pad("cached", 9) + pad("avg", 8) + pad("p95", 8) + pad("data", 11) + c.reset);
   for (const [label, w] of [["last minute", stats(MINUTE)], ["last 10 min", stats(10 * MINUTE)], ["last hour", stats(HOUR)]]) {
     const rate = w.n ? w.err / w.n : 0;
     line(
       padR(label, 14) + pad(w.n, 9) + (w.err ? c.red : "") + pad(w.err, 9) + c.reset + "  " + rateBar(rate, barW) + pad((rate * 100).toFixed(1) + "%", 8) +
-        pad(w.n ? w.avg + "ms" : "–", 8) + pad(w.n ? w.p95 + "ms" : "–", 8) + pad(bytes(w.b), 11),
+        c.green + pad(w.n ? Math.round((w.cached / w.n) * 100) + "%" : "–", 9) + c.reset + pad(w.n ? w.avg + "ms" : "–", 8) + pad(w.n ? w.p95 + "ms" : "–", 8) + pad(bytes(w.b), 11),
     );
   }
   const allRate = total.n ? total.err / total.n : 0;
   line(
     c.dim + padR(total.first ? "since " + clock(total.first) : "in total", 14) + c.reset + pad(total.n, 9) + pad(total.err, 9) + "  " + rateBar(allRate, barW) + pad((allRate * 100).toFixed(1) + "%", 8) +
-      pad(total.n ? Math.round(total.ms / total.n) + "ms" : "–", 8) + pad("", 8) + pad(bytes(total.bytes), 11),
+      c.green + pad(total.n ? Math.round((total.cached / total.n) * 100) + "%" : "–", 9) + c.reset + pad(total.n ? Math.round(total.ms / total.n) + "ms" : "–", 8) + pad("", 8) + pad(bytes(total.bytes), 11),
   );
   line();
 
@@ -258,7 +302,7 @@ function draw() {
   line(c.dim + "  " + padR(`-${cols}m`, cols - 3) + "now" + c.reset);
 
   rule("Live requests" + (paused ? c.yellow + "  (paused — type RESUME)" : ""));
-  line(c.dim + padR("time", 10) + padR("endpoint", 26) + pad("result", 7) + padR("  from RobTop", 14) + pad("took", 9) + pad("size", 11) + "   site" + c.reset);
+  line(c.dim + padR("time", 10) + padR("endpoint", 34) + pad("result", 7) + padR("  answered from", 20) + pad("took", 9) + pad("size", 11) + "   site" + c.reset);
   // Below the list: the last command's answer, then the command line.
   const answer = message.lines.slice(-Math.max(0, Math.min(10, H - out.length - 6)));
   const rows = H - out.length - (answer.length ? answer.length + 1 : 0) - 2;
@@ -266,8 +310,8 @@ function draw() {
   for (const r of shown.slice(-Math.max(0, rows))) {
     const sc = statusColour(r.s);
     line(
-      c.dim + padR(clock(r.t), 10) + c.reset + padR(r.p.replace(/^\//, "").replace(/\.php$/, ""), 26) + sc + pad(r.s, 7) + c.reset +
-        (r.u ? c.red : c.dim) + padR("  " + (r.u || "ok"), 14) + c.reset + (r.ms > 3000 ? c.yellow : "") + pad(r.ms + "ms", 9) + c.reset +
+      c.dim + padR(clock(r.t), 10) + c.reset + padR(r.p.replace(/^\//, "").replace(/\.php$/, "") + (r.k ? c.dim + " " + r.k + c.reset : ""), 34 + (r.k ? c.dim.length + c.reset.length : 0)) +
+        sc + pad(r.s, 7) + c.reset + source(r) + (r.ms > 3000 ? c.yellow : "") + pad(r.ms + "ms", 9) + c.reset +
         pad(bytes(r.b), 11) + c.dim + "   " + (r.o || "-") + (r.a ? c.yellow + "  (closed early)" : "") + c.reset,
     );
   }
@@ -317,6 +361,7 @@ const HELP = [
   `${c.bold}STATUS${c.reset}                      services, public address, network`,
   `${c.bold}START${c.reset} / ${c.bold}STOP${c.reset} / ${c.bold}RESTART${c.reset} [RELAY|NGROK]   the relay, ngrok, or both`,
   `${c.bold}TEST${c.reset}                        search for a level through the public address`,
+  `${c.bold}CACHE${c.reset}                       what the cache drive holds and how it's doing`,
   `${c.bold}UPDATE${c.reset}                      fetch the latest relay from GitHub now`,
   `${c.bold}LOGS${c.reset} [RELAY|NGROK|SETUP|UPDATE]  the last lines a service logged`,
   `${c.bold}PAUSE${c.reset} / ${c.bold}RESUME${c.reset}              freeze or unfreeze the request list`,
@@ -350,7 +395,7 @@ async function command(raw) {
       paused = false;
       return say("", []);
     case "reset":
-      Object.assign(total, { n: 0, err: 0, ms: 0, bytes: 0, first: 0 });
+      Object.assign(total, { n: 0, err: 0, cached: 0, ms: 0, bytes: 0, first: 0 });
       recent.length = 0;
       return say("Reset", "Totals, rates and the chart start again from now.");
     case "start":
@@ -365,6 +410,24 @@ async function command(raw) {
         cmd[0].toUpperCase() + cmd.slice(1),
         err ? c.red + "That didn't work: " + c.reset + err : which.map((w) => `${w}: ${state(health[w])}`).join("   "),
       );
+    }
+    case "cache": {
+      if (!cacheInfo || !cacheInfo.on)
+        return say("Cache", [
+          `${c.yellow}Off:${c.reset} no cache drive. Levels and songs come from RobTop every time.`,
+          "Plug a USB drive with an ext4 partition into the Pi and type REBOOT. Nothing on it is erased.",
+        ]);
+      const hour = stats(HOUR);
+      const by = (tag) => recent.filter((r) => r.c === tag).length;
+      const kinds = ["hit", "checked", "stale", "miss", "updated"].map(by);
+      return say("Cache", [
+        `Drive    /mnt/gd-cache, ${bytes(cacheInfo.free)} free of ${bytes(cacheInfo.size)}`,
+        `Holding  ${cacheInfo.levels.toLocaleString("en-US")} levels, ${cacheInfo.songs.toLocaleString("en-US")} songs and sounds, ${cacheInfo.other.toLocaleString("en-US")} searches and lists: ${bytes(cacheInfo.bytes)}`,
+        `Last hour  ${hour.n ? Math.round((hour.cached / hour.n) * 100) : 0}% from the cache: ${kinds[0]} straight away, ${kinds[1]} after checking the version with RobTop, ${kinds[2]} while RobTop was down`,
+        `           ${kinds[3]} downloaded from RobTop and kept, ${kinds[4]} replaced by a newer version`,
+        `${c.dim}A kept level is sent once its version is confirmed as the newest; songs are kept for good. When the drive gets`,
+        `nearly full, the songs played longest ago make room.${c.reset}`,
+      ]);
     }
     case "status": {
       await checkHealth();

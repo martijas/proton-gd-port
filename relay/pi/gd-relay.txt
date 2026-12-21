@@ -24,6 +24,12 @@ WIFI_PASSWORD=
 # Your country's two-letter code. Wi-Fi stays off until it is set.
 WIFI_COUNTRY=US
 
+# The cache: levels and songs the relay has passed on are kept on a USB
+# drive (an SSD is best) so they load fast next time. Plug in a drive with
+# an ext4 partition and the Pi uses it; nothing on it is erased. Write off
+# to run without one.
+CACHE_DRIVE=auto
+
 # Optional: an SSH public key (one line, "ssh-ed25519 AAAA..."), to log in as
 # "relay" over your network. Leave it empty and SSH stays off.
 SSH_PUBLIC_KEY=

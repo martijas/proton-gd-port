@@ -40,8 +40,14 @@ Then set `hostApi` in `.github/pages/host-config.json` to
 - `gd-relay.service`: `node-server.mjs` running `worker.js` on
   127.0.0.1:8787, so only ngrok on the Pi can reach it.
 - `gd-relay-ngrok.service`: ngrok, passing your domain to port 8787.
-- `gd-relay-update.timer`: once a day, fetches `worker.js` and
-  `node-server.mjs` from this repository's `main` and updates ngrok. A
+- The cache (`../cache.mjs`): levels, songs and recent answers kept on a
+  USB drive mounted at `/mnt/gd-cache` (setup finds an ext4 partition on a
+  USB drive and labels it `GDCACHE`; nothing on it is erased). A kept level
+  is sent again once its version is confirmed as the newest (from a recent
+  search, or a one-level listing from RobTop), and downloaded again when a
+  newer one is out. Without a drive the relay runs uncached.
+- `gd-relay-update.timer`: once a day, fetches `worker.js`,
+  `node-server.mjs` and `cache.mjs` from this repository's `main` and updates ngrok. A
   version that doesn't load is not swapped in.
 - `gd-relay-setup.service`: reads `gd-relay.txt` at every start, so a change
   there (new Wi-Fi, new token) takes effect at the next start. Once it has

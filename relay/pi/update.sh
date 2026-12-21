@@ -7,7 +7,7 @@ REPO=https://raw.githubusercontent.com/martijas/proton-gd-port/main/relay
 changed=0
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for f in worker.js node-server.mjs; do
+for f in worker.js node-server.mjs cache.mjs; do
   if curl -fsSL --max-time 60 "$REPO/$f" -o "$tmp/$f" && [ -s "$tmp/$f" ]; then
     :
   else
@@ -20,11 +20,11 @@ for f in worker.js node-server.mjs; do
   fi
 done
 if [ $changed = 1 ]; then
-  for f in worker.js node-server.mjs; do [ -f "/opt/gd-relay/$f.new" ] || cp "/opt/gd-relay/$f" "/opt/gd-relay/$f.new"; done
+  for f in worker.js node-server.mjs cache.mjs; do [ -f "/opt/gd-relay/$f.new" ] || cp "/opt/gd-relay/$f" "/opt/gd-relay/$f.new"; done
   # Check the new pair loads before swapping it in.
-  mkdir -p "$tmp/check" && cp /opt/gd-relay/worker.js.new "$tmp/check/worker.js" && cp /opt/gd-relay/node-server.mjs.new "$tmp/check/node-server.mjs"
-  if node --input-type=module -e "import('$tmp/check/worker.js').then(m => { if (typeof m.default?.fetch !== 'function') process.exit(1) })" && node --check "$tmp/check/node-server.mjs"; then
-    for f in worker.js node-server.mjs; do mv "/opt/gd-relay/$f.new" "/opt/gd-relay/$f"; done
+  mkdir -p "$tmp/check" && for f in worker.js node-server.mjs cache.mjs; do cp "/opt/gd-relay/$f.new" "$tmp/check/$f"; done
+  if node --input-type=module -e "Promise.all([import('$tmp/check/worker.js'), import('$tmp/check/cache.mjs')]).then(([m, c]) => { if (typeof m.default?.fetch !== 'function' || typeof c.openCache !== 'function') process.exit(1) })" && node --check "$tmp/check/node-server.mjs"; then
+    for f in worker.js node-server.mjs cache.mjs; do mv "/opt/gd-relay/$f.new" "/opt/gd-relay/$f"; done
     echo "relay updated"
     systemctl restart gd-relay.service
   else

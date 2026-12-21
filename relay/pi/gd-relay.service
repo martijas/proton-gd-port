@@ -2,17 +2,24 @@
 Description=Geometry Dash level-server relay
 After=network-online.target
 Wants=network-online.target
+# The cache drive (pi/setup.sh mounts it here). If it isn't plugged in the
+# relay runs without a cache.
+Wants=mnt-gd\x2dcache.mount
+After=mnt-gd\x2dcache.mount
 
 [Service]
 ExecStart=/usr/bin/node /opt/gd-relay/node-server.mjs
-Environment=HOST=127.0.0.1 PORT=8787
+Environment=HOST=127.0.0.1 PORT=8787 CACHE_DIR=/mnt/gd-cache
 Restart=always
 RestartSec=3
-# Its own throwaway user, and nothing it doesn't need.
-DynamicUser=yes
-MemoryMax=200M
+# Its own user, and nothing it doesn't need. It may write to the cache
+# drive and nowhere else.
+User=gd-relay
+Group=gd-relay
+MemoryMax=300M
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=-/mnt/gd-cache
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

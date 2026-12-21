@@ -31,6 +31,7 @@ ON_CARD = {  # path on the boot partition: file here
     "/gd-relay/dashboard.mjs": "dashboard.mjs",
     "/gd-relay/worker.js": "../worker.js",
     "/gd-relay/node-server.mjs": "../node-server.mjs",
+    "/gd-relay/cache.mjs": "../cache.mjs",
 }
 
 

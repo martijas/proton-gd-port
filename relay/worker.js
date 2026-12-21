@@ -42,7 +42,7 @@ const MAX_FORM_BYTES = 8 * 1024;
 const MAX_AUDIO_BYTES = 60 * 1024 * 1024;
 const OFFLINE = "The level servers aren't answering right now. Try again in a bit.";
 
-function corsHeaders(request) {
+export function corsHeaders(request) {
   const origin = request.headers.get("Origin") ?? "";
   if (!ORIGINS.some((re) => re.test(origin))) return {};
   return {
