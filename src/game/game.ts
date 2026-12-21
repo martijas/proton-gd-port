@@ -194,6 +194,22 @@ const PLATFORMER_START_HOLD = Math.round(0.2 * TICK_RATE);
  *  :469725-469739 (effects only while +10992 is 0)]
  */
 export const FIRST_START_HOLD = Math.round(1.0 * TICK_RATE);
+/**
+ * The fade into a level: the game opens it with a 0.5 s CCTransitionFade
+ * (the screen before going to black over the first half, the level coming
+ * up from black over the second), and the first attempt's hold starts with
+ * it, so half the hold is spent fading in. [gdp LevelInfoLayer::playStep3
+ * :245943, EditLevelLayer::playStep3 :250840 (CCTransitionFade 0.5)]
+ */
+export const ENTER_FADE_SECONDS = 0.5;
+
+/** How black the screen is `seconds` into the fade into a level: 1 for the first half, fading to 0 over the second. */
+export function enterFadeAlpha(seconds: number): number {
+  const half = ENTER_FADE_SECONDS / 2;
+  if (seconds < half) return 1;
+  if (seconds >= ENTER_FADE_SECONDS) return 0;
+  return 1 - (seconds - half) / half;
+}
 
 /**
  * How long the first attempt of a visit holds before it starts, in ticks.
@@ -319,6 +335,8 @@ export class Game {
    * (PLATFORMER_START_HOLD). Nothing steps and the buttons are not read.
    */
   private startHold = 0;
+  /** Ticks into the fade into the level, or -1 once it's done. */
+  private enterFadeTicks = -1;
   /**
    * The two frames nothing steps after a reset or the pause menu, and the
    * sound that waits for them. [gdp GJBaseGameLayer::preResumeGame
@@ -762,6 +780,7 @@ export class Game {
     //  :106465-106474; startGame :105444-105453]
     if (waiting === 0) this.guideTicks = -1;
     if (!started) {
+      this.enterFadeTicks = 0;
       const guide = showsTwoPlayerGuide(run.level.header.twoPlayer, run.level.header.platformer, sim.startPosition >= 0 || sim.spoofedStart);
       if (guide) this.guideTicks = 0;
       this.startHold = firstStartHold(guide);
@@ -1229,8 +1248,16 @@ export class Game {
     return this.guideTicks < 0 ? 0 : twoPlayerGuideAlpha(this.guideTicks / TICK_RATE - GUIDE_DELAY_SECONDS);
   }
 
+  /** How black the screen is for the fade into the level, 0 to 1. */
+  get enterFade(): number {
+    return this.enterFadeTicks < 0 ? 0 : enterFadeAlpha(this.enterFadeTicks / TICK_RATE);
+  }
+
   private tick(): void {
     const sim = this.sim;
+    if (sim && this.enterFadeTicks >= 0 && !this.loading && this.stack.ticks) {
+      if (++this.enterFadeTicks >= ENTER_FADE_SECONDS * TICK_RATE) this.enterFadeTicks = -1;
+    }
     // The guide's fades are the layer's actions: a pause holds them.
     if (sim && this.guideTicks >= 0 && !this.loading && this.stack.ticks) {
       if (++this.guideTicks >= (GUIDE_DELAY_SECONDS + GUIDE_SECONDS) * TICK_RATE) this.guideTicks = -1;

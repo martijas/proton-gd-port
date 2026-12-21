@@ -911,6 +911,9 @@ export class PlayScreen implements Screen {
       const text = infoLabelText(infoLabelValues(this.game));
       out.push(label(art, text, 5, h - 10, { font: "chatFont", scale: 0.5, anchorX: 0, anchorY: 1, alpha: INFO_LABEL_ALPHA }));
     }
+    // The fade into the level, over everything. [Game.enterFade]
+    const fade = this.game.enterFade;
+    if (fade > 0) out.push({ kind: "fill", rect: { x: 0, y: 0, w, h }, tint: { r: 0, g: 0, b: 0 }, alpha: fade });
     return out.concat(this.overlayWidgets(view));
   }
 
