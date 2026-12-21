@@ -551,6 +551,15 @@ export const FRAMES = {
   vaultDoorClosed: "secretDoor_closed_001.png",
   vaultDoorOpen: "secretDoor_open_001.png",
   towerTorch: "towerTorchInner_001.png",
+  // The tower's two screens [2209 LevelAreaLayer::init, LevelAreaInnerLayer::init]
+  towerOutside: "theTower_01_001.png",
+  towerInside: "towerBG_01_001.png",
+  towerDoorLocked: "towerDoor_locked_001.png",
+  towerDoorUnlocked: "towerDoor_unlocked_001.png",
+  towerDoorOpen: "towerDoor_open_001.png",
+  towerGodRay: "godray01_001.png",
+  towerStand: "towerTorch_001.png",
+  towerForest: "game_bg_23_001",
 } as const;
 
 export type FrameName = keyof typeof FRAMES;

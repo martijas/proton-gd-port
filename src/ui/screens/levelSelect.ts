@@ -17,6 +17,7 @@ import { FRAMES, levelPageFace } from "../art";
 import { backArrow, corners, gradient, label, NO_ART, popup, scrollDots, shade, spriteButton, TRANSPARENT, type ArtLookup } from "../chrome";
 import { DialogScreen, type DialogLine } from "../dialog";
 import { MessageAlertScreen } from "./messageAlert";
+import { TowerOutsideScreen } from "./tower";
 import { openDeathTracker } from "./deathTracker";
 import { SongsScreen } from "./settings";
 import type { Tint } from "../draw";
@@ -129,9 +130,6 @@ export function pageColourIndex(page: number): number | "tower" {
 
 const TOWER_SKY: Tint = { r: 37, g: 44, b: 52 };
 
-/** The Tower's four floors, which its page opens rather than each having a page. */
-const TOWER_FLOORS = OFFICIAL_LEVELS.filter((l) => l.id > 5000);
-
 /**
  * One page: a level, the Tower, or the closing Coming Soon. `colour` is the
  * page number the game would give its sky.
@@ -192,7 +190,6 @@ export class LevelSelectScreen implements Screen {
   private page = 0;
   private dragging = false;
   private lastDx = 0;
-  private tower = false;
   /** Whether the hidden coin has turned up on Coming Soon, and when it was taken. */
   private secretCoin = false;
   private coinTakenAt: number | null = null;
@@ -213,10 +210,6 @@ export class LevelSelectScreen implements Screen {
       }
     });
     if (best >= 0) this.page = best;
-  }
-
-  private get popupOpen(): boolean {
-    return this.tower;
   }
 
   private get count(): number {
@@ -305,22 +298,6 @@ export class LevelSelectScreen implements Screen {
     out.push(label(art, download, w / 2, 35, { scale: 0.5 }));
     out.push({ kind: "button", id: "soundtrack", rect: rect(w / 2 - downloadW / 2, 25, downloadW, 20), label: { text: "", scale: 0 }, tint: TRANSPARENT });
 
-    if (this.tower) out.push(...this.towerPopup(view));
-    return out;
-  }
-
-  /** The Tower's floors, one button each. */
-  private towerPopup(view: UiViewport): Widget[] {
-    const art = this.art;
-    const cx = view.width / 2;
-    const cy = view.height / 2;
-    const box = rect(cx - 150, cy - 105, 300, 210);
-    const out: Widget[] = [shade(view, 0.5), ...popup(art, box)];
-    out.push(label(art, "The Tower", cx, box.y + box.h - 28, { scale: 0.8 }));
-    TOWER_FLOORS.forEach((floor, i) => {
-      const y = box.y + box.h - 68 - i * 36;
-      out.push({ kind: "button", id: `level:${floor.id}`, rect: rect(cx - 100, y - 15, 200, 30), frame: FRAMES.button, label: { text: floor.name, font: "goldFont", scale: 0.7 } });
-    });
     return out;
   }
 
@@ -499,7 +476,7 @@ export class LevelSelectScreen implements Screen {
    */
   private openTower(): void {
     if (this.game.save.secretFlag(TOWER_TALK_FLAG)) {
-      this.tower = true;
+      this.game.stack.push(new TowerOutsideScreen(this.game));
       return;
     }
     this.game.save.setSecretFlag(TOWER_TALK_FLAG);
@@ -523,14 +500,6 @@ export class LevelSelectScreen implements Screen {
   }
 
   onPress(id: string): boolean {
-    if (this.tower && id.startsWith("level:")) {
-      this.tower = false;
-    } else if (this.popupOpen) {
-      if (id === "close") {
-        this.tower = false;
-      }
-      return true;
-    }
     if (id === "tower") {
       this.openTower();
       return true;
@@ -572,17 +541,14 @@ export class LevelSelectScreen implements Screen {
     }
     if (id.startsWith("level:")) {
       const level = Number(id.slice(6));
-      if (TOWER_FLOORS.some((f) => f.id === level)) {
-        this.game.audio.ui("play");
-        this.start(level);
-      } else this.play(level);
+      this.play(level);
       return true;
     }
     return false;
   }
 
   onDrag(id: string, dx: number, dy: number): boolean {
-    if (id !== "pages" || this.popupOpen) return false;
+    if (id !== "pages") return false;
     // A wheel arrives as a vertical delta with no horizontal one: a page a notch.
     if (dx === 0 && dy !== 0) {
       if (this.wheelCooldown <= 0) {
@@ -606,9 +572,7 @@ export class LevelSelectScreen implements Screen {
   onKey(code: string, down: boolean): boolean {
     if (!down) return false;
     if (code === "Escape") {
-      if (this.popupOpen) {
-        this.tower = false;
-      } else this.game.stack.pop();
+      this.game.stack.pop();
       return true;
     }
     if (code === "ArrowLeft") {

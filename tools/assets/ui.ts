@@ -42,6 +42,8 @@ const WANTED: readonly string[] = [
   // The two plain rounded squares the level page and the pause menu tint:
   // one black, one white.
   "square02_001", "square04_001",
+  // The tower's forest, behind the tower outside. [2209 LevelAreaLayer::init: getBGTexture(23)]
+  "game_bg_23_001",
   // The tighter white squares the search page's panels are cut from.
   "square02b_001", "square02b_small",
   // The dark field the music-offset box on the Audio options page is.
@@ -130,7 +132,12 @@ const NEW_IN_2209: readonly { sheet: string; frame: string }[] = [
     "GJ_secretLock2_001", "GJ_secretLock2_2_001", "GJ_secretLock3_001", "GJ_secretLock4_001",
     "GJ_secretLock4_eyes_001", "secretDoor_closed_001", "secretDoor_open_001",
   ]),
-  ...frames("TowerSheet", ["towerTorchInner_001"]),
+  // The tower's outside and inside screens [2209 LevelAreaLayer::init,
+  // LevelAreaInnerLayer::init].
+  ...frames("TowerSheet", [
+    "towerTorchInner_001", "theTower_01_001", "towerBG_01_001", "towerDoor_locked_001", "towerDoor_open_001",
+    "towerDoor_unlocked_001", "towerLockedArrow_001", "godray01_001", "towerTorch_001",
+  ]),
 ];
 
 /** The speakers' portraits the secret rooms' dialogs use: 1 The Guard, 2 The Keymaster, 3 The Gatekeeper, up to 7; and Scratch's faces at the Tower door (8, 10, 12, 13) [2209 LevelPage::onTheTower]. */
@@ -193,10 +200,13 @@ const MENU = {
 const PAGE = 4096;
 const PADDING = 2;
 
+/** Pictures kept at hd: a whole screen's backdrop, which uhd would make 2048 square. */
+const HD_ONLY = new Set(["game_bg_23_001"]);
+
 function fileFor(name: string, present: Set<string>): string | null {
   // uhd for everything that has it, so the interface matches the sheets'
   // 4 px per unit; a couple only exist at hd or sd.
-  for (const suffix of ["-uhd.png", "-hd.png", ".png"]) {
+  for (const suffix of HD_ONLY.has(name) ? ["-hd.png", ".png"] : ["-uhd.png", "-hd.png", ".png"]) {
     if (present.has(name + suffix)) return name + suffix;
   }
   return null;
