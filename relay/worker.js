@@ -26,34 +26,22 @@ const ENDPOINTS = new Set([
   "getGJComments21.php",
 ]);
 const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
-/**
- * The sites allowed to use the relay: the Pages copy, Proton Catalog (its
- * ngrok address, or a machine on the home network), copies served through
- * CloudFront, and a local dev server.
- * Anything else gets no CORS header, so a browser there can't read the reply.
- */
-const ORIGINS = [
-  /^https:\/\/martijas\.github\.io$/,
-  /^https:\/\/catalog\.ngrok\.app$/,
-  // Copies of the page served through Amazon CloudFront.
-  /^https:\/\/[a-z0-9-]+\.cloudfront\.net$/,
-  /^https?:\/\/localhost(:\d+)?$/,
-  /^https?:\/\/127\.0\.0\.1(:\d+)?$/,
-  /^https?:\/\/(10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d+)?$/,
-];
 const MAX_FORM_BYTES = 8 * 1024;
 const MAX_AUDIO_BYTES = 60 * 1024 * 1024;
 const OFFLINE = "The level servers aren't answering right now. Try again in a bit.";
 
-export function corsHeaders(request) {
-  const origin = request.headers.get("Origin") ?? "";
-  if (!ORIGINS.some((re) => re.test(origin))) return {};
+/**
+ * Every site may use the relay: the port is public, and anyone who hosts a
+ * copy of it reaches RobTop's servers through here. The relay only passes on
+ * the read-only endpoints above and the song hosts, and sends no cookies, so
+ * an open header gives a site nothing it couldn't fetch itself.
+ */
+export function corsHeaders(_request) {
   return {
-    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Expose-Headers": "X-Upstream-Status",
-    Vary: "Origin",
   };
 }
 
