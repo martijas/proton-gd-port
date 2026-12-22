@@ -7,6 +7,85 @@
 // Needs the dev server (npm run dev, port 5199; --url to change) and a
 // Chromium (--chrome, default /usr/bin/chromium). No npm dependencies.
 //
+// Scenarios (--only takes a comma list of these names):
+//   menu                         index.html's main menu, 1200 frames
+//   stereo-madness, clubstep,    debug.html replaying test/macros/<id>.json
+//   deadlocked, grief            (the bare scene: no menus, no sound)
+//   play-deadlocked, play-grief  real play: index.html boots to the main menu,
+//                                then opens the level with the same call the
+//                                level select's Play button (or an online
+//                                level's page) makes, with the macro loaded in
+//                                the mod menu's macro player. Menus, pause
+//                                button, sound and settings all as a player
+//                                has them. The first attempt holds 1 s before
+//                                it starts (2 s in a two-player level), so
+//                                these run 60 (120) frames longer.
+//   play-society                 the same, on Society (online 127323087, to
+//                                the official track): a particle-heavy level.
+//
+// Profiles (--profile):
+//   normal (default)  1280x720 at devicePixelRatio 1 and 2, the first GPU
+//                     backend that works; "gpu" is a gl.finish() after each
+//                     frame.
+//   lowend            a weak machine: 1920x1080 at devicePixelRatio 2 (the
+//                     game draws 3840x2160), the CPU throttled 4x
+//                     (Emulation.setCPUThrottlingRate; --cpu <rate> to
+//                     change) and WebGL2 on SwiftShader, Chromium's software
+//                     renderer, so fill rate costs what it costs. "gpu" is
+//                     gl.finish() plus a 1-pixel readPixels, which cannot
+//                     return before the frame is really drawn; "frame" (js +
+//                     gpu) is then the whole frame's cost. A 4K frame on
+//                     SwiftShader is ~0.5 s, so the runs are short
+//                     (scenario.lowend: 300 timed frames, 90 for GRIEF's
+//                     ~0.5 s ones) and there is no counting pass (--count
+//                     adds it); about 4 minutes.
+//                     The distribution's /usr/bin/chromium may not start
+//                     SwiftShader; the profile then tries Playwright's
+//                     Chrome for Testing and Google Chrome (chromeCandidates).
+//   Either profile takes --size WxH, --dpr, --cpu <rate>, --sync finish|readpixels
+//   and --backend <name prefix>, --count / --no-count (the second, counting
+//   pass) to override a part of it.
+//
+// Measuring one compromise at a time:
+//   --settings '<json>'   merged into the save's settings before the page
+//                         boots (index.html scenarios: menu, play-*), e.g.
+//                         --settings '{"performanceMode":true}' for
+//                         Performance Mode, or '{"particles":false}'.
+//                         Every key of src/save/schema.ts Settings works; an
+//                         unknown key is dropped by the save's own migrate.
+//                         Each index.html pass starts from a cleared
+//                         localStorage, so one pass's save never leaks into
+//                         the next.
+//   --setup-js '<js>'     run once in the page when the scenario is ready,
+//                         before the first timed frame. In debug.html the
+//                         scene is window.__gd.scene and the sim
+//                         window.__gd.sim; in index.html the game is
+//                         window.gd (gd.scene, gd.sim, gd.gl, gd.loop,
+//                         gd.budget).
+//                         Performance Mode's automatic resolution and half
+//                         rate never move here (the virtual clock gives every
+//                         frame exactly 1/60 s), so a step is pinned instead:
+//                         --settings '{"performanceMode":true}' with
+//                         --setup-js 'gd.budget.pin(0.75)' (or pin(0.5), or
+//                         'gd.budget.pin(null, 30)' for half rate). The mode's
+//                         frame cap skips only the picture: the sim still
+//                         steps every frame, so the physics hash still holds.
+//   --frame-js '<js>'     run before every frame, outside the timed part.
+//                         Needed for game flags that Game.render sets again
+//                         each frame from the settings (applyMods,
+//                         applyPerformance): patch the method instead, e.g.
+//                         --setup-js 'gd.applyPerformance = () => { gd.gl.resize(1) }'.
+//   Compare such a run against a baseline taken without it:
+//     node tools/perf/bench.mjs --compare <base> --settings '{"particles":false}' --out <dir>
+//   The pictures will differ (that is the compromise; diff images land in
+//   <out>/diffs), but the physics hash must not: "GAMEPLAY CHANGED" means
+//   the option changed how the level plays. Exit code 3 when gameplay
+//   changed, 2 when only pictures did.
+//
+// A --compare run takes the baseline's scenarios, frames, sizes, profile and
+// backend preference; --settings, --setup-js and --frame-js are this run's
+// own (a baseline's are printed if it had any).
+//
 // How a scenario runs. A script injected before the page's own takes over
 // requestAnimationFrame, performance.now and Math.random:
 //   - no frame is handed out until the page is ready (the level built, or the
@@ -25,8 +104,8 @@
 
 import { spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 
@@ -41,13 +120,60 @@ function arg(name, fallback) {
 }
 const COMPARE = arg("compare", null);
 const BASE_URL = String(arg("url", "http://127.0.0.1:5199"));
-const CHROME = String(arg("chrome", "/usr/bin/chromium"));
+let CHROME = String(arg("chrome", "/usr/bin/chromium"));
+
+/**
+ * The Chromium builds the lowend profile tries, in order, until one gives
+ * WebGL2 on SwiftShader: the distribution's Chromium may ship SwiftShader's
+ * library yet fail to start it (Arch/Void builds: "ANGLE Display::initialize
+ * error ... Internal Vulkan error"), while Chrome for Testing (Playwright's
+ * download) and Google Chrome bring a working one. --chrome picks one.
+ */
+function chromeCandidates() {
+  if (arg("chrome", null)) return [CHROME];
+  const out = ["/usr/bin/chromium"];
+  const pw = join(homedir(), ".cache", "ms-playwright");
+  try {
+    for (const d of readdirSync(pw).filter((n) => /^chromium-\d+$/.test(n)).sort().reverse()) {
+      const exe = join(pw, d, "chrome-linux64", "chrome");
+      if (existsSync(exe)) out.push(exe);
+    }
+  } catch {
+    // no Playwright browsers
+  }
+  if (existsSync("/opt/google/chrome/chrome")) out.push("/opt/google/chrome/chrome");
+  return out;
+}
 const OUT = resolve(String(arg("out", join(tmpdir(), "gd-perf", new Date().toISOString().replace(/[:.]/g, "-")))));
 const VERBOSE = Boolean(arg("verbose", false));
 let REPEAT = Math.max(1, Number(arg("repeat", 1)) || 1);
 
-const W = 1280;
-const H = 720;
+function jsonArg(name) {
+  const v = arg(name, null);
+  if (v === null || v === true) return null;
+  try {
+    return JSON.parse(String(v));
+  } catch (e) {
+    throw new Error(`--${name} is not JSON: ${e.message}`);
+  }
+}
+const SETTINGS = jsonArg("settings");
+const SETUP_JS = arg("setup-js", null) === null ? null : String(arg("setup-js"));
+const FRAME_JS = arg("frame-js", null) === null ? null : String(arg("frame-js"));
+
+/** The machine a run pretends to be. A --compare run takes its baseline's. */
+const PROFILES = {
+  normal: { width: 1280, height: 720, dprs: [1, 2], cpu: 1, sync: "finish", count: true, timeoutMs: 120000 },
+  lowend: { width: 1920, height: 1080, dprs: [2], cpu: 4, sync: "readpixels", count: false, timeoutMs: 600000 },
+};
+let PROFILE = String(arg("profile", "normal"));
+
+// Set in main() once the profile (maybe the baseline's) is known.
+let W = 1280;
+let H = 720;
+let CPU = 1;
+let SYNC = "finish";
+let COUNT = true;
 
 /**
  * The scenarios. `frames` frames at 1/60 s each (4 sim ticks a frame);
@@ -61,8 +187,26 @@ const SCENARIOS = [
   { name: "clubstep", url: "/debug.html?level=14&macro=1", kind: "level", frames: 5210, captures: [300, 1600, 3200, 4800] },
   { name: "deadlocked", url: "/debug.html?level=20&macro=1", kind: "level", frames: 6000, captures: [400, 1800, 3600, 5400] },
   // GRIEF draws ~20 ms a frame all the way through; its first 25 s are enough.
-  { name: "grief", url: "/debug.html?level=149992717&macro=1", kind: "level", frames: 1500, captures: [300, 900, 1499], at2x: { frames: 600, captures: [300, 599] } },
+  { name: "grief", url: "/debug.html?level=149992717&macro=1", kind: "level", frames: 1500, captures: [300, 900, 1499], at2x: { frames: 600, captures: [300, 599] }, lowend: { frames: 90, captures: [89] } },
+  // Real play: the game page, the level opened as a player opens it, the
+  // macro played by the mod menu's macro player. 60 frames more than the
+  // debug.html runs above for the first attempt's 1 s hold (120 for 2 s);
+  // those `warm` frames (the level standing still) run but are left out of
+  // the timings.
+  { name: "play-deadlocked", url: "/index.html", kind: "play", play: { level: 20 }, warm: 60, frames: 6060, captures: [460, 1860, 3660, 5460], lowend: { frames: 360, captures: [200, 359] } },
+  // GRIEF is a two-player level: its first attempt holds 2 s, for the guide.
+  { name: "play-grief", url: "/index.html", kind: "play", play: { level: 149992717, online: true }, warm: 120, frames: 1620, captures: [420, 1020, 1619], at2x: { frames: 720, captures: [420, 719] }, lowend: { frames: 210, captures: [209] } },
+  // Society, a level whose particles cost about a fifth of a weak machine's
+  // frame (under 5% on the two above), for what turning them off saves.
+  // Played to the official track, as play-grief is.
+  { name: "play-society", url: "/index.html", kind: "play", play: { level: 127323087, online: true }, warm: 120, frames: 1620, captures: [420, 1020, 1619], lowend: { frames: 240, captures: [239] } },
 ];
+// What the lowend profile runs, at its own frame counts (scenario.lowend).
+const LOWEND_SCENARIOS = ["menu", "deadlocked", "grief", "play-deadlocked", "play-grief", "play-society"];
+for (const sc of SCENARIOS) {
+  if (sc.name === "menu") sc.lowend = { frames: 300, captures: [30, 299] };
+  if (sc.name === "deadlocked") sc.lowend = { frames: 300, captures: [140, 299] };
+}
 
 // --- small helpers -------------------------------------------------------------
 
@@ -220,12 +364,22 @@ const BACKENDS = [
   { name: "egl (GPU)", flags: ["--use-gl=egl", "--ignore-gpu-blocklist"] },
   { name: "swiftshader (CPU)", flags: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] },
 ];
+/**
+ * The lowend profile's: SwiftShader, Chromium's software GL, so filling
+ * pixels costs CPU time the way it costs a weak GPU. Tried in order; the
+ * renderer string has to name SwiftShader for one to count.
+ */
+const SLOW_BACKENDS = [
+  { name: "swiftshader-angle", flags: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--enable-gpu", "--ignore-gpu-blocklist"] },
+  { name: "swiftshader-webgl", flags: ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-unsafe-swiftshader", "--enable-gpu"] },
+  { name: "swiftshader (CPU)", flags: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] },
+];
 
 class Browser {
-  static async launch(backendFlags) {
+  static async launch(backendFlags, chrome = CHROME) {
     const dir = mkdtempSync(join(tmpdir(), "gd-bench-profile-"));
     const proc = spawn(
-      CHROME,
+      chrome,
       [
         "--headless=new",
         "--remote-debugging-port=0",
@@ -345,21 +499,28 @@ async function probeBackend(browser) {
   }
 }
 
-async function launchWithBackend(only) {
-  const list = only ? BACKENDS.filter((b) => b.name.startsWith(only)) : BACKENDS;
-  for (const backend of list) {
-    let browser;
-    try {
-      browser = await Browser.launch(backend.flags);
-      const renderer = await probeBackend(browser);
-      if (renderer) return { browser, backend: backend.name, flags: backend.flags, renderer };
-      vlog(`${backend.name}: no WebGL2`);
-    } catch (e) {
-      vlog(`${backend.name}: ${e.message}`);
+async function launchWithBackend(only, slow) {
+  const all = slow ? SLOW_BACKENDS : BACKENDS;
+  const list = only ? [...BACKENDS, ...SLOW_BACKENDS].filter((b, i, a) => b.name.startsWith(only) && a.findIndex((x) => x.name === b.name) === i) : all;
+  for (const chrome of slow ? chromeCandidates() : [CHROME]) {
+    if (!existsSync(chrome)) continue;
+    for (const backend of list) {
+      let browser;
+      try {
+        browser = await Browser.launch(backend.flags, chrome);
+        const renderer = await probeBackend(browser);
+        if (renderer && (!slow || only || /swiftshader/i.test(renderer))) {
+          CHROME = chrome;
+          return { browser, backend: backend.name, flags: backend.flags, renderer };
+        }
+        vlog(`${chrome} ${backend.name}: ${renderer ? `not SwiftShader (${renderer})` : "no WebGL2"}`);
+      } catch (e) {
+        vlog(`${chrome} ${backend.name}: ${e.message}`);
+      }
+      await browser?.close();
     }
-    await browser?.close();
   }
-  throw new Error("No Chromium backend gave WebGL2.");
+  throw new Error(slow ? "No Chromium here gives WebGL2 on SwiftShader (tried: " + chromeCandidates().join(", ") + "); pass --chrome." : "No Chromium backend gave WebGL2.");
 }
 
 // --- the injected page harness ---------------------------------------------------
@@ -383,6 +544,17 @@ function pageHarness(CFG) {
     gl: [],
     marks: [],
   });
+
+  // index.html: a fresh save, with the run's settings, before the game reads
+  // it. (One browser runs every pass, and the game writes its save as it goes.)
+  if (CFG.kind !== "level") {
+    try {
+      localStorage.clear();
+      if (CFG.settings) localStorage.setItem("gd:save", JSON.stringify({ version: 3, settings: CFG.settings }));
+    } catch (e) {
+      B.error = `could not write the save: ${e}`;
+    }
+  }
 
   // Virtual clock: fixed epoch, frozen until the first frame, 1/60 s a frame.
   let vnow = 1000;
@@ -443,9 +615,55 @@ function pageHarness(CFG) {
     obj[method] = w;
   }
 
+  const menuUp = () => window.gd?.stack?.top?.name === "menu" && !!window.gd.ui;
+  let playStarted = false;
+  let playOpened = false;
+
+  /**
+   * Real play: from the main menu, the level opened with the call the level
+   * select's Play button makes (game.startLevel), or for an online level the
+   * one its page makes once downloaded (game.startOnlineLevel, the level read
+   * from test/levels as debug.html reads it), with test/macros/<id>.json in
+   * the mod menu's macro player.
+   */
+  async function startPlay() {
+    const gd = window.gd;
+    const id = CFG.play.level;
+    const { parseMacro } = await import("/src/debug/macro.ts");
+    const res = await fetch(`/test/macros/${id}.json`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`no macro for level ${id}`);
+    gd.mods.macro.macro = parseMacro(await res.text());
+    if (!gd.mods.macro.play()) throw new Error("the macro player did not start");
+    if (CFG.play.online) {
+      const { loadLevel } = await import("/src/level/decode.ts");
+      const [data, meta] = await Promise.all([fetch(`/test/levels/${id}.txt`), fetch(`/test/levels/${id}.json`)]);
+      if (!data.ok || !meta.ok) throw new Error(`level ${id} is not saved in test/levels`);
+      const raw = new TextDecoder("latin1").decode(new Uint8Array(await data.arrayBuffer()));
+      const info = await meta.json();
+      // The official track rather than the level's custom song: a custom song
+      // would be fetched through the online servers. The sound does not touch
+      // the simulation; the music volume is 0 anyway (see runPass).
+      info.song = { kind: "official", index: 0 };
+      await gd.startOnlineLevel(info, { ...(await loadLevel(raw)), capacity: info.capacity }, false);
+    } else {
+      await gd.startLevel(id, false);
+    }
+    playOpened = true;
+  }
+
   function isReady() {
     if (CFG.kind === "level") return (window.__gd?.levelReady ?? 0) > 0;
-    return window.gd?.stack?.top?.name === "menu" && !!window.gd.ui;
+    if (CFG.kind === "play") {
+      if (!playStarted) {
+        if (!menuUp()) return false;
+        playStarted = true;
+        startPlay().catch((e) => (B.error = String(e?.stack ?? e)));
+        return false;
+      }
+      const gd = window.gd;
+      return playOpened && !!gd.sim && gd.stack.top?.name === "play" && !gd.loading;
+    }
+    return menuUp();
   }
 
   function instrument() {
@@ -456,6 +674,15 @@ function pageHarness(CFG) {
       wrap(g.scene, "draw", "sceneDraw");
       const sim = g.sim;
       if (sim) wrap(sim, "step", "sim");
+    } else if (CFG.kind === "play") {
+      const g = window.gd;
+      wrap(g.stack, "update", "uiUpdate");
+      wrap(g.stack, "build", "uiBuild");
+      wrap(g.ui, "draw", "uiDraw");
+      wrap(g.scene, "tick", "sceneTick");
+      wrap(g.scene, "update", "sceneUpdate");
+      wrap(g.scene, "draw", "sceneDraw");
+      if (g.sim) wrap(g.sim, "step", "sim");
     } else {
       const g = window.gd;
       wrap(g.stack, "update", "uiUpdate");
@@ -489,8 +716,9 @@ function pageHarness(CFG) {
     }
   };
   const FIELDS = ["x", "y", "yVel", "xVel", "rotation", "mode", "speed", "dead", "finished", "onGround"];
+  const liveSim = () => (CFG.kind === "play" ? window.gd?.sim : window.__gd?.sim);
   function fingerprint() {
-    const sim = window.__gd?.sim;
+    const sim = liveSim();
     if (!sim) return;
     mix(sim.tick);
     for (const st of [sim.state, sim.state2]) {
@@ -505,6 +733,25 @@ function pageHarness(CFG) {
 
   const glCanvas = () => document.getElementById("gl");
   let glCtx = null;
+  const pixel = new Uint8Array(4);
+  const frameJs = CFG.frameJs ? new Function(CFG.frameJs) : null;
+
+  /**
+   * Waits for the frame's GPU work. "finish": gl.finish(). "readpixels":
+   * that, then one pixel of the drawing buffer read back, which cannot return
+   * before the frame is really drawn (a software GL or a driver may let finish
+   * return early).
+   */
+  function sync() {
+    const gl = (glCtx ??= glCanvas()?.getContext("webgl2") ?? null);
+    if (!gl) return;
+    gl.finish();
+    if (CFG.sync !== "readpixels") return;
+    const bound = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    if (bound) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    if (bound) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, bound);
+  }
 
   async function pump() {
     const captures = new Set(CFG.captures);
@@ -512,7 +759,8 @@ function pageHarness(CFG) {
       B.frame = f;
       vnow += STEP;
       if (f === 0) seed = CFG.seed >>> 0;
-      if (CFG.kind === "level") instrument(); // a restart makes a new sim
+      if (CFG.kind !== "menu") instrument(); // a restart makes a new sim
+      if (frameJs) frameJs();
       for (const k in acc) acc[k] = 0;
       const cbs = queue;
       queue = [];
@@ -524,19 +772,17 @@ function pageHarness(CFG) {
       for (const e of cbs) e.cb(vnow);
       const t1 = realNow();
       counting = false;
-      glCtx ??= glCanvas()?.getContext("webgl2") ?? null;
-      glCtx?.finish();
+      sync();
       const t2 = realNow();
-      const row = { f, js: t1 - t0, gpu: t2 - t1 };
+      const row = { f, js: t1 - t0, gpu: t2 - t1, frame: t2 - t0 };
       for (const k in acc) row[k] = acc[k];
       B.frames.push(row);
       if (CFG.countGL) B.gl.push({ ...glCounts });
-      if (CFG.kind === "level") fingerprint();
+      if (CFG.kind !== "menu") fingerprint();
       if (f === 0) B.firstFrameMs = realNow();
       if (captures.has(f)) {
         const c = glCanvas();
-        const g = CFG.kind === "level" ? window.__gd : null;
-        B.captures[f] = { png: c.toDataURL("image/png"), tick: g?.sim?.tick ?? null, hash: B.hash ?? null, w: c.width, h: c.height };
+        B.captures[f] = { png: c.toDataURL("image/png"), tick: CFG.kind !== "menu" ? (liveSim()?.tick ?? null) : null, hash: B.hash ?? null, w: c.width, h: c.height };
       }
       if (CFG.marks && (f === 0 || f === CFG.frames - 1)) performance.mark(`bench-${f === 0 ? "start" : "end"}`);
       await yieldTask();
@@ -554,6 +800,7 @@ function pageHarness(CFG) {
         if (hb) hb.checked = false;
       }
       instrument();
+      if (CFG.setupJs) new Function(CFG.setupJs)();
       B.released = true;
       // Give whatever the ready state kicked off a moment to land, so the
       // first frames do not depend on how fast the machine is.
@@ -573,8 +820,13 @@ async function runPass(browser, sc, dpr, opts) {
     await page.send("Page.enable");
     await page.send("Runtime.enable");
     await page.send("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: dpr, mobile: false });
-    // A fresh profile, so the save the main menu reads is the default one.
-    const cfg = { kind: sc.kind, frames: sc.frames, captures: sc.captures, seed: 12345, countGL: !!opts.count, marks: !!opts.count, settleMs: 300 };
+    if (CPU !== 1) await page.send("Emulation.setCPUThrottlingRate", { rate: CPU });
+    // The save the page boots with: the defaults, plus --settings. Real play
+    // also turns the sound down, since the music's beat pulses the picture by
+    // what the sound card happens to have played, which no two runs share.
+    // It has no other effect: the simulation never reads the sound.
+    const settings = sc.kind === "play" ? { musicVolume: 0, sfxVolume: 0, ...(SETTINGS ?? {}) } : SETTINGS;
+    const cfg = { kind: sc.kind, play: sc.play ?? null, frames: sc.frames, captures: sc.captures, seed: 12345, countGL: !!opts.count, marks: !!opts.count, settleMs: 300, settings, setupJs: SETUP_JS, frameJs: FRAME_JS, sync: SYNC };
     await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${pageHarness.toString()})(${JSON.stringify(cfg)});` });
     const errors = [];
     const off = browser.on((m) => {
@@ -601,7 +853,7 @@ async function runPass(browser, sc, dpr, opts) {
 
     const t0 = Date.now();
     await page.send("Page.navigate", { url: opts.origin + sc.url });
-    const limit = t0 + (opts.timeoutMs ?? Number(arg("timeout", 120000)));
+    const limit = t0 + Number(arg("timeout", PROFILES[PROFILE].timeoutMs));
     let st;
     for (;;) {
       st = await page.eval(`({ released: !!window.__bench?.released, done: !!window.__bench?.done, frame: window.__bench?.frame ?? -1, error: window.__bench?.error ?? null })`).catch(() => null);
@@ -614,9 +866,12 @@ async function runPass(browser, sc, dpr, opts) {
     const heap = await page.send("Runtime.getHeapUsage").catch(() => null);
     const result = await page.eval(`(() => {
       const B = window.__bench;
-      const g = window.__gd;
+      const g = window.__gd ?? window.gd;
+      const list = g?.scene?.list;
       return { frames: B.frames, gl: B.gl, captures: B.captures, readyAt: B.readyAt, firstFrameAt: B.firstFrameMs, isolated: self.crossOriginIsolated, physicsHash: B.hash ?? null,
         endTick: g?.sim?.tick ?? null, dead: g?.sim?.state?.dead ?? null, finished: g?.sim?.state?.finished ?? null,
+        attempt: window.gd?.run?.attempt ?? null,
+        drawList: list?.stats ? { ...list.stats, dynamicRun: list.dynamic?.length ?? null, hasLive: !!g.scene.live } : null,
         canvas: (() => { const c = document.getElementById('gl'); return c ? [c.width, c.height] : null; })() };
     })()`);
     let gc = null;
@@ -656,7 +911,7 @@ function countGc(events) {
 }
 
 function summarize(sc, timing, count) {
-  const fr = timing.frames;
+  const fr = timing.frames.filter((r) => r.f >= (sc.warm ?? 0));
   const keys = [...new Set(fr.flatMap((r) => Object.keys(r)))].filter((k) => k !== "f");
   const phases = {};
   for (const k of keys) phases[k] = stats(fr.map((r) => r[k] ?? 0));
@@ -686,11 +941,16 @@ function summarize(sc, timing, count) {
     wallMs: timing.wallMs,
     endTick: timing.endTick,
     physicsHash: timing.physicsHash,
-    physicsDeterministic: timing.physicsHash === count?.physicsHash,
+    physicsDeterministic: count ? timing.physicsHash === count.physicsHash : null,
+    warmFrames: sc.warm ?? 0,
     dead: timing.dead,
     finished: timing.finished,
     canvas: timing.canvas,
     longFrames: { over8: fr.filter((r) => r.js > 8).length, over16: fr.filter((r) => r.js > 16.7).length, over33: fr.filter((r) => r.js > 33.3).length },
+    // Whole frames (js + the GPU wait) over a 60 Hz and a 30 Hz budget.
+    longWholeFrames: { over16: fr.filter((r) => (r.frame ?? r.js + r.gpu) > 16.7).length, over33: fr.filter((r) => (r.frame ?? r.js + r.gpu) > 33.3).length },
+    attempt: timing.attempt ?? null,
+    drawList: timing.drawList ?? null,
     phases,
     heap: { endUsedMB: timing.heapEnd ? timing.heapEnd.usedSize / 1048576 : null, garbageKBPerFrame: gcFreed === null ? null : gcFreed / Math.max(1, fr.length) },
     timerIsolated: timing.isolated,
@@ -713,9 +973,12 @@ async function runScenario(browser, sc, dpr, outDir, origin) {
     log(`${t.frames.length} frames, ${(t.wallMs / 1000).toFixed(1)} s`);
     timings.push(t);
   }
-  process.stdout.write(`  ${tag}: counting pass… `);
-  const c = await runPass(browser, sc, dpr, { count: true, origin });
-  log(`${(c.wallMs / 1000).toFixed(1)} s`);
+  let c = null;
+  if (COUNT) {
+    process.stdout.write(`  ${tag}: counting pass… `);
+    c = await runPass(browser, sc, dpr, { count: true, origin });
+    log(`${(c.wallMs / 1000).toFixed(1)} s`);
+  }
   // With repeats, the timing pass whose average frame is the median one is kept.
   timings.sort((a, b) => stats(a.frames.map((x) => x.js)).avg - stats(b.frames.map((x) => x.js)).avg);
   const timing = timings[Math.floor(timings.length / 2)];
@@ -728,7 +991,7 @@ async function runScenario(browser, sc, dpr, outDir, origin) {
   sum.captures = [];
   for (const f of sc.captures) {
     const a = timing.captures[f];
-    const b = c.captures[f];
+    const b = c?.captures[f];
     if (!a) continue;
     const file = `${sc.name}@${dpr}x-f${String(f).padStart(5, "0")}.png`;
     savePng(join(dir, file), a.png);
@@ -752,18 +1015,23 @@ const f2 = (x) => (x === undefined || x === null ? "-" : Number(x).toFixed(2));
 
 function printSummary(results) {
   log("");
-  log("scenario            frames  load ms  js avg   p50    p95    p99    max   | sim    tick   upd    draw  | gpu avg | >16ms | garb KB/f   GCs(min/maj)  draws/f  gl calls/f");
+  log("scenario               frames  load ms  js avg   p50    p95    p99    max   | sim    tick   upd    draw  | gpu avg | frame avg  p95   >33ms | >16ms | garb KB/f   GCs(min/maj)  draws/f  gl calls/f");
   for (const r of results) {
     const p = r.phases;
     const g = (k, s = "avg") => f2(p[k]?.[s]);
     log(
-      `${`${r.name}@${r.dpr}x`.padEnd(19)} ${String(r.frames).padStart(6)} ${f2(r.loadMs).padStart(8)} ${g("js").padStart(6)} ${g("js", "p50").padStart(6)} ${g("js", "p95").padStart(6)} ${g("js", "p99").padStart(6)} ${g("js", "max").padStart(6)} | ${g("sim").padStart(6)} ${g("sceneTick").padStart(6)} ${(r.name === "menu" ? g("uiDraw") : g("sceneUpdate")).padStart(6)} ${g("sceneDraw").padStart(6)} | ${g("gpu").padStart(7)} | ${String(r.longFrames.over16).padStart(5)} | ${f2(r.heap.garbageKBPerFrame).padStart(10)}  ${r.gc ? `${r.gc.minor}/${r.gc.major}` : "-"}`.padEnd(0) +
+      `${`${r.name}@${r.dpr}x`.padEnd(22)} ${String(r.frames).padStart(6)} ${f2(r.loadMs).padStart(8)} ${g("js").padStart(6)} ${g("js", "p50").padStart(6)} ${g("js", "p95").padStart(6)} ${g("js", "p99").padStart(6)} ${g("js", "max").padStart(6)} | ${g("sim").padStart(6)} ${g("sceneTick").padStart(6)} ${(r.name === "menu" ? g("uiDraw") : g("sceneUpdate")).padStart(6)} ${g("sceneDraw").padStart(6)} | ${g("gpu").padStart(7)} | ${g("frame").padStart(9)} ${g("frame", "p95").padStart(6)} ${String(r.longWholeFrames?.over33 ?? "-").padStart(6)} | ${String(r.longFrames.over16).padStart(5)} | ${f2(r.heap.garbageKBPerFrame).padStart(10)}  ${r.gc ? `${r.gc.minor}/${r.gc.major}` : "-"}`.padEnd(0) +
         `${"".padStart(Math.max(0, 14 - (r.gc ? `${r.gc.minor}/${r.gc.major}`.length : 1)))}${f2(r.gl?.drawsPerFrame.avg).padStart(7)}  ${f2(r.gl?.callsPerFrame.avg).padStart(9)}`,
     );
   }
-  log("(ms per frame; sim = sim.step, tick = scene.tick, upd = scene.update (menu: ui.draw), draw = scene.draw; gpu = gl.finish after the frame)");
-  const physNondet = results.filter((r) => r.physicsHash !== null && r.physicsHash !== undefined && !r.physicsDeterministic).map((r) => `${r.name}@${r.dpr}x`);
+  log(`(ms per frame; sim = sim.step, tick = scene.tick, upd = scene.update (menu: ui.draw), draw = scene.draw; gpu = ${SYNC === "readpixels" ? "gl.finish + a 1-pixel readPixels" : "gl.finish"} after the frame; frame = js + gpu, >33ms counts whole frames over 33.3 ms)`);
+  for (const r of results) {
+    const d = r.drawList;
+    if (d) log(`  ${`${r.name}@${r.dpr}x`.padEnd(22)} draw list: ${d.sprites} sprites, ${d.dynamic} dynamic (culled where they are, not where they were built), live scene ${d.hasLive ? "yes" : "no"}${r.attempt !== null ? `; attempt ${r.attempt}` : ""}; end tick ${r.endTick}, finished ${r.finished}, dead ${r.dead}`);
+  }
+  const physNondet = results.filter((r) => r.physicsHash !== null && r.physicsHash !== undefined && r.physicsDeterministic === false).map((r) => `${r.name}@${r.dpr}x`);
   if (physNondet.length) log(`Physics hash differed between the two loads: ${physNondet.join(", ")}`);
+  if (!COUNT) log("(no counting pass: no GL call counts, GC trace or second-load determinism check; --count adds it)");
   const nondet = results.flatMap((r) => r.captures.filter((c) => c.deterministic === false).map((c) => `${r.name}@${r.dpr}x f${c.frame} (max diff ${c.determinism.maxDiff}, ${c.determinism.over2} px >2${c.determinism.sameTick ? "" : ", tick differs"})`));
   log(nondet.length ? `Not deterministic between two loads: ${nondet.join("; ")}` : "Every reference frame drew identically on both loads.");
 }
@@ -778,7 +1046,7 @@ function printCompare(base, cur, outDir, baseDir) {
   let gameplayChanged = 0;
   log("");
   log("before/after (ms per frame, lower is better)");
-  log("scenario            metric            before    after    change");
+  log("scenario               metric            before    after    change");
   const rows = [
     ["js avg", (r) => r.phases.js?.avg],
     ["js p50", (r) => r.phases.js?.p50],
@@ -789,7 +1057,9 @@ function printCompare(base, cur, outDir, baseDir) {
     ["scene.update", (r) => r.phases.sceneUpdate?.avg],
     ["scene.draw", (r) => r.phases.sceneDraw?.avg],
     ["ui.draw", (r) => r.phases.uiDraw?.avg],
-    ["gpu (finish)", (r) => r.phases.gpu?.avg],
+    ["gpu (sync)", (r) => r.phases.gpu?.avg],
+    ["frame avg", (r) => r.phases.frame?.avg],
+    ["frame p95", (r) => r.phases.frame?.p95],
     ["load ms", (r) => r.loadMs],
     ["garbage KB/frame", (r) => r.heap.garbageKBPerFrame],
     ["heap used MB (end)", (r) => r.heap.endUsedMB],
@@ -804,10 +1074,10 @@ function printCompare(base, cur, outDir, baseDir) {
     for (const [label, get] of rows) {
       const x = get(b), y = get(c);
       if ((x === undefined || x === null) && (y === undefined || y === null)) continue;
-      log(`${`${c.name}@${c.dpr}x`.padEnd(19)} ${label.padEnd(16)} ${f2(x).padStart(8)} ${f2(y).padStart(8)}   ${pct(x, y)}`);
+      log(`${`${c.name}@${c.dpr}x`.padEnd(22)} ${label.padEnd(16)} ${f2(x).padStart(8)} ${f2(y).padStart(8)}   ${pct(x, y)}`);
     }
     if (b.endTick !== c.endTick || b.finished !== c.finished || b.dead !== c.dead || b.physicsHash !== c.physicsHash) {
-      log(`${`${c.name}@${c.dpr}x`.padEnd(19)} GAMEPLAY CHANGED: end tick ${b.endTick} -> ${c.endTick}, finished ${b.finished} -> ${c.finished}, dead ${b.dead} -> ${c.dead}, physics hash ${b.physicsHash} -> ${c.physicsHash}`);
+      log(`${`${c.name}@${c.dpr}x`.padEnd(22)} GAMEPLAY CHANGED: end tick ${b.endTick} -> ${c.endTick}, finished ${b.finished} -> ${c.finished}, dead ${b.dead} -> ${c.dead}, physics hash ${b.physicsHash} -> ${c.physicsHash}`);
       gameplayChanged++;
     }
   }
@@ -827,33 +1097,61 @@ function printCompare(base, cur, outDir, baseDir) {
       const ok = d.maxDiff <= 2 && bc.tick === cap.tick && (bc.hash ?? null) === (cap.hash ?? null);
       if (!ok && !flaky) bad++;
       log(
-        `${cap.file.padEnd(36)} max ${String(d.maxDiff).padStart(3)}  >2: ${String(d.over2).padStart(7)}  any: ${String(d.anyDiff ?? "-").padStart(7)}  ${bc.tick !== cap.tick ? `tick ${bc.tick}->${cap.tick} ` : ""}${ok ? "same" : flaky ? "DIFFERS (frame not deterministic in one of the runs; ignore)" : `DIFFERS -> ${join(diffDir, cap.file)}`}`,
+        `${cap.file.padEnd(40)} max ${String(d.maxDiff).padStart(3)}  >2: ${String(d.over2).padStart(7)}  any: ${String(d.anyDiff ?? "-").padStart(7)}  ${bc.tick !== cap.tick ? `tick ${bc.tick}->${cap.tick} ` : ""}${ok ? "same" : flaky ? "DIFFERS (frame not deterministic in one of the runs; ignore)" : `DIFFERS -> ${join(diffDir, cap.file)}`}`,
       );
     }
   }
   log(bad ? `${bad} reference frame(s) changed.` : "Every deterministic reference frame matches the baseline (max channel diff <= 2).");
   log(gameplayChanged ? `${gameplayChanged} scenario(s) played differently.` : "Gameplay identical: same physics hash (every player state of every frame) and end state in every level.");
-  return bad + gameplayChanged;
+  return { bad, gameplayChanged };
 }
 
 // --- main ------------------------------------------------------------------------------
 
 async function main() {
   let base = null;
-  let scenarios = SCENARIOS;
-  let dprs = String(arg("dpr", "1,2")).split(",").map(Number).filter((x) => x > 0);
-  let dpr2Only = ["menu", "grief"]; // the 2x run covers these; the rest at 1x only
   if (COMPARE) {
     base = JSON.parse(readFileSync(join(COMPARE, "results.json"), "utf8"));
-    // Same scenarios, frames, captures and sizes as the baseline.
+    PROFILE = base.config.profile ?? "normal";
+  }
+  const prof = PROFILES[PROFILE];
+  if (!prof) throw new Error(`--profile is normal or lowend, not ${PROFILE}`);
+  const size = String(arg("size", `${prof.width}x${prof.height}`)).split("x").map(Number);
+  W = size[0];
+  H = size[1];
+  CPU = Number(arg("cpu", prof.cpu)) || 1;
+  SYNC = String(arg("sync", prof.sync));
+  COUNT = arg("no-count", false) ? false : arg("count", false) ? true : prof.count;
+  let scenarios = SCENARIOS;
+  let dprs = arg("dpr", null) ? String(arg("dpr")).split(",").map(Number).filter((x) => x > 0) : prof.dprs;
+  let dpr2Only = ["menu", "grief", "play-grief"]; // the 2x run covers these; the rest at 1x only
+  if (PROFILE === "lowend") {
+    // Its own short runs, every one at its devicePixelRatio.
+    scenarios = SCENARIOS.filter((s) => LOWEND_SCENARIOS.includes(s.name)).map(({ at2x, lowend, ...s }) => ({ ...s, ...lowend }));
+    dpr2Only = scenarios.map((s) => s.name);
+  }
+  if (COMPARE) {
+    // Same scenarios, frames, captures, sizes and machine as the baseline.
     scenarios = base.config.scenarios;
     dprs = [...new Set(base.results.map((r) => r.dpr))];
     dpr2Only = base.config.dpr2Only;
+    if (base.config.width) [W, H] = [base.config.width, base.config.height];
+    if (base.config.cpu) CPU = base.config.cpu;
+    if (base.config.sync) SYNC = base.config.sync;
+    if (base.config.count !== undefined && !arg("count", false) && !arg("no-count", false)) COUNT = base.config.count;
+    if (!arg("chrome", null) && base.config.chrome && existsSync(base.config.chrome)) CHROME = base.config.chrome;
     if (arg("repeat", null) === null && base.config.repeat) REPEAT = base.config.repeat;
+    const theirs = JSON.stringify({ settings: base.config.settings ?? null, setupJs: base.config.setupJs ?? null, frameJs: base.config.frameJs ?? null });
+    const ours = JSON.stringify({ settings: SETTINGS, setupJs: SETUP_JS, frameJs: FRAME_JS });
+    if (theirs !== ours) log(`Baseline ran with ${theirs}; this run with ${ours}.`);
   }
   const only = arg("only", null);
   if (only) scenarios = scenarios.filter((s) => String(only).split(",").includes(s.name));
   if (arg("frames", null)) scenarios = scenarios.map((s) => ({ ...s, frames: Number(arg("frames")), captures: s.captures.filter((c) => c < Number(arg("frames"))) }));
+  if (arg("captures", null)) {
+    const want = String(arg("captures")).split(",").map(Number).filter((x) => Number.isInteger(x) && x >= 0);
+    scenarios = scenarios.map(({ at2x, ...s }) => ({ ...s, captures: want.filter((c) => c < s.frames) }));
+  }
 
   try {
     const r = await fetch(BASE_URL + "/debug.html");
@@ -866,8 +1164,9 @@ async function main() {
   const started = Date.now();
   const proxy = arg("no-isolate", false) ? null : await startProxy(BASE_URL);
   const origin = proxy?.origin ?? BASE_URL;
-  const { browser, backend, renderer, flags } = await launchWithBackend(arg("backend", null));
+  const { browser, backend, renderer, flags } = await launchWithBackend(arg("backend", null), PROFILE === "lowend");
   log(`Chromium backend: ${backend} — ${renderer}`);
+  log(`Profile ${PROFILE}: ${W}x${H} at devicePixelRatio ${dprs.join(", ")}, CPU ${CPU}x slower, GPU wait by ${SYNC}${SETTINGS ? `; settings ${JSON.stringify(SETTINGS)}` : ""}${SETUP_JS ? `; setup-js ${SETUP_JS}` : ""}${FRAME_JS ? `; frame-js ${FRAME_JS}` : ""}`);
   log(`Writing to ${OUT}`);
   const results = [];
   try {
@@ -884,7 +1183,7 @@ async function main() {
   const out = {
     when: new Date().toISOString(),
     totalSeconds: (Date.now() - started) / 1000,
-    config: { url: BASE_URL, width: W, height: H, dprs, dpr2Only, repeat: REPEAT, backend, renderer, flags, chrome: CHROME, scenarios },
+    config: { url: BASE_URL, profile: PROFILE, width: W, height: H, cpu: CPU, sync: SYNC, count: COUNT, dprs, dpr2Only, repeat: REPEAT, backend, renderer, flags, chrome: CHROME, settings: SETTINGS, setupJs: SETUP_JS, frameJs: FRAME_JS, scenarios },
     results,
   };
   writeFileSync(join(OUT, "results.json"), JSON.stringify(out, null, 1));
@@ -892,8 +1191,9 @@ async function main() {
   log(`\nTook ${out.totalSeconds.toFixed(0)} s. Results: ${join(OUT, "results.json")}`);
   if (base) {
     if (base.config.renderer !== renderer) log(`Note: baseline ran on "${base.config.renderer}", this run on "${renderer}".`);
-    const bad = printCompare(base, out, OUT, resolve(COMPARE));
-    if (bad) process.exitCode = 2;
+    const { bad, gameplayChanged } = printCompare(base, out, OUT, resolve(COMPARE));
+    if (gameplayChanged) process.exitCode = 3;
+    else if (bad) process.exitCode = 2;
   }
 }
 

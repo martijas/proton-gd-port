@@ -1,5 +1,6 @@
 import { TICK_DT, type PlayerInput } from "../physics/types";
 import { ACTION, actionDown } from "../input/keybinds";
+import type { FrameBudget } from "./frameBudget";
 
 /**
  * Fixed-step game loop: the sim always advances in whole 240 Hz ticks, the
@@ -11,6 +12,8 @@ export class GameLoop {
   private last = 0;
   private raf = 0;
   private running = false;
+  /** When the next frame may draw, while `drawFps` caps drawing; NaN: the next frame draws and starts the count. */
+  private nextDraw = Number.NaN;
   /** Physics time scale (time warp trigger, slow-mo debug). */
   timeScale = 1;
   /** Never simulate more than this many seconds per frame. */
@@ -21,36 +24,70 @@ export class GameLoop {
   rafFrames = 0;
   /**
    * The most frames a second requestAnimationFrame draws; 0 draws every one.
-   * A skipped frame is not lost time: the next one simulates the ticks it
-   * owes, so the game runs at the same speed, only drawn less often.
+   * Only the drawing is capped: every frame still runs its ticks, so a press
+   * reaches the sim on the same frame, and at the same tick, as with no cap.
+   * The deadline carries over from one drawn frame to the next, so a faster
+   * screen gets an even cap (60 on a 75, 90 or 144 Hz screen, not 37.5, 45
+   * or 48 as gating on the time since the last drawn frame gave).
    */
-  maxFps = 0;
+  drawFps = 0;
+  /** Told about every requestAnimationFrame frame: when, whether it drew, and how long its work took. */
+  budget: FrameBudget | null = null;
 
   constructor(
     private readonly tick: () => void,
-    private readonly render: (alpha: number, dtSeconds: number) => void,
+    /** `draw` false: the frame's time still passes, but it puts nothing on the screen. */
+    private readonly render: (alpha: number, dtSeconds: number, draw: boolean) => void,
   ) {}
 
   start(): void {
     if (this.running) return;
     this.running = true;
     this.last = performance.now();
+    this.nextDraw = Number.NaN;
     const frame = (now: number) => {
       if (!this.running) return;
       this.rafFrames++;
-      // Half a millisecond of slack, so a 60 Hz cap on a 60 Hz screen never
-      // skips a frame for timer jitter.
-      if (this.maxFps <= 0 || now - this.last >= 1000 / this.maxFps - 0.5) this.advance(now);
+      const t0 = performance.now();
+      const draw = this.drawDue(now);
+      this.advance(now, draw);
+      this.budget?.frame(now, draw, performance.now() - t0);
       this.raf = requestAnimationFrame(frame);
     };
     this.raf = requestAnimationFrame(frame);
   }
 
   /**
-   * One frame of real time. Public so an external driver (setInterval when
-   * the embedding pane starves rAF) can keep the sim moving.
+   * Whether the frame at `now` draws under `drawFps`. Half a millisecond of
+   * slack, so a 60 cap on a 60 Hz screen never skips a frame for timer
+   * jitter. A drawn frame moves the deadline on a period from where it was,
+   * so a frame drawn late (as every other one is when 60 Hz falls on a 75 Hz
+   * screen) is made up by the next coming sooner: that is what makes the cap
+   * even. It never ends up more than a period after the frame, or the slack
+   * piles up on a screen a little faster than the cap (60.5 Hz, say) and
+   * skips a frame every few; nor before it, so a stall or a hidden tab is
+   * made up by one frame, not paid back in a burst.
    */
-  advance(now: number): void {
+  private drawDue(now: number): boolean {
+    if (this.drawFps <= 0) {
+      this.nextDraw = Number.NaN;
+      return true;
+    }
+    const period = 1000 / this.drawFps;
+    // The first capped frame draws; so does the first after the cap went up
+    // (its deadline was the slower cap's).
+    if (!(this.nextDraw <= now + period)) this.nextDraw = now;
+    if (now < this.nextDraw - 0.5) return false;
+    this.nextDraw = Math.min(Math.max(this.nextDraw + period, now), now + period);
+    return true;
+  }
+
+  /**
+   * One frame of real time. Public so an external driver (setInterval when
+   * the embedding pane starves rAF) can keep the sim moving; such a frame
+   * always draws.
+   */
+  advance(now: number, draw = true): void {
     if (!this.running) return;
     let dt = (now - this.last) / 1000;
     this.last = now;
@@ -62,7 +99,7 @@ export class GameLoop {
       this.tick();
       this.accumulator -= TICK_DT;
     }
-    this.render(this.accumulator / TICK_DT, dt);
+    this.render(this.accumulator / TICK_DT, dt, draw);
   }
 
   stop(): void {
@@ -77,7 +114,7 @@ export class GameLoop {
   /** Runs exactly n ticks now (frame-step debugging). */
   stepTicks(n: number): void {
     for (let i = 0; i < n; i++) this.tick();
-    this.render(0, 0);
+    this.render(0, 0, true);
   }
 }
 

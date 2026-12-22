@@ -654,6 +654,173 @@ export function bandUniforms(st: ShaderState, scene: BandScene, out: BandUniform
   return out;
 }
 
+/**
+ * The shader's effects, each one `if` in the game's source that is skipped
+ * unless its uniforms turn it on: the condition exactly as written there, how
+ * many times it is tested (the glitch twice, once to move a slice and once to
+ * offset a channel), and whether the band's uniforms make it true. `on` errs
+ * towards true, so NaN counts as on: a branch kept that the shader would have
+ * skipped draws the same, and one dropped that it would have run would not.
+ */
+export const EFFECT_GROUPS: readonly { name: string; cond: string; count: number; on(u: BandUniforms): boolean }[] = [
+  { name: "shock wave", cond: "_shockWaveTime > 0.0", count: 1, on: (u) => !(u.shockWaveTime <= 0) },
+  { name: "shock line", cond: "_shockLineTime != 0.0", count: 1, on: (u) => u.shockLineTime !== 0 },
+  { name: "bulge", cond: "_bulgeValue > 0.0", count: 1, on: (u) => !(u.bulgeValue <= 0) },
+  {
+    name: "pinch",
+    cond: "_pinchValue.x != 0.0 || _pinchValue.y != 0.0",
+    count: 1,
+    on: (u) => u.pinchValue[0] !== 0 || u.pinchValue[1] !== 0,
+  },
+  { name: "glitch", cond: "_glitchTop > 0.0", count: 2, on: (u) => !(u.glitchTop <= 0) },
+  { name: "split", cond: "_colmod != 1.0 || _rowmod != 1.0", count: 1, on: (u) => u.colmod !== 1 || u.rowmod !== 1 },
+  { name: "chromatic glitch", cond: "_cGRGBOffset != 0.0", count: 1, on: (u) => u.cGRGBOffset !== 0 },
+  {
+    name: "chromatic",
+    cond: "_chromaticXOff != 0.0 || _chromaticYOff != 0.0",
+    count: 1,
+    on: (u) => u.chromaticX !== 0 || u.chromaticY !== 0,
+  },
+  { name: "radial blur", cond: "_radialBlurValue != 0.0", count: 1, on: (u) => u.radialBlurValue !== 0 },
+  {
+    name: "motion blur",
+    cond: "_motionBlurValue.x != 0.0 || _motionBlurValue.y != 0.0",
+    count: 1,
+    on: (u) => u.motionBlurValue[0] !== 0 || u.motionBlurValue[1] !== 0,
+  },
+  { name: "grayscale", cond: "_grayscaleValue > 0.0", count: 1, on: (u) => !(u.grayscale <= 0) },
+  { name: "sepia", cond: "_sepiaValue > 0.0", count: 1, on: (u) => !(u.sepia <= 0) },
+  { name: "invert", cond: "_invertColorValue.a > 0.0", count: 1, on: (u) => !(u.invert[3] <= 0) },
+  { name: "hue", cond: "_hueShiftCosA != 0.0", count: 1, on: (u) => u.hueCos !== 0 },
+  { name: "edit colour", cond: "_colorChangeC.r > 0.0", count: 1, on: (u) => !(u.colorChangeC[0] <= 0) },
+  { name: "lens", cond: "_lensCircleStrength > 0.0", count: 1, on: (u) => !(u.lensStrength <= 0) },
+];
+
+/** Every effect on: the mask the full shader stands for. */
+export const ALL_EFFECTS = (1 << EFFECT_GROUPS.length) - 1;
+
+/** One bit per {@link EFFECT_GROUPS} entry, set when these uniforms turn it on. */
+export function effectMask(u: BandUniforms): number {
+  let mask = 0;
+  for (let i = 0; i < EFFECT_GROUPS.length; i++) if (EFFECT_GROUPS[i].on(u)) mask |= 1 << i;
+  return mask;
+}
+
+/** How many times `cond`, in its parentheses, appears in `source`. */
+function conditionCount(source: string, cond: string): number {
+  return source.split(`(${cond})`).length - 1;
+}
+
+/**
+ * Whether every effect's condition is in the source exactly as many times as
+ * expected, so a variant can be cut from it. A shader that differs in any of
+ * them only ever draws in full.
+ */
+export function variantsSupported(source: string): boolean {
+  return EFFECT_GROUPS.every((g) => conditionCount(source, g.cond) === g.count);
+}
+
+/**
+ * The game's fragment source (GLSL ES 1.00) with the condition of every
+ * effect not in `mask` replaced by `(false)`. Those branches are the ones the
+ * shader skips for uniforms with this mask anyway, so the variant draws the
+ * same pixels; the driver simply leaves the code out. Null for a source
+ * {@link variantsSupported} turns down.
+ */
+export function variantSource(source: string, mask: number): string | null {
+  if (!variantsSupported(source)) return null;
+  let out = source;
+  for (let i = 0; i < EFFECT_GROUPS.length; i++) {
+    if (mask & (1 << i)) continue;
+    out = out.split(`(${EFFECT_GROUPS[i].cond})`).join("(false)");
+  }
+  return out;
+}
+
+/** How many variants are kept built at once; the least recently drawn goes. */
+const MAX_VARIANTS = 8;
+
+/** What the band draws with: the full shader's {@link Program}, or a variant. */
+interface BandProgram {
+  readonly program: WebGLProgram;
+  use(): void;
+  location(name: string): WebGLUniformLocation | null;
+  linked(): boolean;
+}
+
+/** How many times a {@link QuietProgram} is asked before it checks its build. */
+const QUIET_ASKS = 3;
+
+/**
+ * A variant built where the browser cannot say whether a build is done
+ * without waiting for it (no KHR_parallel_shader_compile). Asked at once, the
+ * frame would stall for the whole compile; asked a few drawn frames later,
+ * the driver has long finished and the answer comes straight back. Until
+ * then the full shader draws.
+ */
+class QuietProgram implements BandProgram {
+  readonly program: WebGLProgram;
+  private shaders: WebGLShader[] | null;
+  private asks = QUIET_ASKS;
+  private readonly uniforms = new Map<string, WebGLUniformLocation | null>();
+
+  constructor(private readonly gl: WebGL2RenderingContext, vertexSource: string, fragmentSource: string) {
+    const program = gl.createProgram();
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    if (!program || !vs || !fs) throw new Error("screen effects variant: could not create a program");
+    gl.shaderSource(vs, vertexSource);
+    gl.compileShader(vs);
+    gl.shaderSource(fs, fragmentSource);
+    gl.compileShader(fs);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    this.program = program;
+    this.shaders = [vs, fs];
+  }
+
+  /** False for the first few asks, then whether it linked, throwing if it did not. */
+  linked(): boolean {
+    if (!this.shaders) return true;
+    if (this.asks-- > 0) return false;
+    const gl = this.gl;
+    const ok = gl.getProgramParameter(this.program, gl.LINK_STATUS) as boolean;
+    const log = ok ? "" : (gl.getProgramInfoLog(this.program) ?? "");
+    this.dropShaders();
+    if (!ok) {
+      gl.deleteProgram(this.program);
+      throw new Error(`screen effects variant: link failed\n${log}`);
+    }
+    return true;
+  }
+
+  use(): void {
+    this.gl.useProgram(this.program);
+  }
+
+  location(name: string): WebGLUniformLocation | null {
+    let at = this.uniforms.get(name);
+    if (at === undefined) {
+      at = this.gl.getUniformLocation(this.program, name);
+      this.uniforms.set(name, at);
+    }
+    return at;
+  }
+
+  /** Deletes the program, and its shaders if it was never checked. */
+  dispose(): void {
+    this.dropShaders();
+    this.gl.deleteProgram(this.program);
+  }
+
+  private dropShaders(): void {
+    if (!this.shaders) return;
+    for (const sh of this.shaders) this.gl.deleteShader(sh);
+    this.shaders = null;
+  }
+}
+
 export class ShaderBand {
   private program: Program | null = null;
   private loading: Promise<void> | null = null;
@@ -664,15 +831,27 @@ export class ShaderBand {
   private width = 0;
   private height = 0;
   private drawing = false;
+  /** The game's fragment source as fetched, which the variants are cut from; null when they cannot be. */
+  private source: string | null = null;
+  /** Whether the browser builds programs in the background (KHR_parallel_shader_compile). */
+  private parallel = false;
   /**
-   * The uniform locations of `program`, looked up the first time it draws
-   * rather than by name on every frame; `locationsOf` says which program
-   * they belong to, so a program built again gets its own.
+   * The shader cut down to the effects on, by {@link effectMask}, built in
+   * the background the first time a mask is drawn, in least recently drawn
+   * order. Until one is linked the full shader draws.
    */
-  private locations: BandLocations | null = null;
-  private locationsOf: Program | null = null;
+  private readonly variants = new Map<number, BandProgram>();
+  /**
+   * Each program's uniform locations, looked up the first time it draws
+   * rather than by name on every frame.
+   */
+  private readonly locations = new Map<BandProgram, BandLocations>();
 
-  constructor(private readonly ctx: GlContext) {}
+  constructor(private readonly ctx: GlContext) {
+    // Every program goes with the context; the scene loads the band again
+    // once it is back, and that builds them anew.
+    ctx.canvas.addEventListener("webglcontextlost", () => this.forget());
+  }
 
   /**
    * Fetches the game's shader and builds it, once. Until it is built, and if
@@ -692,11 +871,29 @@ export class ShaderBand {
   private async fetchAndBuild(): Promise<void> {
     try {
       const file = await fetchAsset<ShaderLayerFile>("shaderlayer.json");
-      this.program = new Program(this.ctx.gl, VERTEX, toGlsl300(file.fragment), "screen effects", true);
+      const gl = this.ctx.gl;
+      this.program = new Program(gl, VERTEX, toGlsl300(file.fragment), "screen effects", true);
+      this.parallel = gl.getExtension("KHR_parallel_shader_compile") !== null;
+      this.source = variantsSupported(file.fragment) ? file.fragment : null;
     } catch (e) {
       this.failed = true;
       console.warn("The screen effects could not be loaded", e);
     }
+  }
+
+  /** Lets go of every program and buffer the lost context took with it, so `load` builds them again. */
+  private forget(): void {
+    this.program = null;
+    this.source = null;
+    this.variants.clear();
+    this.locations.clear();
+    this.loading = null;
+    this.fbo = null;
+    this.texture = null;
+    this.vao = null;
+    this.width = 0;
+    this.height = 0;
+    this.drawing = false;
   }
 
   get ready(): boolean {
@@ -745,13 +942,14 @@ export class ShaderBand {
    */
   composite(u: BandUniforms, opaque: boolean): void {
     const gl = this.ctx.gl;
-    const p = this.program;
-    if (!p || !this.texture) return;
-    if (this.locationsOf !== p || !this.locations) {
-      this.locations = bandLocations(p);
-      this.locationsOf = p;
+    const full = this.program;
+    if (!full || !this.texture) return;
+    const p = this.variantFor(effectMask(u)) ?? full;
+    let at = this.locations.get(p);
+    if (!at) {
+      at = bandLocations(p);
+      this.locations.set(p, at);
     }
-    const at = this.locations;
     p.use();
     // The scratch unit, bound here every pass rather than once: it is shared
     // with the second font page, the middleground and every texture upload.
@@ -770,6 +968,69 @@ export class ShaderBand {
     // unit still holding it would be a feedback loop for the sprite shader,
     // which samples every unit.
     gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  /**
+   * The variant for `mask` once it is linked, or null to draw with the full
+   * shader: while it builds, for every effect on, and for good where no
+   * variant can be cut or one failed to build.
+   */
+  private variantFor(mask: number): BandProgram | null {
+    const source = this.source;
+    if (!source || mask === ALL_EFFECTS) return null;
+    let p = this.variants.get(mask);
+    try {
+      if (p) {
+        // Most recently drawn last.
+        this.variants.delete(mask);
+        this.variants.set(mask, p);
+        return p.linked() ? p : null;
+      }
+      const cut = variantSource(source, mask);
+      if (!cut) return null;
+      // In the background where the browser can; elsewhere checked a few
+      // frames on, so the first frame of an effect never waits for it.
+      const gl = this.ctx.gl;
+      const glsl = toGlsl300(cut);
+      p = this.parallel ? new Program(gl, VERTEX, glsl, "screen effects variant", true) : new QuietProgram(gl, VERTEX, glsl);
+      this.variants.set(mask, p);
+      this.evict();
+      return null;
+    } catch (e) {
+      // A variant the driver turns down turns them all off: the full shader
+      // already drew, so nothing looks different.
+      console.warn("The screen effects will draw in full", e);
+      this.dropVariants();
+      this.source = null;
+      return null;
+    }
+  }
+
+  /**
+   * Past {@link MAX_VARIANTS}, the least recently drawn variants that have
+   * finished building are deleted. One still building is left until it has,
+   * so its shaders are let go with it.
+   */
+  private evict(): void {
+    if (this.variants.size <= MAX_VARIANTS) return;
+    for (const [mask, p] of this.variants) {
+      if (this.variants.size <= MAX_VARIANTS) break;
+      if (!p.linked()) continue;
+      this.variants.delete(mask);
+      this.deleteVariant(p);
+    }
+  }
+
+  /** Deletes every variant, keeping the full shader. */
+  private dropVariants(): void {
+    for (const p of this.variants.values()) this.deleteVariant(p);
+    this.variants.clear();
+  }
+
+  private deleteVariant(p: BandProgram): void {
+    this.locations.delete(p);
+    if (p instanceof QuietProgram) p.dispose();
+    else this.ctx.gl.deleteProgram(p.program);
   }
 
   /** The render texture and its framebuffer, made or resized to the frame. */
@@ -894,7 +1155,7 @@ const BAND_UNIFORM_NAMES = [
 /** The band program's uniform locations by name, looked up once per program. */
 type BandLocations = Record<(typeof BAND_UNIFORM_NAMES)[number], WebGLUniformLocation | null>;
 
-function bandLocations(p: Program): BandLocations {
+function bandLocations(p: BandProgram): BandLocations {
   const at = {} as BandLocations;
   for (const name of BAND_UNIFORM_NAMES) at[name] = p.location(name);
   return at;

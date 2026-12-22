@@ -17,7 +17,7 @@ import { hostConfig } from "../../online/hostConfig";
 import { FRAMES, type FontName } from "../art";
 import { dropDown, label, listRowTint, NO_ART, openLink, shade, sizeOf, spriteButton, tableBars, tableRect, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Screen } from "../screen";
-import { gvOn, lowDetailOn, setGv, shopItemOwned, TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
+import { gvOn, performanceModeOn, setGv, shopItemOwned, TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
 import { pageArrows, TABBED, tabbedPanel, tabRow } from "../tabbedPopup";
 import { TextField } from "../textField";
 import { KeybindingsScreen } from "./keybindings";
@@ -42,7 +42,9 @@ function changeSettings(game: Game, mutate: (s: Settings) => void): void {
   const settings = game.save.get().settings;
   game.audio.setVolumes({ music: settings.musicVolume, sfx: settings.sfxVolume });
   game.audio.setMenuMusic(settings.menuMusic);
-  game.scene.particlesEnabled = settings.particles;
+  // Performance Mode turns particles off whatever the setting says; the
+  // game's applyMods keeps this right every frame, mods included.
+  game.scene.particlesEnabled = settings.particles && !performanceModeOn(settings);
   game.scene.effectsEnabled = settings.shaders;
   game.save.flush();
 }
@@ -1420,9 +1422,10 @@ const SFX_CREDITS = [
 ];
 
 /**
- * Support: the game's links, who made it, and Low Detail Mode, which here
- * turns off particles and shader effects together, and with them draws the
- * game more cheaply for a browser (schema.lowDetailOn, Game.applyLowDetail).
+ * Support: the game's links, who made it, and, where the game has its Low
+ * Detail Mode box, the port's Performance Mode: simpler visuals for a slower
+ * device, with the player's own Particles and Screen Effects left as they
+ * set them (schema.performanceModeOn, Game.applyPerformance).
  * [gdp SupportLayer::customSetup :372958, createToggleButton :372872]
  */
 export class SupportScreen extends SettingsDropDown {
@@ -1434,8 +1437,8 @@ export class SupportScreen extends SettingsDropDown {
     this.age += dt;
   }
 
-  private get lowDetail(): boolean {
-    return lowDetailOn(this.game.save.get().settings);
+  private get performance(): boolean {
+    return performanceModeOn(this.game.save.get().settings);
   }
 
   build(view: UiViewport): Widget[] {
@@ -1461,9 +1464,9 @@ export class SupportScreen extends SettingsDropDown {
 
     const boxX = cx - 160;
     const boxY = cy - 90;
-    out.push(...spriteButton(art, "lowDetail", boxX, boxY, this.lowDetail ? FRAMES.checkOn : FRAMES.checkOff, { scale: 0.8, sizeMult: 1.5 }));
+    out.push(...spriteButton(art, "performance", boxX, boxY, this.performance ? FRAMES.checkOn : FRAMES.checkOff, { scale: 0.8, sizeMult: 1.5 }));
     const boxW = sizeOf(art, FRAMES.checkOff, 0.8).w;
-    const text = "Low Detail Mode";
+    const text = "Performance Mode";
     out.push(label(art, text, boxX + boxW / 2 + 8, boxY, { scale: Math.min(0.35, art.fit?.("bigFont", text, 120, 0.35) ?? 0.35), anchorX: 0 }));
 
     // A word for the vault, faint in the corner until its secret is found:
@@ -1499,19 +1502,22 @@ export class SupportScreen extends SettingsDropDown {
       case "cocos":
         openLink("https://www.cocos2d-x.org");
         return true;
-      case "lowDetail": {
-        const on = !this.lowDetail;
+      case "performance": {
+        const on = !this.performance;
         changeSettings(this.game, (s) => {
-          s.particles = !on;
-          s.shaders = !on;
+          s.performanceMode = on;
         });
-        if (on) this.game.stack.push(new InfoScreen(this.game, "Low Detail Mode", "Turns off particles and screen effects, and draws the game at a lower resolution and no more than 60 times a second, so it runs faster. Levels play exactly the same."));
+        if (on) this.game.stack.push(new InfoScreen(this.game, "Performance Mode", PERFORMANCE_HINT));
         return true;
       }
     }
     return super.onPress(id);
   }
 }
+
+/** What Performance Mode does, shown when it is turned on. */
+export const PERFORMANCE_HINT =
+  "Runs the game faster on slower devices with simpler visuals: no particles, fewer screen effects, plain backgrounds, less decoration, and a lower resolution when needed. Levels play exactly the same. Some changes start with the next level you play.";
 
 /** One link's row. [2209 CustomListView::getCellHeight(0x20) = 24] */
 const LINK_ROW = 24;

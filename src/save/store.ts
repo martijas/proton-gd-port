@@ -87,6 +87,7 @@ function mergeSettings(raw: unknown, base: Settings): Settings {
     textureQuality: quality(raw, base.textureQuality),
     particles: bool(raw.particles, base.particles),
     shaders: bool(raw.shaders, base.shaders),
+    performanceMode: bool(raw.performanceMode, base.performanceMode),
     menuMusic: bool(raw.menuMusic, base.menuMusic),
     orbGuide: bool(raw.orbGuide, base.orbGuide),
     disablePortalGuide: bool(raw.disablePortalGuide, base.disablePortalGuide),
@@ -253,6 +254,16 @@ export function migrate(raw: unknown): SaveV1 {
     settings.showProgressBar = base.settings.showProgressBar;
     settings.showPercentage = base.settings.showPercentage;
   }
+  // Version 3: the Support page's Low Detail Mode box was exactly particles
+  // and shader effects both off, and it wrote both. Performance Mode takes its
+  // place and never writes them, so a player who had the box ticked gets the
+  // mode on and their two choices back on: unticking the mode later gives back
+  // everything, as unticking the old box did.
+  if (version < 3 && !settings.particles && !settings.shaders) {
+    settings.performanceMode = true;
+    settings.particles = true;
+    settings.shaders = true;
+  }
   const player = isObject(raw.player) ? raw.player : {};
   const icons = isObject(player.icons) ? player.icons : {};
   const levels: Record<string, LevelProgress> = {};
@@ -285,7 +296,7 @@ export function migrate(raw: unknown): SaveV1 {
   }
   const totals = isObject(raw.totals) ? raw.totals : {};
   return {
-    version: 2,
+    version: 3,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : base.createdAt,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : base.updatedAt,
     levels,

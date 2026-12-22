@@ -19,12 +19,13 @@ import { GlContext } from "../engine/gl/context";
 import { SpriteBatch } from "../engine/gl/spriteBatch";
 import { uploadTexture } from "../engine/gl/texture";
 import { GameLoop, InputState } from "../engine/loop";
+import { FrameBudget } from "../engine/frameBudget";
 import type { Level } from "../level/types";
 import { progressKey, type OnlineLevel } from "../online/api";
 import { loadHostConfig } from "../online/hostConfig";
 import { shouldExitHackedLevel } from "../physics/constants";
 import { createSim } from "../physics/index";
-import { prepareSim } from "../physics/sim";
+import { prepareSim, triggerIndexOf } from "../physics/sim";
 import { modesOf } from "../physics/levelModes";
 import { Mods } from "../mods/index";
 import { START_POS_ID } from "../physics/objectData";
@@ -36,7 +37,7 @@ import { Scene } from "../render/scene";
 import { levelFontName } from "../render/text";
 import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
-import { gvOn, LOW_DETAIL_FPS, lowDetailOn, shopItemOwned, TEXTURE_RES, type LevelProgress } from "../save/schema";
+import { gvOn, performanceModeOn, shopItemOwned, TEXTURE_RES, type LevelProgress } from "../save/schema";
 import { SaveStore } from "../save/store";
 import { DeathTrackerRun } from "../deathTracker/run";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
@@ -273,6 +274,13 @@ export class Game {
   readonly mods: Mods;
   readonly input = new InputState();
   readonly loop: GameLoop;
+  /**
+   * Performance Mode's own reckoning of how sharp and how often to draw.
+   * Public so the benchmark can pin a step (`gd.budget.pin(0.75)`).
+   */
+  readonly budget = new FrameBudget();
+  /** Whether Performance Mode was on at the last frame, to notice a change. */
+  private performanceWas = false;
 
   /**
    * These arrive during `boot`, and the loop is deliberately running before it
@@ -391,7 +399,7 @@ export class Game {
     this.view = viewportFor(canvas.clientWidth || 960, canvas.clientHeight || 540);
     this.loop = new GameLoop(
       () => this.tick(),
-      (alpha, dt) => this.render(alpha, dt),
+      (alpha, dt, draw) => this.render(alpha, dt, draw),
     );
   }
 
@@ -574,7 +582,7 @@ export class Game {
     this.mods.levelEntered();
     // Guide art is baked into the draw list; read the options before the bake.
     const settings = this.save.get().settings;
-    this.scene.lowDetail = lowDetailOn(settings);
+    this.scene.lowDetail = performanceModeOn(settings);
     // Audio Visualizer (0144), as the level is set up.
     // [gdp PlayLayer setup :462123-462124 -> GJBaseGameLayer::toggleAudioVisualizer]
     this.visualizer?.toggle(gvOn(settings, "0144"));
@@ -599,7 +607,17 @@ export class Game {
       this.scene.setFont(face);
       this.levelFace = face && face.levelFont.font !== ui.levelFont("bigFont")?.levelFont.font ? levelFontName(level.header.font) : null;
     }
-    await this.scene.setLevel(level, this.objects.render, this.atlas, null);
+    // No sim yet, but the draw list still needs the trigger index to gather
+    // what triggers move in from off screen; it is the one prepareSim and
+    // createSim take from the same memo below. A level it fails on is drawn
+    // without it and fails where it always has, in restart's createSim.
+    let index: ReturnType<typeof triggerIndexOf> | undefined;
+    try {
+      index = triggerIndexOf(level, this.objects.table);
+    } catch {
+      index = undefined;
+    }
+    await this.scene.setLevel(level, this.objects.render, this.atlas, null, index);
     // Every icon the level can turn the player into, loaded now rather than
     // on the first portal, so entering a mode never blinks the player out
     // while its image arrives.
@@ -693,6 +711,10 @@ export class Game {
   restart(): void {
     const run = this.run;
     if (!run) return;
+    // An attempt's start is a safe point for Performance Mode to try a
+    // sharper picture or more frames again. (A test's stand-in game, made
+    // without the constructor, has no budget.)
+    this.budget?.settle();
     const look = this.save.get().player;
     this.scene.player.choice = { ...look.icons };
     this.scene.player.glow = look.glow;
@@ -1490,13 +1512,18 @@ export class Game {
     if (place && this.placeCheckpoint()) this.autoPlacedTick = sim.tick;
   }
 
-  private render(frameAlpha: number, dt: number): void {
+  /**
+   * One display refresh, after its ticks. Everything that keeps time runs on
+   * every one; with `draw` false (Performance Mode's frame cap) only the
+   * picture is skipped, and the canvas keeps the last one drawn.
+   */
+  private render(frameAlpha: number, dt: number, draw = true): void {
     // Pinned to the latest tick whenever the simulation is not advancing, so a
     // frozen frame is drawn where the player actually is rather than sliding
     // back and forth between the last two ticks.
     this.layQueuedCheckpoint();
     const alpha = this.stepping ? frameAlpha : 1;
-    this.applyLowDetail();
+    this.applyPerformance(draw);
     this.view = viewportFor(this.gl.gl.drawingBufferWidth, this.gl.gl.drawingBufferHeight);
     this.uiInput.setViewport(this.view);
     this.scene.camera.setAspect(this.view.width, this.view.height);
@@ -1517,34 +1544,54 @@ export class Game {
     // Under the pause menu the level's own clock stops too, not only the
     // run: the colours, pulses, screen effects and particles hold still.
     this.scene.update(this.stack.freezesLevel ? 0 : dt);
-    if (this.sim && !this.loading) {
-      // Scene.draw clears to the level's own background colour itself.
-      this.scene.draw(alpha);
-    } else {
-      const bg = this.scene.backgroundColor;
-      this.gl.clear(bg.r, bg.g, bg.b);
+    if (draw) {
+      if (this.sim && !this.loading) {
+        // Scene.draw clears to the level's own background colour itself.
+        this.scene.draw(alpha);
+      } else {
+        const bg = this.scene.backgroundColor;
+        this.gl.clear(bg.r, bg.g, bg.b);
+      }
+      // After the level and its screen effects, so a shader trigger never warps
+      // the pause menu. Absent until the interface has loaded, which is the first
+      // thing boot does but still a few frames in.
+      const widgets = this.stack.build(this.view);
+      widgets.push(...this.noticeWidgets(), ...this.achievementWidgets());
+      this.ui?.draw(this.batch, this.view, widgets, (this.drawIconWidget ??= this.makeIconDrawer()), this.uiInput.heldId);
     }
-    // After the level and its screen effects, so a shader trigger never warps
-    // the pause menu. Absent until the interface has loaded, which is the first
-    // thing boot does but still a few frames in.
-    const widgets = this.stack.build(this.view);
-    widgets.push(...this.noticeWidgets(), ...this.achievementWidgets());
-    this.ui?.draw(this.batch, this.view, widgets, (this.drawIconWidget ??= this.makeIconDrawer()), this.uiInput.heldId);
     this.mods.frame();
   }
 
   /**
-   * Low Detail Mode's savings for a browser, on top of the particles and
-   * shader effects its box turns off: the picture drawn at the screen's base
-   * resolution (a high-DPI screen otherwise draws up to four times the
-   * pixels), and at most LOW_DETAIL_FPS frames a second on a faster screen.
-   * Neither changes how the level plays: the simulation keeps its own steps.
+   * Performance Mode's picture and frame savings (what the renderer leaves
+   * out is applyMods'): the picture drawn at the screen's base resolution
+   * rather than its high-DPI one, or lower when the device cannot keep up,
+   * and drawn at most PERFORMANCE_FPS times a second, or half the screen's
+   * rate when even that is too much (`budget`). The loop still runs every
+   * refresh and the sim its own steps, so nothing here changes how the level
+   * plays: only how often and how sharply it is drawn.
    */
-  private applyLowDetail(): void {
-    const low = lowDetailOn(this.save.get().settings);
-    this.gl.resize(low ? 1 : 2);
-    this.loop.maxFps = low ? LOW_DETAIL_FPS : 0;
+  private applyPerformance(draw: boolean): void {
+    const perf = performanceModeOn(this.save.get().settings);
+    // A fresh start each time the mode is turned on or off: what the budget
+    // learned belongs to the last stretch with the mode on.
+    if (perf !== this.performanceWas) {
+      this.performanceWas = perf;
+      this.budget.reset();
+    }
+    // The pause menu is a safe point: nothing is moving under the player, so
+    // a sharper picture or more frames can be tried again (an attempt's start
+    // is the other, in restart). Not the menus outside a level: they are so
+    // light that every probe would pass there, and each level would then
+    // start at full cost and have to learn its way back down.
+    if (this.sim && this.stack.freezesLevel) this.budget.settle();
+    this.loop.budget = perf ? this.budget : null;
+    this.loop.drawFps = perf ? this.budget.drawFps : 0;
+    // Only on a frame that draws: a resize clears the canvas, and a frame
+    // that skips its picture would show that blank.
+    if (draw) this.gl.resize(perf ? this.budget.scale : 2);
   }
+
 
   /** The mod menu's switches that the loop, the sound and the renderer read, set once a frame. */
   private applyMods(): void {
@@ -1558,9 +1605,12 @@ export class Game {
     this.loop.timeScale = speed * Math.max(1, warp);
     this.audio?.setMusicSpeed(mods.on("speedhackMusic") ? speed : 1);
     const settings = this.save.get().settings;
-    this.scene.particlesEnabled = settings.particles && !mods.on("noParticles");
+    // Performance Mode turns particles off and cuts back the renderer
+    // (`Scene.lowDetail`) without writing the player's own choices.
+    const perf = performanceModeOn(settings);
+    this.scene.particlesEnabled = settings.particles && !perf && !mods.on("noParticles");
     this.scene.effectsEnabled = settings.shaders && !mods.on("noShaders");
-    this.scene.lowDetail = lowDetailOn(settings);
+    this.scene.lowDetail = perf;
     this.scene.orbGuide = settings.orbGuide;
     this.scene.orbScale = !gvOn(settings, "0140");
     this.scene.triggerOrbScale = !gvOn(settings, "0141");

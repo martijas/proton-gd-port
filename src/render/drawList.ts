@@ -47,6 +47,7 @@ import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS, SHAPE } from "../engine/gl/spri
 import type { AtlasSet } from "../assets/atlas";
 import { frameSourceSize } from "../assets/atlasTypes";
 import type { ChildRecord, Cut, ObjectRecord } from "../assets/objectTypes";
+import type { ObjectKind } from "../physics/types";
 import type { HsvShift, Level, LevelObject } from "../level/types";
 import { OBJECT_KEY, objectFlag, objectInt } from "../level/decode";
 import { colourGroups, opacityGroups } from "./colourGroups";
@@ -551,6 +552,8 @@ export interface DrawListStats {
   skippedNoArt: number;
   /** Objects hidden in play, by key 135 or as editor-only: they may collide, but draw nothing. */
   hidden: number;
+  /** Decoration the level flags high detail (key 103), left out by DrawDetail.highDetail off. */
+  lowDetailHidden: number;
   missingFrames: number;
   wide: number;
   columns: number;
@@ -570,6 +573,36 @@ export interface DrawListStats {
   texts: number;
   skippedNoFont: number;
 }
+
+/**
+ * How much of a level the draw list carries, for Performance Mode. Both are
+ * read once, when the list is built. Leaving either out draws everything.
+ */
+export interface DrawDetail {
+  /**
+   * Off leaves out the decoration a level's creator flagged high detail (key
+   * 103). Only kind "decoration" goes, which has no hitbox: a flagged hazard,
+   * solid, slope, portal, orb, pad, pickup or trigger still draws. The game's
+   * own Low Detail option hides flagged objects of every kind, hazards
+   * included; this does not copy that.
+   */
+  highDetail: boolean;
+  /**
+   * Off drops object glow except on the invisible blocks, spikes, slopes and
+   * saws (INVISIBLE_IDS), as the game's low detail box does: their glow is
+   * most of what shows of them. Orbs, pads, portals and pickups keep theirs
+   * too. [GameObject::addGlow :165828-165831 (+928, the INVISIBLE_IDS flag)]
+   */
+  glow: boolean;
+}
+
+const FULL_DETAIL: DrawDetail = { highDetail: true, glow: true };
+
+/**
+ * The kinds that keep their glow with DrawDetail.glow off, on top of the
+ * game's own INVISIBLE_IDS: what the player plays with.
+ */
+const KEEP_GLOW_KINDS: ReadonlySet<ObjectKind> = new Set<ObjectKind>(["orb", "pad", "portal", "collectible"]);
 
 /** What the live simulation contributes to a frame. */
 export interface LiveScene {
@@ -2902,8 +2935,10 @@ export class DrawList {
     movingObjects?: ReadonlySet<number>,
     /** The coins the player already has, by object index (coins.ts ownedCoins): drawn dull. */
     ownedCoins?: ReadonlySet<number>,
+    /** What Performance Mode leaves out. Defaults to everything drawn. */
+    detail?: DrawDetail,
   ): DrawList {
-    return buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides, movingObjects, ownedCoins);
+    return buildDrawList(level, render, atlas, colors, movingGroups, entities, font, guides, movingObjects, ownedCoins, detail);
   }
 }
 
@@ -3117,6 +3152,7 @@ function buildDrawList(
   guides?: { orb?: boolean; portal?: boolean },
   movingObjects?: ReadonlySet<number>,
   ownedCoins?: ReadonlySet<number>,
+  detail: DrawDetail = FULL_DETAIL,
 ): DrawList {
   const orbGuide = guides?.orb === true;
   const portalGuide = guides?.portal !== false;
@@ -3127,6 +3163,7 @@ function buildDrawList(
     skippedTriggers: 0,
     skippedNoArt: 0,
     hidden: 0,
+    lowDetailHidden: 0,
     missingFrames: 0,
     wide: 0,
     columns: 0,
@@ -3170,6 +3207,15 @@ function buildDrawList(
       stats.hidden++;
       continue;
     }
+    // High detail (key 103) decoration, with Performance Mode: left out the
+    // way a hidden object is, art, detail, children and glow together. Only
+    // decoration, which has no hitbox (its kind is the sim table's, from the
+    // same records); the object stays in level.objects, so its groups and
+    // what triggers do with it are unchanged. (DrawDetail.highDetail)
+    if (!detail.highDetail && record.k === "decoration" && objectFlag(object, OBJECT_KEY.highDetail)) {
+      stats.lowDetailHidden++;
+      continue;
+    }
     stats.objects++;
     const i = object.index;
     const angles = loadAngles(object);
@@ -3211,7 +3257,7 @@ function buildDrawList(
       objects.hoverY[i] = root.d;
     }
     const first = pending.length;
-    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide, ownedCoins?.has(i) === true);
+    emit(object, record, root, pending, stats, atlas, colors, i, objects, anims, variable, rodBall, entities, font, orbGuide, portalGuide, ownedCoins?.has(i) === true, detail.glow);
     const pulse = pulseKindOf(object);
     for (let p = first; p < pending.length; p++) pending[p].pulse ??= pulse;
   }
@@ -3931,6 +3977,8 @@ function emit(
   portalGuide = true,
   /** A coin the player already has. */
   owned = false,
+  /** Off keeps glow only on INVISIBLE_IDS and KEEP_GLOW_KINDS. (DrawDetail.glow) */
+  allGlow = true,
 ): void {
   // What push draws with. A portal's back half and a linked teleport's exit
   // are objects of their own in the game, with batches, a place and a colour
@@ -3986,8 +4034,12 @@ function emit(
     anims.push({ timing: animTiming, memo: animMemo() });
   }
   // Key 96 hides the object's glow. [objectFromVector :184210-184213 (+876);
-  //  GameObject::setVisible :164695-164705]
-  const glows = !objectFlag(object, OBJECT_KEY.noGlow);
+  //  GameObject::setVisible :164695-164705] With DrawDetail.glow off only
+  // the invisible objects (whose glow is most of what shows of them), orbs,
+  // pads, portals and pickups keep theirs. [addGlow :165828-165831 (+928)]
+  const glows =
+    !objectFlag(object, OBJECT_KEY.noGlow) &&
+    (allGlow || INVISIBLE_IDS.has(object.id) || KEEP_GLOW_KINDS.has(record.k));
   const spins = objects.spinSpeed[order] !== 0;
   // 2892/2893 hide the object's own sprite (+471) and animate a tagged copy;
   // the tables still carry both, so the main one is skipped here.

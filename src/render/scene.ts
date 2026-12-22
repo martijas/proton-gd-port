@@ -52,6 +52,7 @@ import {
   effectiveZOrder,
   LAYERS_BEHIND,
   layerOfPart,
+  lowDetailShader,
   OBJECT_Z,
   SCENE_PART,
   SCENE_PARTS,
@@ -76,6 +77,7 @@ import { DEATH_SHAKE_SECONDS, DEATH_SHAKE_STRENGTH, DeathEffects, deathShakeOffs
 import { objectFlag, OBJECT_KEY } from "../level/decode";
 import type { ParticleDef, BakedQuad, ParticleScene } from "./particles";
 import type { TriggerRuntime } from "../triggers/runtime";
+import type { TriggerIndex } from "../triggers/spec";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { CHECKPOINT_BOLT, CHECKPOINT_BOLT_ABOVE, CHECKPOINT_BOLT_LEFT, CHECKPOINT_BOLT_RIGHT, Lightning, SIZE_BOLT, SIZE_BOLT_MINI, SIZE_BOLT_NORMAL, TELEPORT_BOLT, flashColour } from "./lightning";
 import { SPEED_BURST_RIGHT, SpeedBursts, speedEffectName } from "./speedBurst";
@@ -294,8 +296,14 @@ export class Scene {
   /** The streaks a speed change throws across the screen (speedBurst.ts). */
   private readonly speedBursts = new SpeedBursts();
   /**
-   * The game's Low Detail Mode (GameManager +669), which leaves out the
-   * bolts and the speed streaks.
+   * Performance Mode (performanceModeOn), set by the game every frame and
+   * before setLevel. It is the game's own box, GameManager +669 (saved as
+   * "performanceMode"), which leaves out the gravity effect, the spider dash's
+   * extras, the teleport bolts, the built-in particle systems and the glitter;
+   * the port's mode also draws a plain sky, fewer screen effects
+   * (lowDetailShader) and, from the next setLevel, no high-detail decoration
+   * and less glow. All of it is how things look: nothing the player plays
+   * against moves or goes.
    */
   lowDetail = false;
   /** The lines a gravity change sweeps across the screen (gravityEffect.ts). */
@@ -380,10 +388,15 @@ export class Scene {
     if (atlas.atlases.length > MAX_SHEETS) {
       console.warn(`${atlas.atlases.length} sheets but only ${MAX_SHEETS} texture units are used`);
     }
-    // Decoded for the upload alone (AtlasSet.bitmap), uploaded in order, then let go.
-    const sources = await Promise.all(Array.from({ length: count }, (_, i) => atlas.bitmap(i)));
-    this.textures = sources.map((source) => uploadTexture(gl, source));
-    for (const source of sources) releaseSource(source);
+    // Decoded for the upload alone (AtlasSet.bitmap), uploaded as each
+    // arrives, then let go: a sheet is tens of megabytes decoded, so at most
+    // SHEET_DECODES are held at once rather than all of them. Each lands in its
+    // own slot whatever order they finish in.
+    this.textures = await decodeSheets(count, (i) => atlas.bitmap(i), (source) => {
+      const texture = uploadTexture(gl, source);
+      releaseSource(source);
+      return texture;
+    });
     this.batch.bindSheets(this.textures);
     // Again after a context loss: the scenery's textures went with it.
     this.scenery?.forgetTextures();
@@ -683,8 +696,25 @@ export class Scene {
     );
   }
 
-  /** Expands a level into sprites. The slow part of changing level, about a frame's worth. */
-  async setLevel(level: Level, render: (id: number) => ObjectRecord | undefined, atlas: AtlasSet, sim?: Sim | null): Promise<DrawListStats> {
+  /**
+   * Expands a level into sprites. The slow part of changing level, about a frame's worth.
+   *
+   * `index` is the level's trigger index for a caller with no sim to hand it
+   * (the play screen keeps its sim to itself): without one the draw list
+   * takes every object as fixed and culls one a trigger moves in from
+   * off-screen by where it was placed. A sim's own index wins.
+   *
+   * What lowDetail is now decides the list's detail (DrawDetail): Performance
+   * Mode leaves out the creator's high-detail decoration and most glow until
+   * the next setLevel, since the list is baked here.
+   */
+  async setLevel(
+    level: Level,
+    render: (id: number) => ObjectRecord | undefined,
+    atlas: AtlasSet,
+    sim?: Sim | null,
+    index?: TriggerIndex,
+  ): Promise<DrawListStats> {
     const started = performance.now();
     this.level = level;
     this.pickups.forgetLevel();
@@ -696,7 +726,7 @@ export class Scene {
     this.backgroundDrift.reset();
     this.middlegroundDrift.reset();
     this.colors ??= ColorTable.resolve(level.header);
-    const index = sim?.triggers.index;
+    const idx = sim?.triggers.index ?? index;
     // The beasts have to be in hand before the bake: their limbs are baked into
     // the same sorted array as everything else, so they cannot arrive later
     // without rebuilding it.
@@ -711,15 +741,16 @@ export class Scene {
       render,
       atlas,
       this.colors,
-      index?.movingGroups,
+      idx?.movingGroups,
       this.entities,
       this.font,
       {
         orb: this.orbGuide,
         portal: this.portalGuide,
       },
-      index?.carriedObjects,
+      idx?.carriedObjects,
       this.ownedCoinSet,
+      { highDetail: !this.lowDetail, glow: !this.lowDetail },
     );
     this.player.setAtlas(atlas);
     this.sheetAtlas = atlas;
@@ -1714,7 +1745,10 @@ export class Scene {
       const flash = this.lightning.flashing;
       if (this.scenery) this.scenery.flash = flash;
       const bg = flash ? flashColour(this.colors.get(CHANNEL.BG), false) : this.colors.get(CHANNEL.BG);
-      this.background = { r: bg.r / 255, g: bg.g / 255, b: bg.b / 255 };
+      // Performance Mode's plain sky (drawPart) is this colour alone, shaded
+      // by the background art's mean so it stays about as bright as the art.
+      const mean = this.lowDetail ? this.scenery?.backdropMean : null;
+      this.background = mean ? plainSky(bg, mean) : { r: bg.r / 255, g: bg.g / 255, b: bg.b / 255 };
     }
     gl.clear(this.background.r, this.background.g, this.background.b);
     if (!this.list) return;
@@ -1773,8 +1807,11 @@ export class Scene {
 
     // The screen effects, when any is on: the band of layers they reach is
     // drawn into a texture of its own and back through the shader, between
-    // what lies below it and what lies above.
-    const st = this.effectsEnabled && this.band?.ready ? this.live?.triggers.visual.shader : undefined;
+    // what lies below it and what lies above. Performance Mode keeps fewer
+    // (lowDetailShader), asked once a frame: the band and its composite both
+    // read the reduced state through this.split.
+    const raw = this.effectsEnabled && this.band?.ready ? this.live?.triggers.visual.shader : undefined;
+    const st = raw && this.lowDetail ? lowDetailShader(raw) : raw;
     this.split = st && shaderActive(st) ? st : null;
     this.phase = 0;
 
@@ -1976,7 +2013,10 @@ export class Scene {
     batch.setMirror(scenery ? 0 : this.frameFlip);
     switch (part) {
       case SCENE_PART.BACKGROUND:
-        this.drawBackdrop();
+        // Performance Mode leaves the art out: the clear colour (or an opaque
+        // band's) is the sky. Its drift still steps, so turning the mode off
+        // puts the art where it would have been.
+        if (!this.lowDetail) this.drawBackdrop();
         this.drawGradients(GRADIENT_SLOT.BACKGROUND);
         return;
       case SCENE_PART.MIDDLEGROUND:
@@ -2808,6 +2848,50 @@ const DEFAULT_ICON_1: Rgb = { r: 0, g: 255, b: 119 };
 const DEFAULT_ICON_2: Rgb = { r: 0, g: 187, b: 255 };
 const WHITE: Rgb = { r: 255, g: 255, b: 255 };
 const WHITE_RGB: Rgb = { r: 255, g: 255, b: 255 };
+
+/** How many sheets loadSheets decodes at once. */
+export const SHEET_DECODES = 3;
+
+/**
+ * Decodes `count` sheets with at most `limit` in flight, handing each to
+ * `upload` as it arrives and keeping the result in its own slot by index. A
+ * failed decode rejects the whole load, as Promise.all did, and stops the
+ * rest from starting.
+ */
+export async function decodeSheets<S, T>(
+  count: number,
+  decode: (i: number) => Promise<S>,
+  upload: (source: S, i: number) => T,
+  limit: number = SHEET_DECODES,
+): Promise<T[]> {
+  const out = new Array<T>(count);
+  let next = 0;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    while (next < count && !failed) {
+      const i = next++;
+      try {
+        out[i] = upload(await decode(i), i);
+      } catch (e) {
+        // The others start no new decode once one has failed.
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, count) }, worker));
+  return out;
+}
+
+/**
+ * Performance Mode's sky: the background channel (0..255, flash already
+ * applied) times the background art's mean (SceneryRenderer.backdropMean),
+ * 0..1 — the colour the textured sky averages to, since the sprite shader
+ * multiplies the art by the same tint.
+ */
+export function plainSky(bg: Rgb, mean: { r: number; g: number; b: number }): { r: number; g: number; b: number } {
+  return { r: (bg.r / 255) * mean.r, g: (bg.g / 255) * mean.g, b: (bg.b / 255) * mean.b };
+}
 
 function isBlack(c: Rgb): boolean {
   return c.r === 0 && c.g === 0 && c.b === 0;

@@ -187,6 +187,14 @@ export const OBJECT_KEY = {
   /** No glow (+876). */
   noGlow: 96,
   /**
+   * High detail (+1087). With the game's Low Detail option on, objectFromVector
+   * drops the object, whatever its kind. The port reads it only for
+   * Performance Mode, which leaves out flagged decoration alone. (DrawDetail)
+   * [objectFromVector :183875-183891, :184008; SetupObjectOptionsPopup::onHighDetail
+   *  :595551-595575]
+   */
+  highDetail: 103,
+  /**
    * A turning object's own speed in degrees a second (+1204, atof) and its
    * off switch (+1200). [EnhancedGameObject::customObjectSetup :181789-181798]
    */

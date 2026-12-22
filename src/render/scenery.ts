@@ -534,6 +534,64 @@ export function backdropPlacement(
   };
 }
 
+/** A colour as 0..1 per channel. */
+export interface BackdropMean {
+  r: number;
+  g: number;
+  b: number;
+}
+
+/** The side of the square an image is shrunk to for its mean (imageMean). */
+export const MEAN_SIZE = 16;
+
+/**
+ * The mean of `size`² RGBA pixels, 0..1 per channel, straight sRGB values as
+ * the sprite shader multiplies them. A transparent pixel counts as what it
+ * covers nothing of, so the mean is over the opaque share; all transparent
+ * is null.
+ */
+export function pixelMean(data: Uint8ClampedArray | Uint8Array): BackdropMean | null {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let a = 0;
+  for (let i = 0; i + 3 < data.length; i += 4) {
+    const w = data[i + 3]! / 255;
+    r += data[i]! * w;
+    g += data[i + 1]! * w;
+    b += data[i + 2]! * w;
+    a += w;
+  }
+  if (a <= 0) return null;
+  return { r: r / a / 255, g: g / a / 255, b: b / a / 255 };
+}
+
+/**
+ * An image's mean colour: drawn into a MEAN_SIZE square with smoothing at its
+ * best, which averages each cell, then read back. Null with no canvas to draw
+ * into (node) or when the draw fails.
+ */
+export function imageMean(image: CanvasImageSource): BackdropMean | null {
+  try {
+    let ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+    if (typeof OffscreenCanvas !== "undefined") {
+      ctx = new OffscreenCanvas(MEAN_SIZE, MEAN_SIZE).getContext("2d", { willReadFrequently: true });
+    } else if (typeof document !== "undefined") {
+      const canvas = document.createElement("canvas");
+      canvas.width = MEAN_SIZE;
+      canvas.height = MEAN_SIZE;
+      ctx = canvas.getContext("2d", { willReadFrequently: true });
+    }
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(image, 0, 0, MEAN_SIZE, MEAN_SIZE);
+    return pixelMean(ctx.getImageData(0, 0, MEAN_SIZE, MEAN_SIZE).data);
+  } catch {
+    return null;
+  }
+}
+
 export class SceneryRenderer {
   private line: GroundLine | null = null;
   private shadow: GroundShadowArt | null = null;
@@ -616,9 +674,35 @@ export class SceneryRenderer {
   /** Swap the background mid-level (Change Background, 3029). */
   async setBackground(scenery: Scenery, index: number): Promise<WebGLTexture | null> {
     const entry = scenery.background(index);
-    this.background = await this.makeTile(scenery, entry, SHEET_BACKGROUND);
+    const tile = await this.makeTile(scenery, entry, SHEET_BACKGROUND);
+    // Already loaded by makeTile (Scenery.image is cached): no second fetch.
+    const image = tile && entry ? await scenery.image(entry) : null;
+    this.background = tile;
+    this.backdrop = image && entry ? { path: entry.image, image } : null;
     this.backgroundMirrors = !backgroundRepeats(index);
     return this.background?.texture ?? null;
+  }
+
+  /** The background art now shown, kept so its mean is worked out only when asked for. */
+  private backdrop: { path: string; image: HTMLImageElement } | null = null;
+  /** Each background image's mean, worked out once by its path. */
+  private readonly means = new Map<string, BackdropMean | null>();
+
+  /**
+   * The background art's mean colour, 0..1 per channel, which Performance
+   * Mode's plain sky shades the background channel by (Scene plainSky); null
+   * with no art or where it could not be measured. Worked out the first time
+   * it is asked for, so with the mode off nothing is measured.
+   */
+  get backdropMean(): BackdropMean | null {
+    const b = this.backdrop;
+    if (!b) return null;
+    let mean = this.means.get(b.path);
+    if (mean === undefined) {
+      mean = imageMean(b.image);
+      this.means.set(b.path, mean);
+    }
+    return mean;
   }
 
   /** Swap the ground mid-level (Change Ground, 3030). */

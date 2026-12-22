@@ -77,6 +77,13 @@ export interface Settings {
   textureQuality: TextureQuality;
   particles: boolean;
   shaders: boolean;
+  /**
+   * Performance Mode, the Support page's box: the port's own savings for a
+   * slower device, all in how the game looks and none in how it plays. It
+   * never writes `particles` or `shaders`; while it is on, the game reads past
+   * them (Game.applyPerformance, Game.applyMods). See `performanceModeOn`.
+   */
+  performanceMode: boolean;
   /** Whether the menus play their loop. [gdp OptionsLayer::onMenuMusic, gv 0122 inverted] */
   menuMusic: boolean;
   /**
@@ -274,8 +281,12 @@ export interface Totals {
 }
 
 export interface SaveV1 {
-  /** 2 since the pause menu's options could set the bar and the percentage; see `migrate`. */
-  version: 2;
+  /**
+   * 2 since the pause menu's options could set the bar and the percentage, 3
+   * since Performance Mode took over from the old Low Detail Mode box; see
+   * `migrate`.
+   */
+  version: 3;
   createdAt: string;
   updatedAt: string;
   levels: Record<string, LevelProgress>;
@@ -431,18 +442,19 @@ export function emptyProgress(): LevelProgress {
 }
 
 /**
- * Low Detail Mode, as the Support page's box shows it: particles and shader
- * effects both off. The port's box is not the game's: rather than what the
- * game's leaves out for cocos2d, it also turns on savings for a browser
- * (Game.applyLowDetail): the picture drawn at the screen's base resolution
- * rather than its high-DPI one, and at most LOW_DETAIL_FPS frames a second.
+ * Performance Mode, as the Support page's box shows it. It is the port's own,
+ * not the game's box of the same save name (+669, which the renderer's
+ * `Scene.lowDetail` copies): on top of what that one leaves out, it hides the
+ * level's flagged decoration, drops most glow and screen effects, plains the
+ * sky, draws at most PERFORMANCE_FPS frames a second and at the screen's base
+ * resolution or lower (Game.applyPerformance). Nothing it does reaches the sim.
  */
-export function lowDetailOn(s: Settings): boolean {
-  return !s.particles && !s.shaders;
+export function performanceModeOn(s: Settings): boolean {
+  return s.performanceMode;
 }
 
-/** Low Detail Mode's frame cap: a fast screen is drawn no faster than this. */
-export const LOW_DETAIL_FPS = 60;
+/** Performance Mode's frame cap: a fast screen is drawn no faster than this. Every refresh still steps the game. */
+export const PERFORMANCE_FPS = 60;
 
 export function defaultSettings(): Settings {
   return {
@@ -456,6 +468,7 @@ export function defaultSettings(): Settings {
     textureQuality: "high",
     particles: true,
     shaders: true,
+    performanceMode: false,
     menuMusic: true,
     orbGuide: false,
     disablePortalGuide: false,
@@ -475,7 +488,7 @@ export function defaultSettings(): Settings {
 export function defaultSave(): SaveV1 {
   const now = new Date().toISOString();
   return {
-    version: 2,
+    version: 3,
     createdAt: now,
     updatedAt: now,
     levels: {},

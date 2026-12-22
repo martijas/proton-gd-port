@@ -1165,3 +1165,75 @@ export function cloneShaderState(st: ShaderState): ShaderState {
     s: { ...st.s },
   };
 }
+
+/**
+ * The slots Performance Mode sets back to "off" on every band: the effects
+ * that only move, smear, tile or shake the picture (chromatic, radial and
+ * motion blur, bulge, pinch, split screen, shock wave and line, glitch). With
+ * none of them on, everything is drawn where it really is.
+ */
+const LOW_DETAIL_ZERO: readonly number[] = [
+  TWEEN.CHROMATIC_X, TWEEN.CHROMATIC_Y, TWEEN.RADIAL, TWEEN.MOTION_X, TWEEN.MOTION_Y, TWEEN.BULGE,
+  TWEEN.PINCH_X, TWEEN.PINCH_Y, TWEEN.SPLIT_ROWS, TWEEN.SPLIT_COLS, TWEEN.SW_STRENGTH, TWEEN.SL_STRENGTH,
+  TWEEN.GLITCH,
+];
+/** Pixelate, whose "off" is any scale of 1 or less (the reset leaves 0). */
+const LOW_DETAIL_PIXELATE: readonly number[] = [TWEEN.PIXELATE_X, TWEEN.PIXELATE_Y];
+/**
+ * The colour effects and the lens circle, set back to "off" only on a band
+ * that covers the whole level, and the value that is "off" for each.
+ */
+const LOW_DETAIL_COLOUR: readonly (readonly [number, number])[] = [
+  [TWEEN.GRAYSCALE, 0], [TWEEN.SEPIA, 0], [TWEEN.INVERT, 0], [TWEEN.HUE, 0],
+  [TWEEN.CC_R, 1], [TWEEN.CC_G, 1], [TWEEN.CC_B, 1], [TWEEN.CC_ADD_R, 0], [TWEEN.CC_ADD_G, 0], [TWEEN.CC_ADD_B, 0],
+  [TWEEN.LENS_STRENGTH, 0],
+];
+
+/** Whether the band reaches from the background to the ground: the whole level. */
+function wholeLevelBand(st: ShaderState): boolean {
+  return st.layerMin <= SHADER_LAYER.BG && st.layerMax >= SHADER_LAYER.G;
+}
+
+/** Whether lowDetailShader would change anything in `st`. */
+function lowDetailChanges(st: ShaderState, whole: boolean): boolean {
+  const v = st.v;
+  if (st.s.cgOn) return true;
+  for (const id of LOW_DETAIL_ZERO) if (v[id] !== 0) return true;
+  // NaN counts as on, so it is set back too.
+  for (const id of LOW_DETAIL_PIXELATE) if (!(v[id] <= 1)) return true;
+  if (whole) for (const [id, off] of LOW_DETAIL_COLOUR) if (v[id] !== off) return true;
+  return false;
+}
+
+/** The copy lowDetailShader hands back, made the first time one is needed. */
+let lowDetailScratch: ShaderState | null = null;
+
+/**
+ * The screen effects Performance Mode draws: `st` with every effect that
+ * moves, smears or tiles the picture turned off, and the colour effects and
+ * lens circle too when the band covers the whole level. A colour effect on
+ * part of the scene stays, since it can be what makes something stand out
+ * from what is behind it; one over the whole level only tints everything
+ * alike. Only what is drawn changes: the trigger runtime keeps its own state,
+ * which this never writes. When nothing would change this is `st` itself;
+ * otherwise a copy kept here and reused every call, valid until the next
+ * call, whose tweens are left out (drawing never reads them).
+ */
+export function lowDetailShader(st: ShaderState): ShaderState {
+  const whole = wholeLevelBand(st);
+  if (!lowDetailChanges(st, whole)) return st;
+  const out = (lowDetailScratch ??= createShaderState());
+  out.tweens.clear();
+  out.layerMin = st.layerMin;
+  out.layerMax = st.layerMax;
+  out.noPlayerParticles = st.noPlayerParticles;
+  out.time = st.time;
+  out.v.set(st.v);
+  Object.assign(out.s, st.s);
+  const v = out.v;
+  out.s.cgOn = false;
+  for (const id of LOW_DETAIL_ZERO) v[id] = 0;
+  for (const id of LOW_DETAIL_PIXELATE) if (!(v[id] <= 1)) v[id] = 1;
+  if (whole) for (const [id, off] of LOW_DETAIL_COLOUR) v[id] = off;
+  return out;
+}

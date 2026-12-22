@@ -454,6 +454,15 @@ function triggerIndexFor(level: Level, table: ObjectTable): TriggerIndex {
   return index;
 }
 
+/**
+ * The level's cached trigger index, for the draw list in real play: the
+ * groups that move and the objects carried, so the list keeps them out of its
+ * still columns. The same one every sim of the level uses.
+ */
+export function triggerIndexOf(level: Level, table: ObjectTable): TriggerIndex {
+  return triggerIndexFor(level, table);
+}
+
 function objectSetFor(level: Level, table: ObjectTable): ObjectSet {
   let byTable = objectSetCache.get(level);
   if (!byTable) objectSetCache.set(level, (byTable = new WeakMap()));
