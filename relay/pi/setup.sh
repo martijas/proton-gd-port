@@ -190,6 +190,28 @@ if [ "$(get CACHE_DRIVE)" != off ]; then
       touch "$CACHE/.gd-relay-cache"
       chown gd-relay:gd-relay "$CACHE" "$CACHE/.gd-relay-cache"
       for d in levels audio api; do [ -d "$CACHE/$d" ] && chown gd-relay:gd-relay "$CACHE/$d"; done
+      # The system log, the relay's requests included, kept on the drive so a
+      # reboot doesn't lose it (it was in memory only): /mnt/gd-cache/journal
+      # is bound over /var/log/journal, at most 2 GB. That folder on the SD
+      # card is made immutable, so with the drive missing the log stays in
+      # memory rather than wearing the card.
+      install -d -m 2755 -g systemd-journal "$CACHE/journal"
+      install -d -m 2755 -g systemd-journal /var/log/journal
+      # The card's own folder, reached through a bind of / that doesn't see
+      # the drive mounted over it.
+      sd=$(mktemp -d) && mount --bind / "$sd" && {
+        chattr +i "$sd/var/log/journal"
+        umount "$sd"
+      }
+      rmdir "$sd"
+      grep -q ' /var/log/journal ' /etc/fstab ||
+        echo '/mnt/gd-cache/journal /var/log/journal none bind,nofail,x-systemd.requires-mounts-for=/mnt/gd-cache 0 0' >>/etc/fstab
+      install -d /etc/systemd/journald.conf.d
+      printf '[Journal]\nStorage=persistent\nSystemMaxUse=2G\n' >/etc/systemd/journald.conf.d/gd-relay.conf
+      systemctl daemon-reload
+      mountpoint -q /var/log/journal || mount /var/log/journal
+      systemctl restart systemd-journald
+      journalctl --flush
     else
       echo "cache drive: $dev didn't mount"
     fi
