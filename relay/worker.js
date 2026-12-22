@@ -28,12 +28,15 @@ const ENDPOINTS = new Set([
 const AUDIO_HOSTS = [/(^|\.)ngfiles\.com$/, /^geometrydashfiles\.b-cdn\.net$/, /^geometrydashcontent\.b-cdn\.net$/];
 /**
  * The sites allowed to use the relay: the Pages copy, Proton Catalog (its
- * ngrok address, or a machine on the home network), and a local dev server.
+ * ngrok address, or a machine on the home network), copies served through
+ * CloudFront, and a local dev server.
  * Anything else gets no CORS header, so a browser there can't read the reply.
  */
 const ORIGINS = [
   /^https:\/\/martijas\.github\.io$/,
   /^https:\/\/catalog\.ngrok\.app$/,
+  // Copies of the page served through Amazon CloudFront.
+  /^https:\/\/[a-z0-9-]+\.cloudfront\.net$/,
   /^https?:\/\/localhost(:\d+)?$/,
   /^https?:\/\/127\.0\.0\.1(:\d+)?$/,
   /^https?:\/\/(10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(:\d+)?$/,
