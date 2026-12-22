@@ -181,6 +181,9 @@ export const MODS: readonly ModDef[] = [
 
 const BY_ID: ReadonlyMap<string, ModDef> = new Map(MODS.map((m) => [m.id, m]));
 
+/** The switches that are cheats, in the menu's order: what activeCheats and anyCheat look through. */
+const CHEAT_TOGGLES: readonly ModDef[] = MODS.filter((m) => m.cheat && m.kind === "toggle");
+
 export function modDef(id: string): ModDef | undefined {
   return BY_ID.get(id);
 }
@@ -361,12 +364,25 @@ export class ModStore {
    */
   activeCheats(): string[] {
     const out: string[] = [];
-    for (const m of MODS) {
-      if (!m.cheat || m.kind !== "toggle" || !this.on(m.id)) continue;
+    for (const m of CHEAT_TOGGLES) {
+      if (!this.on(m.id)) continue;
       if ((m.id === "speedhack" || m.id === "hitboxMult") && this.value(m.id) === 1) continue;
       out.push(m.label);
     }
     return out;
+  }
+
+  /**
+   * Whether activeCheats would name any: the same test, stopping at the first,
+   * so the check made every step builds no list.
+   */
+  anyCheat(): boolean {
+    for (const m of CHEAT_TOGGLES) {
+      if (!this.on(m.id)) continue;
+      if ((m.id === "speedhack" || m.id === "hitboxMult") && this.value(m.id) === 1) continue;
+      return true;
+    }
+    return false;
   }
 
   subscribe(listener: () => void): () => void {

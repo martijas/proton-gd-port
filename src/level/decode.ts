@@ -442,14 +442,52 @@ export function parseHeader(segment: string): LevelHeader {
 const LEGACY_OBJECT_COLORS: readonly number[] = [1005, 1006, 1, 2, 1007, 3, 4, 1003];
 
 export function parseObject(segment: string, index: number): LevelObject | null {
-  const parts = segment.split(",");
-  if (parts.length < 4) return null;
+  return scanObject(segment, 0, segment.length, index);
+}
+
+/**
+ * One object, from `text` between `start` and `end` (a `;`-separated segment
+ * of the level string), read as `key,value,key,value...`. It reads the same
+ * as splitting the segment on commas: fewer than four parts is no object, a
+ * key left without a value at the end is dropped, a key that is a finite
+ * number goes into props and anything else into settings, and a later key
+ * overwrites an earlier one. Only the values are cut out as strings; a key of
+ * at most 9 plain digits is read from its characters, which gives the same
+ * integer as Number() (9 digits stays well inside exact integers; longer keys
+ * take the Number() path with the rest).
+ */
+function scanObject(text: string, start: number, end: number, index: number): LevelObject | null {
+  let commas = 0;
+  for (let p = text.indexOf(",", start); p !== -1 && p < end; p = text.indexOf(",", p + 1)) {
+    if (++commas === 3) break;
+  }
+  if (commas < 3) return null;
   const props: Record<number, string> = {};
   let settings: Record<string, string> | null = null;
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const k = Number(parts[i]);
-    if (Number.isFinite(k)) props[k] = parts[i + 1];
-    else (settings ??= {})[parts[i]] = parts[i + 1];
+  let pos = start;
+  for (;;) {
+    const keyEnd = text.indexOf(",", pos);
+    if (keyEnd === -1 || keyEnd >= end) break;
+    const valueStart = keyEnd + 1;
+    let valueEnd = text.indexOf(",", valueStart);
+    if (valueEnd === -1 || valueEnd > end) valueEnd = end;
+    const value = text.substring(valueStart, valueEnd);
+    let k = 0;
+    let digits = keyEnd > pos && keyEnd - pos <= 9;
+    for (let c = pos; digits && c < keyEnd; c++) {
+      const d = text.charCodeAt(c) - 48;
+      if (d < 0 || d > 9) digits = false;
+      else k = k * 10 + d;
+    }
+    if (digits) props[k] = value;
+    else {
+      const key = text.substring(pos, keyEnd);
+      const n = Number(key);
+      if (Number.isFinite(n)) props[n] = value;
+      else (settings ??= {})[key] = value;
+    }
+    if (valueEnd >= end) break;
+    pos = valueEnd + 1;
   }
   const read = Number(props[1]);
   if (!Number.isFinite(read)) return null;
@@ -586,14 +624,19 @@ export function pickStartPosition(level: Level): StartPosition | null {
 
 /** Parses the plain (already decompressed) level text. */
 export function parseLevel(plain: string): Level {
-  const segments = plain.split(";");
-  const header = parseHeader(segments[0] ?? "");
+  // The header is everything before the first `;`, then one object to each
+  // `;`-separated segment; empty segments are skipped. The segments are read
+  // in place rather than split out.
+  let semi = plain.indexOf(";");
+  const header = parseHeader(semi === -1 ? plain : plain.substring(0, semi));
   const objects: LevelObject[] = [];
   let maxX = 0;
-  for (let i = 1; i < segments.length; i++) {
-    const seg = segments[i];
-    if (!seg) continue;
-    const o = parseObject(seg, objects.length);
+  while (semi !== -1) {
+    const start = semi + 1;
+    semi = plain.indexOf(";", start);
+    const end = semi === -1 ? plain.length : semi;
+    if (end === start) continue;
+    const o = scanObject(plain, start, end, objects.length);
     if (!o) continue;
     objects.push(o);
     if (o.x > maxX) maxX = o.x;

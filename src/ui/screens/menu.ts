@@ -368,6 +368,8 @@ export class MainMenuScreen implements Screen {
    *  toggleSwingMode :152612]
    */
   private readonly trail = new TrailRenderer();
+  /** The runner's pose as trackTrail hands it to streakHead, overwritten every step. */
+  private readonly trailPose: Parameters<typeof streakHead>[0] = { x: 0, y: 0, mode: "cube", reversed: false, rotated: false, rotation: 0, flipped: false };
   /** The ribbon's clock: seconds of the runners' steps, across runners. */
   private trailClock = 0;
   /**
@@ -617,7 +619,16 @@ export class MainMenuScreen implements Screen {
   private trackTrail(r: Runner): void {
     const s = r.sim.state;
     const at = this.runnerAt(r);
-    const head = streakHead({ ...s, x: at.x, y: at.y }, s.mini ? MINI_SCALE : 1, false, drawnSize(s));
+    // Only what streakHead reads, rather than a copy of the whole state 240 times a second.
+    const pose = this.trailPose;
+    pose.x = at.x;
+    pose.y = at.y;
+    pose.mode = s.mode;
+    pose.reversed = s.reversed;
+    pose.rotated = s.rotated;
+    pose.rotation = s.rotation;
+    pose.flipped = s.flipped;
+    const head = streakHead(pose, s.mini ? MINI_SCALE : 1, false, drawnSize(s));
     this.trail.track(head, this.trailClock, s.streak === STREAK_ON && !s.dead, MENU_STREAK);
     this.swing.step(s, this.trailClock);
   }

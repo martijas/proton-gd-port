@@ -264,6 +264,10 @@ interface Slot {
   plist: Plist;
   /** The definition as init left it, to go back to on a reset. */
   init: ParticleDef;
+  /** Whether it emits this frame (update's own scratch). */
+  on?: boolean;
+  /** A landing puff: it runs out on its own. */
+  land?: boolean;
 }
 
 export class PlayerParticles {
@@ -397,6 +401,7 @@ export class PlayerParticles {
     this.fireHold = fireHold;
     this.shipDrag = shipDrag;
     this.lands = [land0, land1].filter((s): s is Slot => s !== null);
+    for (const l of this.lands) l.land = true;
     this.sparkLower = sparkLower;
     this.sparkUpper = sparkUpper;
     this.tinted = null;
@@ -685,7 +690,8 @@ export class PlayerParticles {
 
     // +439's point, which the fire, the burst and the dash all sit at.
     const anchor = fireAnchor(state, size, node, platformer, this.spriteY);
-    for (const slot of [this.fireIdle, this.fireHold, this.burst, this.dash]) {
+    for (let k = 0; k < 4; k++) {
+      const slot = k === 0 ? this.fireIdle : k === 1 ? this.fireHold : k === 2 ? this.burst : this.dash;
       if (!slot) continue;
       slot.emitter.x = anchor.x;
       slot.emitter.y = anchor.y;
@@ -745,9 +751,22 @@ export class PlayerParticles {
     this.wasOnGround = state.onGround;
     this.wasFlipped = flipped;
 
+    for (const slot of this.slots) slot.on = false;
+    if (this.drag) this.drag.on = dragOn;
+    if (this.burst) this.burst.on = bursting(state);
+    if (this.dash) this.dash.on = state.dashing;
+    if (this.fireIdle) this.fireIdle.on = fireIdleOn;
+    if (this.fireHold) this.fireHold.on = fireHoldOn;
+    if (this.shipDrag) this.shipDrag.on = shipDragOn;
+    if (this.sparkLower) this.sparkLower.on = mode === "swing" && !state.dead && burning === "lower";
+    if (this.sparkUpper) this.sparkUpper.on = mode === "swing" && !state.dead && burning === "upper";
     // The swing's sparks follow their flames, emitting or not.
-    for (const [slot, side] of [[this.sparkLower, "lower"], [this.sparkUpper, "upper"]] as const) {
+    for (let k = 0; k < 2; k++) {
+      const slot = k === 0 ? this.sparkLower : this.sparkUpper;
+      const side = k === 0 ? "lower" : "upper";
       if (!slot) continue;
+      // Not stepped and not drawn this frame: where it is is set again before it next is.
+      if (!slot.on && slot.emitter.count === 0) continue;
       const scale = state.mini ? MINI_SIZE : 1;
       const body = compose(affine(state.x, state.y, state.rotation, 1, 1), artLayer("swing", state.rotated, scale, scale));
       const flame = SWING_FLAMES[side];
@@ -757,21 +776,11 @@ export class PlayerParticles {
       setAngle(slot, side === "lower" ? 45 - state.rotation - 180 : -state.rotation - 45 - 180);
     }
 
-    const emitting = new Map<Slot | null, boolean>([
-      [this.drag, dragOn],
-      [this.burst, bursting(state)],
-      [this.dash, state.dashing],
-      [this.fireIdle, fireIdleOn],
-      [this.fireHold, fireHoldOn],
-      [this.shipDrag, shipDragOn],
-      [this.sparkLower, mode === "swing" && !state.dead && burning === "lower"],
-      [this.sparkUpper, mode === "swing" && !state.dead && burning === "upper"],
-    ]);
     let budget = this.data.length / INSTANCE_FLOATS;
     for (const slot of this.slots) {
-      const land = this.lands.includes(slot);
+      const land = slot.land === true;
       // A landing puff runs out on its own (a 0.02 s duration).
-      const on = land ? slot.emitter.running : emitting.get(slot) === true;
+      const on = land ? slot.emitter.running : slot.on === true;
       if (!land) slot.emitter.setEmitting(on);
       if (!on && slot.emitter.count === 0) continue;
       budget = slot.emitter.step(dt, budget, on);

@@ -12,8 +12,7 @@
 import type { IconSet } from "../assets/icons";
 import type { GlContext } from "../engine/gl/context";
 import { SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_UI, type SpriteBatch } from "../engine/gl/spriteBatch";
-import { uploadTexture } from "../engine/gl/texture";
-import { assetUrl } from "../assets/paths";
+import { decodeBitmap, releaseSource, uploadTexture, type UploadOptions } from "../engine/gl/texture";
 import { assignFontUnits, FRAMES, insetsFor, PRESS_SCALE, type FontName, type UiArt } from "./art";
 import { UiBatch, WHITE, type Tint, type UiQuad } from "./draw";
 import { facePxPerUnit, layout, measure, type TextOptions } from "./text";
@@ -26,13 +25,24 @@ import { barFill, flatten, listMetrics, rowRect, shifted, type Widget } from "./
 const BAR_BACK_ALPHA = 125 / 255;
 const BAR_FILL_HEIGHT = 0.86;
 
-function decode(path: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`${path} could not be loaded`));
-    img.src = assetUrl(path);
-  });
+/**
+ * Starts decoding `path` now, for an upload later. The rejection is held for
+ * whoever awaits it, so a picture that fails while an earlier one is still
+ * coming does not go unhandled.
+ */
+function decode(path: string): Promise<TexImageSource> {
+  const decoding = decodeBitmap(path);
+  decoding.catch(() => undefined);
+  return decoding;
+}
+
+/** Uploads a decoded picture and frees the decode. */
+function upload(gl: WebGL2RenderingContext, source: TexImageSource, options?: UploadOptions): WebGLTexture {
+  try {
+    return uploadTexture(gl, source, options);
+  } finally {
+    releaseSource(source);
+  }
 }
 
 /** Colours the game uses that are not in a sprite. [meas] */
@@ -92,24 +102,34 @@ export class UiRenderer {
   /** Uploads the packed page, the fonts the interface starts with and the backdrop. */
   async load(fonts: readonly FontName[] = ["bigFont", "goldFont", "chatFont"]): Promise<void> {
     const gl = this.gl.gl;
-    this.pageTexture = uploadTexture(gl, await decode(this.art.pageImage));
+    // Every picture is fetched and decoded at once; they are still uploaded
+    // one at a time in this order, and the first to fail in it is the error.
+    const page = decode(this.art.pageImage);
     // A packed face draws off the page and takes no unit.
-    this.fontUnits = assignFontUnits(fonts.filter((f) => !this.art.isPacked(f)));
-    for (const name of this.fontUnits.keys()) {
+    const fontUnits = assignFontUnits(fonts.filter((f) => !this.art.isPacked(f)));
+    const fontPictures = [...fontUnits.keys()].map((name) => {
       const image = this.art.fontImage(name);
-      if (!image) continue;
-      const texture = uploadTexture(gl, await decode(image));
+      return { name, picture: image ? decode(image) : null };
+    });
+    const menu = this.art.menu;
+    const sky = menu && decode(menu.background.image);
+    const ground = menu && decode(menu.ground.image);
+
+    this.pageTexture = upload(gl, await page);
+    this.fontUnits = fontUnits;
+    for (const { name, picture } of fontPictures) {
+      if (!picture) continue;
+      const texture = upload(gl, await picture);
       if (texture) this.fontTextures.set(name, texture);
     }
-    const menu = this.art.menu;
-    if (menu) {
-      const tile = async (entry: typeof menu.background): Promise<MenuTile> => ({
-        texture: uploadTexture(gl, await decode(entry.image), { wrap: gl.REPEAT }),
+    if (menu && sky && ground) {
+      const tile = async (entry: typeof menu.background, picture: Promise<TexImageSource>): Promise<MenuTile> => ({
+        texture: upload(gl, await picture, { wrap: gl.REPEAT }),
         width: entry.w / entry.pxPerUnit,
         height: entry.h / entry.pxPerUnit,
       });
-      this.sky = await tile(menu.background);
-      this.ground = await tile(menu.ground);
+      this.sky = await tile(menu.background, sky);
+      this.ground = await tile(menu.ground, ground);
     }
   }
 
@@ -253,7 +273,7 @@ export class UiRenderer {
     if (this.levelFace?.name !== name) {
       let texture: WebGLTexture | null = null;
       try {
-        texture = uploadTexture(this.gl.gl, await decode(font.image));
+        texture = upload(this.gl.gl, await decode(font.image));
       } catch {
         texture = null;
       }
@@ -332,7 +352,10 @@ export class UiRenderer {
         // A held button grows about its centre, the way every button in the
         // game does; an invisible one has nothing to grow.
         const rect = w.id === heldId && (tint.a ?? 1) > 0 ? grown(w.rect, PRESS_SCALE) : w.rect;
-        if (q) this.batch.nineSlice(q, rect, insetsFor(frame), tint, 1);
+        // A frame whose opacity byte comes out 0 (the expression UiBatch.raw
+        // stores) changes no pixel under any of the batch's blends, and the
+        // menus lay dozens of these as bare hit areas, so it is not written.
+        if (q && Math.round(Math.max(0, Math.min(1, (tint.a ?? 1) * 1)) * 255) > 0) this.batch.nineSlice(q, rect, insetsFor(frame), tint, 1);
         if (w.label) {
           const off = w.labelOffset;
           const box = off ? { x: rect.x + off.x, y: rect.y + off.y, w: rect.w, h: rect.h } : rect;
@@ -505,6 +528,8 @@ export class UiRenderer {
     const bound = this.fontFor(spec.font);
     const font = bound && this.art.font(bound.font);
     if (!bound || !font) return;
+    // An empty label (a bare hit area's) has no glyphs to lay out.
+    if (spec.text === "") return;
     const opts = { scale: spec.scale ?? 0.4, maxWidth: spec.maxWidth };
     const size = measure(font, this.art.fontPxPerUnit, spec.text, opts);
     this.text(spec.text, box.x + (box.w - size.width) / 2, box.y + (box.h - size.height) / 2, { ...opts, font: spec.font, tint });

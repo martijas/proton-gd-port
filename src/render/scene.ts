@@ -28,7 +28,7 @@ import {
   type GroundLine,
   type GroundShadowArt,
 } from "./scenery";
-import { uploadTexture } from "../engine/gl/texture";
+import { releaseSource, uploadTexture } from "../engine/gl/texture";
 import { AtlasSet } from "../assets/atlas";
 import type { ObjectRecord } from "../assets/objectTypes";
 import type { GameMode, Level } from "../level/types";
@@ -74,7 +74,8 @@ import { PickupAnims, pickupCopy, type PickupObject } from "./pickupAnims";
 import { CheckpointMarkers, type CheckpointMarker } from "./checkpointMarkers";
 import { DEATH_SHAKE_SECONDS, DEATH_SHAKE_STRENGTH, DeathEffects, deathShakeOffset } from "./deathEffect";
 import { objectFlag, OBJECT_KEY } from "../level/decode";
-import type { ParticleDef, BakedQuad } from "./particles";
+import type { ParticleDef, BakedQuad, ParticleScene } from "./particles";
+import type { TriggerRuntime } from "../triggers/runtime";
 import { PlayerParticles, defFromPlist } from "./playerParticles";
 import { CHECKPOINT_BOLT, CHECKPOINT_BOLT_ABOVE, CHECKPOINT_BOLT_LEFT, CHECKPOINT_BOLT_RIGHT, Lightning, SIZE_BOLT, SIZE_BOLT_MINI, SIZE_BOLT_NORMAL, TELEPORT_BOLT, flashColour } from "./lightning";
 import { SPEED_BURST_RIGHT, SpeedBursts, speedEffectName } from "./speedBurst";
@@ -379,9 +380,13 @@ export class Scene {
     if (atlas.atlases.length > MAX_SHEETS) {
       console.warn(`${atlas.atlases.length} sheets but only ${MAX_SHEETS} texture units are used`);
     }
-    const images = await Promise.all(Array.from({ length: count }, (_, i) => atlas.image(i)));
-    this.textures = images.map((image) => uploadTexture(gl, image));
+    // Decoded for the upload alone (AtlasSet.bitmap), uploaded in order, then let go.
+    const sources = await Promise.all(Array.from({ length: count }, (_, i) => atlas.bitmap(i)));
+    this.textures = sources.map((source) => uploadTexture(gl, source));
+    for (const source of sources) releaseSource(source);
     this.batch.bindSheets(this.textures);
+    // Again after a context loss: the scenery's textures went with it.
+    this.scenery?.forgetTextures();
     this.scenery ??= new SceneryRenderer(gl);
     this.band ??= new ShaderBand(this.gl);
     void this.band.load();
@@ -409,6 +414,8 @@ export class Scene {
     if (!icons || this.iconTextures.has(page) || this.failedPages.has(page)) return Promise.resolve();
     let pending = this.iconUploads.get(page);
     if (!pending) {
+      // From IconSet.image, which the interface may already hold decoded: a
+      // fresh decode (IconSet.bitmap) would land the page frames later.
       pending = icons
         .image(page)
         .then((img) => {
@@ -612,7 +619,13 @@ export class Scene {
     if (!art || this.playerParticles.ready) return;
     const quad = art.quad(EFFECT_FRAMES.white);
     if (!quad) return;
-    this.particleFile = await fetchAsset<ParticleFile>("particles.json");
+    // One fetch however many callers ask before it lands. A failed one is
+    // forgotten so a later call asks again.
+    const file = (this.particleFetch ??= fetchAsset<ParticleFile>("particles.json").catch((e: unknown) => {
+      this.particleFetch = null;
+      throw e;
+    }));
+    this.particleFile = await file;
     this.playerParticles.load(this.particleFile, quad);
     this.playerParticles2.load(this.particleFile, quad);
     this.glitter.load(this.particleFile, quad);
@@ -621,6 +634,8 @@ export class Scene {
 
   /** particles.json, once loaded: the player's effects and the objects' built-in systems come from it. */
   private particleFile: ParticleFile | null = null;
+  /** The particles.json fetch, shared by every loadPlayerParticles. */
+  private particleFetch: Promise<ParticleFile> | null = null;
   /** The level's object table, for the built-in systems. */
   private levelRender: ((id: number) => ObjectRecord | undefined) | null = null;
 
@@ -1067,6 +1082,24 @@ export class Scene {
   private spawnTriggerParticles(sim: Sim): void {
     const events = sim.triggers.events;
     if (this.particleCursor > events.length) this.particleCursor = events.length;
+    if (this.particleCursor === events.length) return;
+    // Between steps nothing objectTransform reads changes, so a batch lets
+    // the objects sharing a list of groups compose it once.
+    const trig = sim.triggers;
+    if (trig.transformBatchOpen) {
+      this.spawnTriggerEvents(sim);
+      return;
+    }
+    trig.beginTransformBatch();
+    try {
+      this.spawnTriggerEvents(sim);
+    } finally {
+      trig.endTransformBatch();
+    }
+  }
+
+  private spawnTriggerEvents(sim: Sim): void {
+    const events = sim.triggers.events;
     const field = this.particles;
     const level = this.level;
     for (; this.particleCursor < events.length; this.particleCursor++) {
@@ -1100,12 +1133,39 @@ export class Scene {
     const level = this.level;
     if (!field || !level) return;
     const trig = sim.triggers;
-    const m = this.spawnM;
     const main = trig.mainObjectOf(group);
     const [mx, my] = main >= 0 ? trig.objectPosition(main) : [0, 0];
     const t = (-angle * Math.PI) / 180;
     const cos = Math.cos(t);
     const sin = Math.sin(t);
+    // Between steps nothing objectTransform reads changes (see
+    // spawnTriggerParticles), so the members share a batch.
+    const opened = !trig.transformBatchOpen;
+    if (opened) trig.beginTransformBatch();
+    try {
+      this.spawnMembers(sim, group, bx, by, angle, scale, main, mx, my, cos, sin);
+    } finally {
+      if (opened) trig.endTransformBatch();
+    }
+  }
+
+  private spawnMembers(
+    sim: Sim,
+    group: number,
+    bx: number,
+    by: number,
+    angle: number,
+    scale: number,
+    main: number,
+    mx: number,
+    my: number,
+    cos: number,
+    sin: number,
+  ): void {
+    const field = this.particles!;
+    const level = this.level!;
+    const trig = sim.triggers;
+    const m = this.spawnM;
     for (const i of trig.groupMembers(group)) {
       const o = level.objects[i];
       if (o.id !== 2065) continue;
@@ -2286,20 +2346,64 @@ export class Scene {
     const field = this.particles;
     if (!field) return null;
     const triggers = this.live?.triggers;
-    const list = this.list;
-    return field.update(this.lastDelta, view, {
-      levelTime: seconds,
-      colors: this.colors,
-      animationsOf: (i) => triggers?.animationsOf(i) ?? 0,
-      objectTransform: (i, out) => triggers?.objectTransform(i, out) ?? false,
-      objectDisabled: (i) => (triggers ? triggers.hasToggles && triggers.objectDisabled(i) : false),
-      // What this frame's gather showed each object at, so its own system
-      // starts and stops with it.
-      objectFade: list ? (i) => list.objectFade(i) : undefined,
-      groupAlphaOf: triggers ? (g) => triggers.groupAlphaOf(g) : undefined,
-      // [gdp GJBaseGameLayer::createParticle :458879-458880]
-      lowDetail: this.lowDetail,
-    }).data;
+    const scene = this.particleScene;
+    scene.levelTime = seconds;
+    scene.colors = this.colors;
+    // What this frame's gather showed each object at, so its own system
+    // starts and stops with it.
+    scene.objectFade = this.list ? this.particleFade : undefined;
+    scene.groupAlphaOf = triggers ? this.particleGroupAlpha : undefined;
+    // [gdp GJBaseGameLayer::createParticle :458879-458880]
+    scene.lowDetail = this.lowDetail;
+    // Nothing the field reads changes while it updates, so each list of
+    // groups is composed once for all its objects (beginTransformBatch).
+    if (!triggers || triggers.transformBatchOpen) return field.update(this.lastDelta, view, scene).data;
+    triggers.beginTransformBatch();
+    try {
+      return field.update(this.lastDelta, view, scene).data;
+    } finally {
+      triggers.endTransformBatch();
+    }
+  }
+
+  /**
+   * What the level's systems ask of the live level, one object for every
+   * frame: the closures read the live triggers when called, and
+   * stepCustomParticles refreshes the rest.
+   */
+  private readonly particleScene: ParticleScene = {
+    levelTime: 0,
+    colors: null,
+    animationsOf: (i) => this.live?.triggers.animationsOf(i) ?? 0,
+    objectTransform: (i, out) => this.live?.triggers.objectTransform(i, out) ?? false,
+    mayHaveMoved: (i) => this.live?.triggers.mayHaveMoved(i) ?? false,
+    motionGen: () => this.particleMotionGen(),
+    objectDisabled: (i) => {
+      const triggers = this.live?.triggers;
+      return triggers ? triggers.hasToggles && triggers.objectDisabled(i) : false;
+    },
+  };
+  private readonly particleFade = (i: number): number => this.list?.objectFade(i) ?? 1;
+  private readonly particleGroupAlpha = (g: number): number => this.live?.triggers.groupAlphaOf(g) ?? 1;
+  /** The triggers and their motionGen particleMotionGen last saw, and the number it gave for them. */
+  private motionTriggers: TriggerRuntime | null = null;
+  private motionTriggersGen = 0;
+  private motionGenSeen = 0;
+
+  /**
+   * The live triggers' motionGen, as a number of the scene's own that also
+   * changes when the triggers are replaced: a new attempt's start from
+   * nothing may reach the old one's count with other objects marked.
+   */
+  private particleMotionGen(): number {
+    const triggers = this.live?.triggers ?? null;
+    const gen = triggers ? triggers.motionGen : 0;
+    if (triggers !== this.motionTriggers || gen !== this.motionTriggersGen) {
+      this.motionTriggers = triggers;
+      this.motionTriggersGen = gen;
+      this.motionGenSeen++;
+    }
+    return this.motionGenSeen;
   }
 
   /**

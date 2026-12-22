@@ -66,6 +66,9 @@ export class Glitter {
   private count = 0;
   data = new Float32Array(1);
   private bytes = new Uint8Array(this.data.buffer);
+  /** The colours handed to setColours, which copies them: refilled each frame. */
+  private readonly startScratch = [0, 0, 0, 1];
+  private readonly endScratch = [0, 0, 0, 1];
 
   /** Builds the system. `quad` is the flat square it is drawn with. */
   load(file: ParticleFile, quad: EffectQuad): void {
@@ -116,7 +119,11 @@ export class Glitter {
       return 0;
     }
     // [gdp setupHasCompleted :106251-106262]
-    e.setColours([f.colour.r / 255, f.colour.g / 255, f.colour.b / 255, 1], [0, 0, 0, 1]);
+    const start = this.startScratch;
+    start[0] = f.colour.r / 255;
+    start[1] = f.colour.g / 255;
+    start[2] = f.colour.b / 255;
+    e.setColours(start, this.endScratch);
     // [gdp PlayLayer::init :107019-107024]
     e.def.posVarX = f.screenWide / GLITTER_SPREAD_WIDE;
     e.def.posVarY = f.screenHigh * GLITTER_SPREAD_HIGH;

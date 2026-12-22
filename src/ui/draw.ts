@@ -89,6 +89,8 @@ export class UiBatch {
   private data = new Float32Array(512 * INSTANCE_FLOATS);
   private bytes = new Uint8Array(this.data.buffer);
   private n = 0;
+  /** The nine-slice's piece being written, reused for every piece. */
+  private readonly piece: UiQuad = { u0: 0, v0: 0, du: 0, dv: 0, unit: 0, w: 0, h: 0, rotated: false };
 
   begin(): void {
     this.n = 0;
@@ -144,20 +146,69 @@ export class UiBatch {
     const top = insets.top * shrinkY;
     const bottom = insets.bottom * shrinkY;
     // Texture fractions for the three columns and three rows.
-    const fx = [0, left / quad.w, 1 - right / quad.w, 1];
-    const fy = [0, bottom / quad.h, 1 - top / quad.h, 1];
+    const fx1 = left / quad.w;
+    const fx2 = 1 - right / quad.w;
+    const fy1 = bottom / quad.h;
+    const fy2 = 1 - top / quad.h;
     // Screen positions for the same, measured from the rectangle's corners.
-    const px = [r.x, r.x + left, r.x + r.w - right, r.x + r.w];
-    const py = [r.y, r.y + bottom, r.y + r.h - top, r.y + r.h];
-    for (let row = 0; row < 3; row++) {
-      for (let col = 0; col < 3; col++) {
-        const w = px[col + 1] - px[col];
-        const h = py[row + 1] - py[row];
-        if (w <= 0 || h <= 0) continue;
-        const piece = this.subQuad(quad, fx[col], fy[row], fx[col + 1], fy[row + 1]);
-        this.raw(piece, px[col] + w / 2, py[row] + h / 2, w / 2, h / 2, 0, tint, alpha);
-      }
+    const px0 = r.x;
+    const px1 = r.x + left;
+    const px2 = r.x + r.w - right;
+    const px3 = r.x + r.w;
+    const py0 = r.y;
+    const py1 = r.y + bottom;
+    const py2 = r.y + r.h - top;
+    const py3 = r.y + r.h;
+    // Bottom row first, left to right, as the pieces have always been laid.
+    this.slice(quad, 0, 0, fx1, fy1, px0, py0, px1, py1, tint, alpha);
+    this.slice(quad, fx1, 0, fx2, fy1, px1, py0, px2, py1, tint, alpha);
+    this.slice(quad, fx2, 0, 1, fy1, px2, py0, px3, py1, tint, alpha);
+    this.slice(quad, 0, fy1, fx1, fy2, px0, py1, px1, py2, tint, alpha);
+    this.slice(quad, fx1, fy1, fx2, fy2, px1, py1, px2, py2, tint, alpha);
+    this.slice(quad, fx2, fy1, 1, fy2, px2, py1, px3, py2, tint, alpha);
+    this.slice(quad, 0, fy2, fx1, 1, px0, py2, px1, py3, tint, alpha);
+    this.slice(quad, fx1, fy2, fx2, 1, px1, py2, px2, py3, tint, alpha);
+    this.slice(quad, fx2, fy2, 1, 1, px2, py2, px3, py3, tint, alpha);
+  }
+
+  /**
+   * One piece of a nine-slice: `subQuad(q, x0, y0, x1, y1)` stretched over
+   * the box from (`left`, `bottom`) to (`right`, `top`), written straight into
+   * the buffer with subQuad's own sums through one reused quad, so no quad
+   * is made for it. Only the fields `raw` reads are kept up to date.
+   */
+  private slice(
+    q: UiQuad,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    left: number,
+    bottom: number,
+    right: number,
+    top: number,
+    tint: Tint,
+    alpha: number,
+  ): void {
+    const w = right - left;
+    const h = top - bottom;
+    if (w <= 0 || h <= 0) return;
+    const piece = this.piece;
+    if (q.rotated) {
+      piece.u0 = q.u0 + y0 * q.du;
+      piece.v0 = q.v0 + x0 * q.dv;
+      piece.du = (y1 - y0) * q.du;
+      piece.dv = (x1 - x0) * q.dv;
+      piece.rotated = true;
+    } else {
+      piece.u0 = q.u0 + x0 * q.du;
+      piece.v0 = q.v0 + (1 - y1) * q.dv;
+      piece.du = (x1 - x0) * q.du;
+      piece.dv = (y1 - y0) * q.dv;
+      piece.rotated = false;
     }
+    piece.unit = q.unit;
+    this.raw(piece, left + w / 2, bottom + h / 2, w / 2, h / 2, 0, tint, alpha);
   }
 
   /** A flat rectangle, drawn with a one-pixel white sprite. */

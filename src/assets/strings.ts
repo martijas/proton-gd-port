@@ -22,6 +22,9 @@ const SONG_ARTISTS: Record<number, string> = {
 };
 
 export class Strings {
+  /** The list `achievements()` hands out, built on first use: the file never changes after load. */
+  private achievementList: ReadonlyArray<{ id: string } & AchievementFacts> | null = null;
+
   private constructor(private readonly file: StringsFile) {}
 
   static async load(): Promise<Strings> {
@@ -52,9 +55,13 @@ export class Strings {
     return this.file.achievements[id];
   }
 
-  /** Every achievement the binary gave up, with its id. */
-  achievements(): Array<{ id: string } & AchievementFacts> {
-    return Object.entries(this.file.achievements).map(([id, facts]) => ({ id, ...facts }));
+  /**
+   * Every achievement the binary gave up, with its id. The same array every
+   * time, so callers only read it (and `unlocks.ts` can index it once).
+   */
+  achievements(): ReadonlyArray<{ id: string } & AchievementFacts> {
+    this.achievementList ??= Object.entries(this.file.achievements).map(([id, facts]) => ({ id, ...facts }));
+    return this.achievementList;
   }
 
   facts(levelId: number): (LevelFacts & { name: string }) | undefined {

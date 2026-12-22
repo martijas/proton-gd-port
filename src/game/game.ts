@@ -24,6 +24,7 @@ import { progressKey, type OnlineLevel } from "../online/api";
 import { loadHostConfig } from "../online/hostConfig";
 import { shouldExitHackedLevel } from "../physics/constants";
 import { createSim } from "../physics/index";
+import { prepareSim } from "../physics/sim";
 import { modesOf } from "../physics/levelModes";
 import { Mods } from "../mods/index";
 import { START_POS_ID } from "../physics/objectData";
@@ -140,6 +141,9 @@ interface SpoofedStart {
 }
 
 export type { Checkpoint } from "./checkpoints";
+
+/** How the interface draws an icon widget. */
+type IconDrawer = (w: Parameters<typeof drawIcon>[0], out: Parameters<typeof drawIcon>[1]) => void;
 
 /**
  * Practice's automatic checkpoints, in physics steps. A new one needs more
@@ -411,15 +415,26 @@ export class Game {
     this.scene.setEffects(this.ui.levelArt());
     this.uiInput.attach(this.canvas);
 
+    // The rest of what the menus need asks nothing of the sheets, so it is
+    // all requested now, behind the interface, rather than one round trip
+    // after another; each is still taken in its turn below. A failure is
+    // reported by its own await, as before.
+    const scenery = Scenery.load();
+    const objects = loadObjects();
+    const strings = Strings.load();
+    const icons = IconSet.load();
+    for (const early of [scenery, objects, strings, icons]) early.catch(() => {});
+    GameAudio.prefetchUi();
+
     onProgress?.("Loading art");
     await this.scene.loadSheets(this.atlas);
-    this.scene.useScenery(await Scenery.load());
+    this.scene.useScenery(await scenery);
     await this.scene.loadPlayer();
 
     onProgress?.("Loading objects");
-    this.objects = await loadObjects();
-    this.strings = await Strings.load();
-    this.icons = await IconSet.load();
+    this.objects = await objects;
+    this.strings = await strings;
+    this.icons = await icons;
     await host;
 
     onProgress?.("Loading sound");
@@ -478,10 +493,14 @@ export class Game {
   /** Loads a level and starts an attempt. */
   async startLevel(id: number, practice = false): Promise<void> {
     this.loading = true;
+    let song: string | null = null;
     try {
+      // The song decodes while the level downloads; loadLevel shares the decode.
+      song = this.audio.prefetchTrack(this.strings.levelTrack(id) ?? null);
       const level = await fetchLevel(id);
       await this.begin({ id, name: this.levelName(id), level, practice }, undefined);
     } finally {
+      if (song) this.audio.releaseTrack(song);
       this.loading = false;
     }
   }
@@ -493,11 +512,15 @@ export class Game {
    */
   async startOnlineLevel(info: OnlineLevel, level: Level, practice = false): Promise<void> {
     this.loading = true;
+    let song: string | null = null;
     try {
       this.save.saveOnlineLevel(info);
       const track = info.song.kind === "custom" ? { songId: info.song.id } : this.officialTrack(info.song.index);
+      // The song decodes while the level is set up; loadLevel shares the decode.
+      song = this.audio.prefetchTrack(track);
       await this.begin({ id: info.id, name: info.name, level, online: info, practice }, track);
     } finally {
+      if (song) this.audio.releaseTrack(song);
       this.loading = false;
     }
   }
@@ -507,10 +530,15 @@ export class Game {
     const demo = demoLevel(id);
     if (!demo) return;
     this.loading = true;
+    const track = { songId: demo.songId };
+    let song: string | null = null;
     try {
+      // The song decodes while the level loads; loadLevel shares the decode.
+      song = this.audio.prefetchTrack(track);
       const level = await loadDemoLevel(id);
-      await this.begin({ id, name: demo.name, level, demo: true, practice }, { songId: demo.songId });
+      await this.begin({ id, name: demo.name, level, demo: true, practice }, track);
     } finally {
+      if (song) this.audio.releaseTrack(song);
       this.loading = false;
     }
   }
@@ -529,6 +557,13 @@ export class Game {
     // [gdp PlayLayer::setupHasCompleted :106492-106496 ->
     //  GJBaseGameLayer::shouldExitHackedLevel :417770-417815]
     if (shouldExitHackedLevel(level)) return;
+    // The icon pages upload while the level is built: they go into the
+    // scene's page store and bind nothing, and they do not depend on what is
+    // done in between. Only a platformer still attached (its ship is the
+    // jetpack, until setLevel detaches it) waits for its usual turn below.
+    // An early failure is the await's to report, as before.
+    const pages = this.scene.player.platformer ? null : this.scene.preloadPlayerPages(modesOf(level, this.objects.table));
+    pages?.catch(() => {});
     this.run = { ...start, lastPercent: 0, attemptStartedAt: performance.now(), jumps: 0, taps: 0, attemptLabel: { x: 0, y: 0 }, attempt: 0, cheated: false, musicInPractice: musicInPractice(this.save.get()) };
     this.run.tracker = new DeathTrackerRun(this.save, { id: start.id, online: start.online !== undefined || start.demo === true }, !level.header.platformer);
     this.jumpsPending = 0;
@@ -568,11 +603,20 @@ export class Game {
     // Every icon the level can turn the player into, loaded now rather than
     // on the first portal, so entering a mode never blinks the player out
     // while its image arrives.
-    await this.scene.preloadPlayerPages(modesOf(level, this.objects.table));
+    await (pages ?? this.scene.preloadPlayerPages(modesOf(level, this.objects.table)));
     // The sound is decoded before the first attempt starts, so the first
     // death or trigger is not a frame late. An online level's id is no
     // official level's, so it passes none.
-    await this.audio.loadLevel(level, start.online || start.demo ? 0 : start.id, track);
+    const sound = this.audio.loadLevel(level, start.online || start.demo ? 0 : start.id, track);
+    // While the sound loads, the level's trigger index and object set are
+    // built for the first createSim, which takes them from the same memo.
+    // A level they fail on fails there instead, as it always has.
+    try {
+      prepareSim(level, this.objects.table);
+    } catch {
+      // restart's createSim meets the same error.
+    }
+    await sound;
     this.restart();
     if (!this.stack.has("play")) this.stack.push(new PlayScreen(this));
   }
@@ -833,8 +877,11 @@ export class Game {
 
   /** [gdp GJBaseGameLayer::tryResumeAudio :430193-430207, from update :469716] */
   private tryResumeAudio(): void {
-    this.resume.tryResume(() => this.audio.resumeLevel());
+    this.resume.tryResume((this.resumeLevelAudio ??= () => this.audio.resumeLevel()));
   }
+
+  /** What tryResumeAudio resumes, made on first use rather than every tick. */
+  private resumeLevelAudio?: () => void;
 
   /**
    * Whether the music is practice's: in practice, unless Practice Music Sync
@@ -1282,7 +1329,9 @@ export class Game {
       return;
     }
     if (!this.mods.takeStep()) return;
-    if (this.run && this.mods.blocksSaving()) this.run.cheated = true;
+    // Only ever set here, so once set the question need not be asked again
+    // this attempt; blocksSaving only reads the switches.
+    if (this.run && !this.run.cheated && this.mods.blocksSaving()) this.run.cheated = true;
     this.mods.prepare(sim);
     const [p1, p2] = this.mods.inputs(sim, this.input.input(1), this.input.input(2));
     const down = p1.jump || p2.jump || p1.left || p1.right;
@@ -1291,7 +1340,7 @@ export class Game {
     // Each press counts once: outside a two-player level the input queues
     // every press for both players too, so only player 1's are counted then.
     // [gdp GJBaseGameLayer::handleButton :464007-464009]
-    if (this.run && this.presses) this.run.taps = (this.run.taps ?? 0) + this.presses.count(sim.state2 && this.run.level.header.twoPlayer ? [p1, p2] : [p1]);
+    if (this.run && this.presses) this.run.taps = (this.run.taps ?? 0) + this.presses.countStep(p1, sim.state2 && this.run.level.header.twoPlayer ? p2 : null);
     const modeBefore = sim.state.mode;
     sim.step(p1, sim.state2 ? p2 : NO_INPUT);
     // Going into or out of a flying mode throws the waiting checkpoint away.
@@ -1480,7 +1529,7 @@ export class Game {
     // thing boot does but still a few frames in.
     const widgets = this.stack.build(this.view);
     widgets.push(...this.noticeWidgets(), ...this.achievementWidgets());
-    this.ui?.draw(this.batch, this.view, widgets, (w, out) => drawIcon(w, out, this.iconArt), this.uiInput.heldId);
+    this.ui?.draw(this.batch, this.view, widgets, (this.drawIconWidget ??= this.makeIconDrawer()), this.uiInput.heldId);
     this.mods.frame();
   }
 
@@ -1531,15 +1580,26 @@ export class Game {
     look.rainbow = mods.on("rainbowIcon") ? mods.value("rainbowIcon") : 0;
   }
 
-  /** What a menu needs to draw an icon: the pages, the units, the colours, the poses. */
-  private get iconArt(): IconArt {
-    return {
-      icons: this.icons,
-      unitOf: (page) => this.scene.iconUnits.get(page),
-      colour: (index) => this.strings.playerColour(index),
-      entity: (kind) => (kind === "robot" || kind === "spider" ? this.scene.player.entityFor(kind) : undefined),
+  /**
+   * What a menu needs to draw an icon: the pages, the units, the colours, the
+   * poses. Made once: each member reads the game as it is when an icon is
+   * drawn, so it never goes stale.
+   */
+  private makeIconDrawer(): IconDrawer {
+    const game = this;
+    const art: IconArt = {
+      get icons() {
+        return game.icons;
+      },
+      unitOf: (page) => game.scene.iconUnits.get(page),
+      colour: (index) => game.strings.playerColour(index),
+      entity: (kind) => (kind === "robot" || kind === "spider" ? game.scene.player.entityFor(kind) : undefined),
     };
+    return (w, out) => drawIcon(w, out, art);
   }
+
+  /** The interface's icon drawer, made on the first frame. */
+  private drawIconWidget?: IconDrawer;
 
   private key(e: KeyboardEvent, down: boolean): void {
     if (e.repeat) return;

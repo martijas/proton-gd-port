@@ -42,6 +42,19 @@ export function assignFontUnits(fonts: readonly FontName[]): Map<FontName, numbe
   return out;
 }
 
+/** Past every code point, so a glyph cache key `unit * GLYPH_UNIT + code` never collides. */
+const GLYPH_UNIT = 0x200000;
+
+/** One face's remembered glyph quads, made the first time the face is asked for. */
+function glyphCache(caches: Map<string, Map<number, UiQuad | null>>, face: string): Map<number, UiQuad | null> {
+  let byCode = caches.get(face);
+  if (!byCode) {
+    byCode = new Map();
+    caches.set(face, byCode);
+  }
+  return byCode;
+}
+
 /** A glyph's place on a page, for a face whose page is packed onto the interface page. */
 export function packedGlyphQuad(
   page: { pageWidth: number; pageHeight: number },
@@ -63,6 +76,14 @@ export function packedGlyphQuad(
 
 export class UiArt {
   private readonly quads = new Map<string, UiQuad | null>();
+  /**
+   * Glyph quads already built, by face and then `unit * GLYPH_UNIT + code`:
+   * text is redrawn every frame from font data that never changes, and the
+   * batch only reads the quads. The level's own faces are kept apart from the
+   * menus'.
+   */
+  private readonly glyphs = new Map<string, Map<number, UiQuad | null>>();
+  private readonly faceGlyphs = new Map<string, Map<number, UiQuad | null>>();
 
   private constructor(
     private readonly atlas: AtlasSet,
@@ -122,6 +143,17 @@ export class UiArt {
 
   /** One glyph of the level's own face, whose page is bound to `unit`. */
   faceGlyph(name: string, unit: number, code: number): UiQuad | null {
+    const byCode = glyphCache(this.faceGlyphs, name);
+    const key = unit * GLYPH_UNIT + code;
+    let quad = byCode.get(key);
+    if (quad === undefined) {
+      quad = this.buildFaceGlyph(name, unit, code);
+      byCode.set(key, quad);
+    }
+    return quad;
+  }
+
+  private buildFaceGlyph(name: string, unit: number, code: number): UiQuad | null {
     const font = this.fonts.fonts[name];
     const char = font?.chars[code];
     if (!font || !char) return null;
@@ -171,6 +203,17 @@ export class UiArt {
    * ignored for a packed face, whose glyphs are on the interface page.
    */
   glyph(name: FontName, unit: number, code: number): UiQuad | null {
+    const byCode = glyphCache(this.glyphs, name);
+    const key = unit * GLYPH_UNIT + code;
+    let quad = byCode.get(key);
+    if (quad === undefined) {
+      quad = this.buildGlyph(name, unit, code);
+      byCode.set(key, quad);
+    }
+    return quad;
+  }
+
+  private buildGlyph(name: FontName, unit: number, code: number): UiQuad | null {
     const font = this.fonts.fonts[name];
     const char = font?.chars[code];
     if (!font || !char) return null;

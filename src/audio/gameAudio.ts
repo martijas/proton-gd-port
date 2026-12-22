@@ -9,7 +9,7 @@ import type { Strings } from "../assets/strings";
 import type { Level } from "../level/types";
 import type { Sim } from "../physics/types";
 import { AudioEngine, type AudioSettings } from "./engine";
-import { AudioLibrary } from "./library";
+import { AudioLibrary, fetchEarly, pickCodec } from "./library";
 import { LevelAudio, loopFromStart } from "./levelAudio";
 import { MENU_MUSIC, musicPath, sfxPath, songPath, triggerSfxName, UI_SOUNDS, type UiSound } from "./names";
 import { MusicMixer } from "./music";
@@ -65,6 +65,15 @@ export class GameAudio {
     });
   }
 
+  /**
+   * Starts fetching the interface sounds before the audio exists, so loadUi
+   * finds them under way; the codec is picked the way the library picks it.
+   */
+  static prefetchUi(): void {
+    const codec = pickCodec();
+    if (codec) fetchEarly(Object.values(UI_SOUNDS).map((n) => sfxPath(n, codec)));
+  }
+
   /** Decodes the interface sounds. Cheap, and they are wanted immediately. */
   async loadUi(): Promise<void> {
     if (!this.library.codec) return;
@@ -82,9 +91,13 @@ export class GameAudio {
   async loadLevel(level: Level, levelId: number, track?: LevelTrack): Promise<void> {
     const codec = this.library.codec ?? "ogg";
     if (this.track) this.library.release(this.track);
-    this.library.clearPrefetched();
     const chosen = track === undefined ? (this.strings.levelTrack(levelId) ?? null) : track;
-    this.track = chosen && pathOf(chosen, codec);
+    const path = chosen && pathOf(chosen, codec);
+    // The track's bytes stay when prefetchTrack already asked for them, as
+    // they would after this load's own fetch, so a Song trigger naming the
+    // same song shares them rather than downloading it again.
+    this.library.clearPrefetched(path);
+    this.track = path;
     const script = chosen && "file" in chosen && !isMetered(chosen) ? this.strings.songPulse(chosen.index ?? -1) : undefined;
     this.script = script ? new ScriptPulse(script) : null;
     this.meter.enable();
@@ -112,6 +125,26 @@ export class GameAudio {
       );
     }
     await Promise.all(jobs);
+  }
+
+  /**
+   * Starts decoding a level's own track before the level itself has arrived,
+   * held until `release`: loadLevel then asks the library for the same path
+   * and shares the decode already under way. `track` is what loadLevel will be
+   * given, an official level's own looked up by the caller. The path held,
+   * or null for silence.
+   */
+  prefetchTrack(track: LevelTrack): string | null {
+    const path = track && pathOf(track, this.library.codec ?? "ogg");
+    if (!path) return null;
+    this.library.retain(path);
+    void this.library.load(path);
+    return path;
+  }
+
+  /** Lets go of a path prefetchTrack held. */
+  releaseTrack(path: string | null): void {
+    if (path) this.library.release(path);
   }
 
   /** A fresh attempt; `musicTime` overrides where the music starts (the debug page's jump). */

@@ -605,6 +605,22 @@ export function waveAlpha(opacity: number, mod: number): number {
   return v < 255 ? Math.trunc(v) : 255;
 }
 
+/** cos and sin of i·(2π/sides) for i in 0..sides, made once per side count: the very values disc and ring computed each frame. */
+const UNIT = new Map<number, Float64Array>();
+function unitCircle(sides: number): Float64Array {
+  let t = UNIT.get(sides);
+  if (!t) {
+    t = new Float64Array(2 * (sides + 1));
+    const step = (2 * Math.PI) / sides;
+    for (let i = 0; i <= sides; i++) {
+      t[2 * i] = Math.cos(i * step);
+      t[2 * i + 1] = Math.sin(i * step);
+    }
+    UNIT.set(sides, t);
+  }
+  return t;
+}
+
 /** One circle as it lives. */
 interface LiveWave {
   spec: WaveSpec;
@@ -841,14 +857,14 @@ export class CircleWaves implements CountedRuns {
 
   /** ccDrawFilledCircle: the polygon as a fan of triangles from its first corner. */
   private disc(cx: number, cy: number, r: number, sides: number, u: number, v: number, unit: number, colour: Rgb, alpha: number): void {
-    const step = (2 * Math.PI) / sides;
+    const t = unitCircle(sides);
     const ax = cx + r;
     const ay = cy;
-    let bx = cx + r * Math.cos(step);
-    let by = cy + r * Math.sin(step);
+    let bx = cx + r * t[2];
+    let by = cy + r * t[3];
     for (let i = 2; i < sides; i++) {
-      const qx = cx + r * Math.cos(i * step);
-      const qy = cy + r * Math.sin(i * step);
+      const qx = cx + r * t[2 * i];
+      const qy = cy + r * t[2 * i + 1];
       this.triangle(ax, ay, bx, by, qx, qy, u, v, unit, colour, alpha);
       bx = qx;
       by = qy;
@@ -857,12 +873,12 @@ export class CircleWaves implements CountedRuns {
 
   /** ccDrawCircle under glLineWidth: each side a band `half` either side of it. */
   private ring(cx: number, cy: number, r: number, sides: number, half: number, u: number, v: number, unit: number, colour: Rgb, alpha: number): void {
-    const step = (2 * Math.PI) / sides;
+    const t = unitCircle(sides);
     let px = cx + r;
     let py = cy;
     for (let i = 1; i <= sides; i++) {
-      const qx = cx + r * Math.cos(i * step);
-      const qy = cy + r * Math.sin(i * step);
+      const qx = cx + r * t[2 * i];
+      const qy = cy + r * t[2 * i + 1];
       this.band(px, py, qx, qy, half, u, v, unit, colour, alpha);
       px = qx;
       py = qy;

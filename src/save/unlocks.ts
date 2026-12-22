@@ -88,8 +88,24 @@ const REWARD_KINDS: Record<string, RewardKind> = {
   special: "special",
 };
 
+/**
+ * Rewards already read, by their string. The reward strings are a fixed set
+ * from strings.json and the screens ask about them every frame; the cached
+ * Reward is shared, so callers only read it.
+ */
+const parsedRewards = new Map<string, Reward | null>();
+
 export function parseReward(text: string | null | undefined): Reward | null {
   if (!text) return null;
+  let reward = parsedRewards.get(text);
+  if (reward === undefined) {
+    reward = readReward(text);
+    parsedRewards.set(text, reward);
+  }
+  return reward;
+}
+
+function readReward(text: string): Reward | null {
   const m = /^([a-z0-9]+)_(\d+)$/.exec(text.trim());
   if (!m) return null;
   const kind = REWARD_KINDS[m[1]];
@@ -359,12 +375,43 @@ export function availability(
 ): Availability {
   if (freeByDefault(kind, index)) return { state: "unlocked" };
   let countable: string | null = null;
-  for (const a of achievements) {
-    const reward = parseReward(a.reward);
-    if (!reward || reward.kind !== kind || reward.index !== index) continue;
+  for (const a of rewardIndex(achievements).get(rewardKey(kind, index)) ?? NONE) {
     const done = achieved(a.id, a, p);
     if (done === true) return { state: "unlocked" };
     if (done === false && countable === null) countable = a.id;
   }
   return countable === null ? { state: "elsewhere" } : { state: "locked", achievement: countable };
+}
+
+type AchievementEntry = { id: string } & AchievementFacts;
+
+const NONE: readonly AchievementEntry[] = [];
+
+/**
+ * Each achievement table's achievements by the reward they give, in the
+ * table's order, built once per table. `Strings.achievements()` hands out the
+ * same array every time and nothing changes it, so the icon kit's hundreds of
+ * cells a frame look up a short list instead of reading the whole table.
+ */
+const rewardIndexes = new WeakMap<ReadonlyArray<AchievementEntry>, Map<string, AchievementEntry[]>>();
+
+function rewardKey(kind: RewardKind, index: number): string {
+  return `${kind}:${index}`;
+}
+
+function rewardIndex(achievements: ReadonlyArray<AchievementEntry>): Map<string, AchievementEntry[]> {
+  let byReward = rewardIndexes.get(achievements);
+  if (!byReward) {
+    byReward = new Map();
+    for (const a of achievements) {
+      const reward = parseReward(a.reward);
+      if (!reward) continue;
+      const key = rewardKey(reward.kind, reward.index);
+      const list = byReward.get(key);
+      if (list) list.push(a);
+      else byReward.set(key, [a]);
+    }
+    rewardIndexes.set(achievements, byReward);
+  }
+  return byReward;
 }

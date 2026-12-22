@@ -45,7 +45,6 @@
 //  0x140383d15-0x140383f55 (z 0x65)]
 
 import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS, UPLOAD_UNIT } from "../engine/gl/spriteBatch";
-import { affine } from "../engine/math";
 import { FLOOR_Y } from "../physics/constants";
 import { LAYER_Z } from "../triggers/shaderState";
 import { slotOfZ } from "./batchNodes";
@@ -535,14 +534,18 @@ export class DeathEffects {
   /** One piece: its part of the render texture, which is stored bottom row first, the right way up. */
   private writePiece(n: number, d: Death, p: Piece, sheet: number): number {
     if (n >= MAX_INSTANCES || p.opacity <= 0) return n;
-    const m = affine(0, 0, p.rotation, 1, 1);
+    // affine(0, 0, p.rotation, 1, 1)'s linear part, without the object: a
+    // scale of 1 leaves each term as it is.
+    const r = (-p.rotation * Math.PI) / 180;
+    const cos = Math.cos(r);
+    const sin = Math.sin(r);
     const hw = p.w * 0.5;
     const hh = p.h * 0.5;
     const f = n * INSTANCE_FLOATS;
-    this.data[f] = m.a * hw;
-    this.data[f + 1] = m.b * hw;
-    this.data[f + 2] = m.c * hh;
-    this.data[f + 3] = m.d * hh;
+    this.data[f] = cos * hw;
+    this.data[f + 1] = sin * hw;
+    this.data[f + 2] = -sin * hh;
+    this.data[f + 3] = cos * hh;
     this.data[f + 4] = d.x + p.x;
     this.data[f + 5] = d.y + p.y;
     // The sprite's top samples the higher row (setFlipY on the upside-down

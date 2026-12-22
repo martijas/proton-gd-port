@@ -2,6 +2,7 @@
 // and the images on demand.
 
 import type { Atlas, AtlasFile, AtlasFrame, FrameLocation } from "./atlasTypes";
+import { decodeBitmap } from "../engine/gl/texture";
 import { assetUrl, fetchAsset } from "./paths";
 
 export class AtlasSet {
@@ -64,5 +65,15 @@ export class AtlasSet {
     });
     this.images.set(atlasIndex, promise);
     return promise;
+  }
+
+  /**
+   * The same sheet decoded for an upload (decodeBitmap): not cached, so the
+   * caller uploads it and then releases it (releaseSource).
+   */
+  bitmap(atlasIndex: number): Promise<TexImageSource> {
+    const atlas = this.file.atlases[atlasIndex];
+    if (!atlas) return Promise.reject(new Error(`No atlas at index ${atlasIndex}`));
+    return decodeBitmap(atlas.image);
   }
 }

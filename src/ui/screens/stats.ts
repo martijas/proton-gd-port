@@ -160,14 +160,28 @@ export class AchievementsScreen implements Screen {
   readonly ticksBelow = false;
   private page = 0;
   private scroll = 0;
+  /**
+   * This frame's rows, so update and build read the save once between them.
+   * Cleared at the start of every update, so progress is still read fresh
+   * each frame.
+   */
+  private rows: AchievementRow[] | null = null;
+  /**
+   * Each row's sentence, by id and whether it is earned: the sentence only
+   * reads the achievement table and the official levels' names, which never
+   * change.
+   */
+  private readonly sentences = new Map<string, string>();
 
   constructor(private readonly game: Game) {}
 
   enter(): void {
+    this.rows = null;
     this.bindPages();
   }
 
   update(): void {
+    this.rows = null;
     this.bindPages();
   }
 
@@ -186,19 +200,21 @@ export class AchievementsScreen implements Screen {
 
   /** The achievements this port can count, in the game's order. */
   private countable(): AchievementRow[] {
+    if (this.rows) return this.rows;
     const p = progressFor(this.game);
     const out: AchievementRow[] = [];
     for (const a of this.game.strings.achievements()) {
       const done = achieved(a.id, a, p);
       if (done === null) continue;
-      out.push({
-        id: a.id,
-        done,
-        progress: achievementProgress(a.id, a, p) ?? 0,
-        text: describeAchievement(a.id, a, (id) => this.game.levelName(id), done === true),
-        reward: a.reward,
-      });
+      const key = done ? `1${a.id}` : `0${a.id}`;
+      let text = this.sentences.get(key);
+      if (text === undefined) {
+        text = describeAchievement(a.id, a, (id) => this.game.levelName(id), done === true);
+        this.sentences.set(key, text);
+      }
+      out.push({ id: a.id, done, progress: achievementProgress(a.id, a, p) ?? 0, text, reward: a.reward });
     }
+    this.rows = out;
     return out;
   }
 

@@ -9,8 +9,8 @@
 // over is this: the quads by name, the unit, and the texture to bind.
 
 import type { UiArtFile } from "../assets/miscTypes";
-import { assetUrl, fetchAsset } from "../assets/paths";
-import { uploadTexture } from "../engine/gl/texture";
+import { fetchAsset } from "../assets/paths";
+import { decodeBitmap, releaseSource, uploadTexture } from "../engine/gl/texture";
 
 /** One piece of packed art, in the same terms a sprite frame gives. */
 export interface EffectQuad {
@@ -73,11 +73,8 @@ export async function loadEffectArt(
   unit: number,
 ): Promise<{ art: EffectArt; texture: WebGLTexture } | null> {
   const file = await fetchAsset<UiArtFile>("ui.json");
-  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`${file.page} could not be loaded`));
-    img.src = assetUrl(file.page);
-  });
-  return { art: effectArtFrom(file, unit), texture: uploadTexture(gl, image) };
+  const image = await decodeBitmap(file.page);
+  const texture = uploadTexture(gl, image);
+  releaseSource(image);
+  return { art: effectArtFrom(file, unit), texture };
 }

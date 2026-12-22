@@ -13,7 +13,8 @@
     "triggers": "node --import tsx tools/trigger-report.ts",
     "start": "node server/serve.mjs",
     "physics:probe": "node --import tsx tools/physics/probe.ts",
-    "physics:compare": "node --import tsx tools/physics/compare.ts"
+    "physics:compare": "node --import tsx tools/physics/compare.ts",
+    "perf:bench": "node tools/perf/bench.mjs"
   },
   "devDependencies": {
     "@types/node": "22.19.17",

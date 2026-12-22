@@ -58,6 +58,7 @@ import {
   applyHsv,
   channelOpacityMod,
   colorForPulse,
+  isIdentityHsv,
   lighterColor,
   multipliedColorValue,
   multipliedHsv,
@@ -852,6 +853,48 @@ interface ObjectState {
   inPlaceOn: Uint8Array;
 }
 
+/**
+ * The objects of the dynamic run grouped by what carries them: the same
+ * groups in the same order, and whether they turn with them and keep their x
+ * (TriggerRuntime.objectTurns, objectLocksX). Every object of a cluster that
+ * nothing moves on its own composes to the same affine, so one test of the
+ * cluster's resting box through it tells settle's off-screen test for all of
+ * them. What is not in a cluster — UI objects, what an Advanced Follow's
+ * leader carries, Link Visible members — is settled every gather, in `always`.
+ */
+interface Clusters {
+  count: number;
+  /** An object of each, whose transform stands for them all. */
+  rep: Int32Array;
+  /** Its objects' resting positions' box: x0, y0, x1, y1 a cluster. */
+  box: Float64Array;
+  /** The furthest any of its objects reaches (ObjectState.reach). */
+  reach: Float64Array;
+  /** 1 for a cluster whose objects keep their x (lockX). */
+  locksX: Uint8Array;
+  /** Its objects and its slots, both ascending: cluster c's objects are members[memberFirst[c] .. memberFirst[c + 1]), its slots likewise. */
+  memberFirst: Int32Array;
+  members: Int32Array;
+  slotFirst: Int32Array;
+  slots: Int32Array;
+  /** The members whose halves' blending a colour trigger can change (ObjectState.varies). */
+  variesFirst: Int32Array;
+  varies: Int32Array;
+  /** Slots settled every gather, ascending. */
+  always: Int32Array;
+  /** Of each dynamic slot in order, its cluster, or -1 for `always`. */
+  slotCluster: Int32Array;
+  /** 1 for a cluster with an object something moves on its own (hasOwnMotion), as of motionGen `taintGen`. */
+  tainted: Uint8Array;
+  taintGen: number;
+  /** Which clusters the last gather merged, and whether that run can be merged again as it is. */
+  live: Uint8Array;
+  lastLive: Uint8Array;
+  runValid: boolean;
+  /** TriggerRuntime.uiAnchorGen when it was made. */
+  uiGen: number;
+}
+
 function objectState(n: number): ObjectState {
   const size = Math.max(1, n);
   return {
@@ -917,6 +960,19 @@ export const BEAST_GLOW_TINT: HsvShift = { h: 0, s: -0.3, v: 0.4, sChecked: true
 /** SpriteMeta.glow for a beast's glow sprite: not the object's glow, and coloured by BEAST_GLOW_TINT. */
 export const GLOW_BEAST = 2;
 
+/** DrawList.worn's shift id for a shift that is not one of the sprites' own, which goes straight to applyHsv. */
+const SHIFT_UNINTERNED = -2;
+
+/**
+ * A hue shift by value, for interning: two shifts with the same key give
+ * every colour the same answer from applyHsv, which reads these five fields
+ * and nothing else (the checkboxes for their truth).
+ */
+function shiftKey(shift: HsvShift): string {
+  const n = (x: number): string => (Object.is(x, -0) ? "-0" : String(x));
+  return `${n(shift.h)},${n(shift.s)},${n(shift.v)},${shift.sChecked ? 1 : 0},${shift.vChecked ? 1 : 0}`;
+}
+
 const WHITE: Rgb = { r: 255, g: 255, b: 255 };
 /** What black art is set to when it is made, and keeps. [ccBLACK, unk_983E30 / algn_981693] */
 const BLACK: Rgb = { r: 0, g: 0, b: 0 };
@@ -949,15 +1005,47 @@ export class DrawList {
     /** The Item Counter labels, and the face they are written in. */
     private readonly labels: readonly CounterLabel[] = [],
     private readonly font: LevelFont | null = null,
+    /** 1 for each object the build's movingObjects holds: an Advanced Follow's leader carries it. */
+    private readonly carried: Uint8Array = new Uint8Array(level.objects.length),
   ) {
     // A label reads "0" until something says otherwise.
     // [gdp LabelGameObject::setupCustomSprites :311183-311186]
     for (const label of labels) this.writeLabel(label, "0");
     this.scratch = new Float32Array(Math.max(1, count) * INSTANCE_FLOATS);
     this.bytes = new Uint8Array(this.scratch.buffer);
+    // The gather copies instances as whole 32-bit words: the packed colour,
+    // alpha and blend bytes in floats 10-11 go across bit for bit.
+    this.dataWords = new Int32Array(data.buffer, data.byteOffset, data.length);
+    this.scratchWords = new Int32Array(this.scratch.buffer);
     const n = links ? level.objects.length : 0;
     this.inView = new Int32Array(n).fill(-1);
     this.linkShown = new Int32Array(n).fill(-1);
+    const all = level.objects.length;
+    this.carryAt = new Int32Array(all).fill(-1);
+    this.carryStamp = new Int32Array(all).fill(-1);
+    this.groupsStamp = new Int32Array(all).fill(-1);
+    this.groupsOf = new Array<readonly number[]>(all);
+    this.alphaOne = new Uint8Array(all);
+    this.uiState = new Uint8Array(all);
+    this.uiDx = new Float64Array(all);
+    this.uiDy = new Float64Array(all);
+    // Each sprite's hue shift by value, for the memo in hsvOf.
+    const ids = new Map<string, number>();
+    this.shiftId = new Int32Array(meta.shift.length).fill(-1);
+    for (let i = 0; i < meta.shift.length; i++) {
+      const shift = meta.shift[i];
+      if (isIdentityHsv(shift)) continue;
+      const key = shiftKey(shift as HsvShift);
+      let id = ids.get(key);
+      if (id === undefined) {
+        id = this.shifts.length;
+        ids.set(key, id);
+        this.shifts.push(shift as HsvShift);
+      }
+      this.shiftId[i] = id;
+    }
+    this.hsvIn = new Float64Array(Math.max(1, this.shifts.length) * 3).fill(Number.NaN);
+    this.hsvOut = new Array<Rgb | null>(this.shifts.length).fill(null);
   }
 
   /** The gather each linked object last passed the view test on, switched on. */
@@ -967,7 +1055,83 @@ export class DrawList {
 
   private readonly scratch: Float32Array;
   private readonly bytes: Uint8Array;
+  private readonly dataWords: Int32Array;
+  private readonly scratchWords: Int32Array;
   private readonly m9 = new Float64Array(9);
+
+  /**
+   * What settle got from objectTransform and carryOnlyScale for an object,
+   * kept for its sprites in the same gather, which nothing can change in
+   * between: `carryStamp` is the gather it was asked on, `carryAt` where in
+   * the packed arrays it lives (a slot an object, made the first time it is
+   * asked), then the nine numbers, whether it moved, whether an Only Move
+   * scale is on it and that scale's two factors.
+   */
+  private readonly carryAt: Int32Array;
+  private readonly carryStamp: Int32Array;
+  private carryM = new Float64Array(0);
+  private carryK = new Float64Array(0);
+  private carryFlags = new Uint8Array(0);
+  private carryUsed = 0;
+
+  /**
+   * An object's colour groups (colourGroups, which opacityGroups is too) as
+   * settle found them this gather, and whether every one of them is at an
+   * alpha of exactly 1, so shade can skip multiplying by them. Good for the
+   * gather in `groupsStamp` only: alphas move between gathers.
+   */
+  private readonly groupsStamp: Int32Array;
+  private readonly groupsOf: (readonly number[])[];
+  private readonly alphaOne: Uint8Array;
+
+  /**
+   * Where a UI trigger pins each object on screen, for the half sizes and the
+   * anchors in uiKey: 0 not asked yet, 1 not a UI object, 2 pinned, (uiDx,
+   * uiDy) from the screen's centre. Each is a pure function of its anchor
+   * and the half sizes, so it holds until one of them changes.
+   */
+  private readonly uiState: Uint8Array;
+  private readonly uiDx: Float64Array;
+  private readonly uiDy: Float64Array;
+  private uiHalfW = Number.NaN;
+  private uiHalfH = Number.NaN;
+  private uiGen = -1;
+  private uiOwner: TriggerRuntime | null = null;
+  private readonly uiOut = new Float64Array(2);
+
+  /**
+   * The sprites' hue shifts, each distinct one once (shiftId, -1 for none),
+   * and for each the last colour it shifted and what that came to: applyHsv
+   * is a pure function, and the sprites that share a shift mostly share a
+   * channel too. hsvOut's colours are handed out and never written to.
+   */
+  private readonly shiftId: Int32Array;
+  private readonly shifts: HsvShift[] = [];
+  private readonly hsvIn: Float64Array;
+  private readonly hsvOut: (Rgb | null)[];
+  /** The beast glows' colour, once a gather. */
+  private beastGather = -1;
+  private beastTint: Rgb = WHITE;
+
+  /** Each object's slots in ascending order, for mainNode: object o's are slotList[slotFirst[o] .. slotFirst[o + 1]). */
+  private slotFirst: Int32Array | null = null;
+  private slotList: Int32Array | null = null;
+
+  /**
+   * The moving objects in clusters, so a gather can pass over a whole
+   * cluster that is off screen without settling each object in it (see
+   * clusterRun). Made on the first gather with a level in play, for the
+   * runtime it was made with.
+   */
+  private clusters: Clusters | null = null;
+  private clusterOwner: TriggerRuntime | null = null;
+  /** The dynamic run this gather merges, and how many of `dynRun` it uses. */
+  private dynRun = new Int32Array(0);
+  private dynLength = 0;
+  private dynView = new Int32Array(0);
+  private readonly clusterA = new Float64Array(9);
+  private readonly clusterM = new Float64Array(9);
+  private readonly clusterK = new Float64Array(2);
   private lastVisible = 0;
   /** Which gather this is, so per-object state is settled once per call. */
   private gather = 0;
@@ -1102,6 +1266,99 @@ export class DrawList {
   }
 
   /**
+   * objectTransform for settle, into m9, kept with carryOnlyScale's answer
+   * for the object's sprites in this gather (transformOf, carryOnly).
+   */
+  private settleTransform(o: number, live: LiveScene): boolean {
+    const moved = live.triggers.objectTransform(o, this.m9);
+    let at = this.carryAt[o];
+    if (at < 0) {
+      at = this.carryUsed++;
+      if (at >= this.carryFlags.length) {
+        const size = Math.max(64, this.carryFlags.length * 2);
+        const m = new Float64Array(size * 9);
+        m.set(this.carryM);
+        this.carryM = m;
+        const k = new Float64Array(size * 2);
+        k.set(this.carryK);
+        this.carryK = k;
+        const flags = new Uint8Array(size);
+        flags.set(this.carryFlags);
+        this.carryFlags = flags;
+      }
+      this.carryAt[o] = at;
+    }
+    const m = this.carryM;
+    const m9 = this.m9;
+    const f = at * 9;
+    for (let k = 0; k < 9; k++) m[f + k] = m9[k];
+    let flags = moved ? 1 : 0;
+    if (moved && live.triggers.carryOnlyScale?.(o, this.carry2)) {
+      flags |= 2;
+      this.carryK[at * 2] = this.carry2[0];
+      this.carryK[at * 2 + 1] = this.carry2[1];
+    }
+    this.carryFlags[at] = flags;
+    this.carryStamp[o] = this.gather;
+    return moved;
+  }
+
+  /** objectTransform into m9: what settle was told this gather, or asked again. */
+  private transformOf(o: number, live: LiveScene): boolean {
+    if (this.carryStamp[o] !== this.gather) return live.triggers.objectTransform(o, this.m9);
+    const m = this.carryM;
+    const m9 = this.m9;
+    const at = this.carryAt[o];
+    const f = at * 9;
+    for (let k = 0; k < 9; k++) m9[k] = m[f + k];
+    return (this.carryFlags[at] & 1) !== 0;
+  }
+
+  /** carryOnlyScale into carry2, for an object objectTransform has moved: what settle was told, or asked again. */
+  private carryOnly(o: number, live: LiveScene): boolean {
+    if (this.carryStamp[o] !== this.gather) return live.triggers.carryOnlyScale?.(o, this.carry2) === true;
+    const at = this.carryAt[o];
+    if ((this.carryFlags[at] & 2) === 0) return false;
+    this.carry2[0] = this.carryK[at * 2];
+    this.carry2[1] = this.carryK[at * 2 + 1];
+    return true;
+  }
+
+  /**
+   * Whether a UI trigger pins object `o` on the screen, with its offset from
+   * the screen's centre in uiDx and uiDy. [TriggerRuntime.uiOffsetOf]
+   */
+  private uiPinned(o: number, live: LiveScene, screen: ViewBox): boolean {
+    const triggers = live.triggers;
+    const halfW = (screen.x1 - screen.x0) / 2;
+    const halfH = (screen.y1 - screen.y0) / 2;
+    if (triggers.uiOffsetInto === undefined) {
+      const ui = triggers.uiOffsetOf?.(o, halfW, halfH);
+      if (!ui) return false;
+      this.uiDx[o] = ui.dx;
+      this.uiDy[o] = ui.dy;
+      return true;
+    }
+    const gen = triggers.uiAnchorGen;
+    if (!Object.is(halfW, this.uiHalfW) || !Object.is(halfH, this.uiHalfH) || gen !== this.uiGen || triggers !== this.uiOwner) {
+      this.uiState.fill(0);
+      this.uiHalfW = halfW;
+      this.uiHalfH = halfH;
+      this.uiGen = gen;
+      this.uiOwner = triggers;
+    }
+    const known = this.uiState[o];
+    if (known !== 0) return known === 2;
+    const pinned = triggers.uiOffsetInto(o, halfW, halfH, this.uiOut);
+    this.uiState[o] = pinned ? 2 : 1;
+    if (pinned) {
+      this.uiDx[o] = this.uiOut[0];
+      this.uiDy[o] = this.uiOut[1];
+    }
+    return pinned;
+  }
+
+  /**
    * Gathers what the camera can see into one buffer, still in draw order.
    *
    * The column lists are built by walking the sorted array, so each is already
@@ -1116,6 +1373,22 @@ export class DrawList {
    * same whatever the display rate. [PlayLayer::updateVisibility :95979-95988]
    */
   visible(view: ViewBox, live?: LiveScene | null, seconds = 0, screen: ViewBox = view): Float32Array {
+    // The sim never steps inside a gather, so every object with the same
+    // groups composes to the same transform: the runtime's batch composes
+    // each list once. Its batches do not nest, so one already open (a caller
+    // gathering more than once) is left to its owner.
+    const triggers = live ? live.triggers : null;
+    const batch = triggers !== null && triggers.beginTransformBatch !== undefined && triggers.transformBatchOpen !== true;
+    if (!batch) return this.gatherVisible(view, live, seconds, screen);
+    triggers.beginTransformBatch();
+    try {
+      return this.gatherVisible(view, live, seconds, screen);
+    } finally {
+      triggers.endTransformBatch();
+    }
+  }
+
+  private gatherVisible(view: ViewBox, live: LiveScene | null | undefined, seconds: number, screen: ViewBox): Float32Array {
     const from = Math.max(this.firstColumn, Math.floor(view.x0 / COLUMN));
     const to = Math.min(this.firstColumn + this.columns.length - 1, Math.floor(view.x1 / COLUMN));
     const runs: Int32Array[] = [];
@@ -1131,13 +1404,16 @@ export class DrawList {
       runs.push(this.wide);
       heads.push(0);
     }
-    if (this.dynamic.length > 0) {
-      runs.push(this.dynamic);
-      heads.push(0);
-    }
 
     this.gather++;
     this.stale = false;
+    if (this.dynamic.length > 0) {
+      const run = live ? this.clusterRun(live, view) : this.dynamic;
+      if (run.length > 0) {
+        runs.push(run);
+        heads.push(0);
+      }
+    }
     // Each counter's label takes its text for this frame, written again only
     // when it has changed. Without a level in play it reads "0".
     // [gdp GJBaseGameLayer::update :469997-470000 → updateQueuedLabels
@@ -1182,7 +1458,8 @@ export class DrawList {
     let out = 0;
     let lastIndex = -1;
     const scratch = this.scratch;
-    const data = this.data;
+    const sw = this.scratchWords;
+    const dw = this.dataWords;
     const meta = this.meta;
     const slots = this.slots;
     const os = this.objects;
@@ -1227,7 +1504,19 @@ export class DrawList {
       const mask = slots.mask[s];
       if (mask !== EVERY_STATE && (mask & (1 << os.state[o])) === 0) continue;
       const at = out * INSTANCE_FLOATS;
-      scratch.set(data.subarray(i * INSTANCE_FLOATS, (i + 1) * INSTANCE_FLOATS), at);
+      const from = i * INSTANCE_FLOATS;
+      sw[at] = dw[from];
+      sw[at + 1] = dw[from + 1];
+      sw[at + 2] = dw[from + 2];
+      sw[at + 3] = dw[from + 3];
+      sw[at + 4] = dw[from + 4];
+      sw[at + 5] = dw[from + 5];
+      sw[at + 6] = dw[from + 6];
+      sw[at + 7] = dw[from + 7];
+      sw[at + 8] = dw[from + 8];
+      sw[at + 9] = dw[from + 9];
+      sw[at + 10] = dw[from + 10];
+      sw[at + 11] = dw[from + 11];
       // The frame first, because the cull below reads the geometry and an
       // animated sprite's frames are not all the same size.
       const book = meta.flip[i];
@@ -1250,12 +1539,11 @@ export class DrawList {
       }
       // An object its Link Visible set shows is not culled.
       const linked = links !== null && this.linkShown[o] === this.gather;
-      const uiDraw = live?.triggers.uiOffsetOf?.(o, (screen.x1 - screen.x0) / 2, (screen.y1 - screen.y0) / 2);
-      if (uiDraw) {
-        scratch[at + 4] = (screen.x0 + screen.x1) / 2 + uiDraw.dx;
-        scratch[at + 5] = (screen.y0 + screen.y1) / 2 + uiDraw.dy;
-      } else if (moving && live && live.triggers.objectTransform(o, this.m9)) {
-        if (live.triggers.carryOnlyScale?.(o, this.carry2)) {
+      if (live && this.uiPinned(o, live, screen)) {
+        scratch[at + 4] = (screen.x0 + screen.x1) / 2 + this.uiDx[o];
+        scratch[at + 5] = (screen.y0 + screen.y1) / 2 + this.uiDy[o];
+      } else if (moving && live && this.transformOf(o, live)) {
+        if (this.carryOnly(o, live)) {
           const at0 = this.level.objects[o];
           this.carryMoved(at, this.m9, this.carry2[0], this.carry2[1], at0.x, at0.y);
         } else this.carry(at, this.m9);
@@ -1342,18 +1630,7 @@ export class DrawList {
   ): void {
     const os = this.objects;
     os.stamp[o] = this.gather;
-    // Which batches its halves are in, from whether they blend now: a colour
-    // trigger can move them. [updateVisibility :95946-95958 →
-    //  addMainSpriteToParent, addColorSpriteToParent]
-    const varies = os.varies[o];
-    let state = os.startState[o];
-    if (varies !== 0 && live) {
-      if ((varies & MAIN_BLENDS) !== 0) state = this.blends(os.mainBlend[o], live) ? state | MAIN_BLENDS : state & ~MAIN_BLENDS;
-      if ((varies & COLOUR_BLENDS) !== 0) {
-        state = this.blends(os.colourBlend[o], live) ? state | COLOUR_BLENDS : state & ~COLOUR_BLENDS;
-      }
-    }
-    os.state[o] = state;
+    os.state[o] = this.blendState(o, live);
     let x = this.level.objects[o].x;
     let y = this.level.objects[o].y;
     // Its reach about where it is now, carried by its groups' turn and scale
@@ -1367,7 +1644,7 @@ export class DrawList {
     let cb = 0;
     let cc = 0;
     let cd = 1;
-    if (live && live.triggers.hasMotion && live.triggers.objectTransform(o, this.m9)) {
+    if (live && live.triggers.hasMotion && this.settleTransform(o, live)) {
       const m = this.m9;
       const ox = x;
       x = m[0] * ox + m[2] * y + m[4];
@@ -1379,7 +1656,7 @@ export class DrawList {
       cc = m[2];
       cd = m[3];
       // An Only Move scale moved it and left its size alone.
-      if (live.triggers.carryOnlyScale?.(o, this.carry2)) {
+      if (this.carryOnly(o, live)) {
         rx /= Math.abs(this.carry2[0]);
         ry /= Math.abs(this.carry2[1]);
         ca /= this.carry2[0];
@@ -1395,10 +1672,9 @@ export class DrawList {
         ry *= grow;
       }
     }
-    const ui = live?.triggers.uiOffsetOf?.(o, (screen.x1 - screen.x0) / 2, (screen.y1 - screen.y0) / 2);
-    if (ui) {
-      x = (screen.x0 + screen.x1) / 2 + ui.dx;
-      y = (screen.y0 + screen.y1) / 2 + ui.dy;
+    if (live && this.uiPinned(o, live, screen)) {
+      x = (screen.x0 + screen.x1) / 2 + this.uiDx[o];
+      y = (screen.y0 + screen.y1) / 2 + this.uiDy[o];
     }
     rx = rx * ENTER_GROW_FROM + ENTER_SLIDE;
     ry = ry * ENTER_GROW_FROM + ENTER_SLIDE;
@@ -1425,6 +1701,21 @@ export class DrawList {
     // (+658, opacity 0). [EnhancedGameObject::waitForAnimationTrigger
     //  :620462-620475; GameObject::setOpacity]
     os.hidden[o] = 0;
+    if (live) {
+      // Its colour groups and whether any of them fades it, once for all its
+      // sprites (shade, worn).
+      const groups = colourGroups(this.level.objects[o]);
+      let one = 1;
+      for (let k = 0; k < groups.length; k++) {
+        if (live.triggers.groupAlphaOf?.(groups[k]) !== 1) {
+          one = 0;
+          break;
+        }
+      }
+      this.groupsOf[o] = groups;
+      this.alphaOne[o] = one;
+      this.groupsStamp[o] = this.gather;
+    }
     const anim = os.anim[o];
     if (anim >= 0) {
       const state = this.anims[anim];
@@ -1501,6 +1792,292 @@ export class DrawList {
     os.seen[o] = this.gather;
     if (anim >= 0 && os.frame[o] < 0) os.hidden[o] = 1;
     if (live?.destroyed?.(o)) os.hidden[o] = 1;
+  }
+
+  /**
+   * Which batches its halves are in, from whether they blend now: a colour
+   * trigger can move them. [updateVisibility :95946-95958 →
+   *  addMainSpriteToParent, addColorSpriteToParent]
+   */
+  private blendState(o: number, live: LiveScene | null | undefined): number {
+    const os = this.objects;
+    const varies = os.varies[o];
+    let state = os.startState[o];
+    if (varies !== 0 && live) {
+      if ((varies & MAIN_BLENDS) !== 0) state = this.blends(os.mainBlend[o], live) ? state | MAIN_BLENDS : state & ~MAIN_BLENDS;
+      if ((varies & COLOUR_BLENDS) !== 0) {
+        state = this.blends(os.colourBlend[o], live) ? state | COLOUR_BLENDS : state & ~COLOUR_BLENDS;
+      }
+    }
+    return state;
+  }
+
+  /**
+   * The dynamic run for this gather: the slots of the moving objects a
+   * settle could show. A cluster (Clusters) whose objects nothing moves on
+   * its own, and whose resting box carried by the cluster's affine and grown
+   * by the furthest reach settle allows any of them is off the view on a
+   * side, would have every object of it found off screen by settle, which
+   * then draws nothing of it and changes nothing but its stamp, its hidden
+   * flag and its blend state — and a stamp from another gather reads as
+   * hidden to everything that asks (objectFade). So its slots are left out of
+   * the merge, and only the blend state, which mainNode reads, is kept as
+   * settle would leave it. The rest keep their order: the run stays
+   * ascending.
+   */
+  private clusterRun(live: LiveScene, view: ViewBox): Int32Array {
+    const triggers = live.triggers;
+    if (
+      triggers.groupListAffine === undefined ||
+      triggers.hasOwnMotion === undefined ||
+      triggers.objectTurns === undefined ||
+      triggers.objectLocksX === undefined
+    ) {
+      return this.dynamic;
+    }
+    let cl = this.clusters;
+    // A UI trigger that pins an object anew takes it out of its cluster.
+    if (cl === null || this.clusterOwner !== triggers || cl.uiGen !== triggers.uiAnchorGen) {
+      cl = this.buildClusters(live);
+      this.clusters = cl;
+      this.clusterOwner = triggers;
+    }
+    const gen = triggers.motionGen;
+    if (gen !== cl.taintGen) {
+      // hasOwnMotion only ever turns on, so a tainted cluster stays so.
+      for (let c = 0; c < cl.count; c++) {
+        if (cl.tainted[c] === 1) continue;
+        for (let k = cl.memberFirst[c]; k < cl.memberFirst[c + 1]; k++) {
+          if (triggers.hasOwnMotion(cl.members[k])) {
+            cl.tainted[c] = 1;
+            break;
+          }
+        }
+      }
+      cl.taintGen = gen;
+    }
+    const motion = triggers.hasMotion;
+    const a = this.clusterA;
+    const m = this.clusterM;
+    const kk = this.clusterK;
+    let changed = !cl.runValid;
+    for (let c = 0; c < cl.count; c++) {
+      let on = 1;
+      if (cl.tainted[c] === 0) {
+        const rep = cl.rep[c];
+        let a0 = 1;
+        let a1 = 0;
+        let a2 = 0;
+        let a3 = 1;
+        let a4 = 0;
+        let a5 = 0;
+        let rx = cl.reach[c];
+        let ry = rx;
+        // settle's growth of the reach, from the transform any of them has:
+        // the same steps on the largest reach give the largest result.
+        if (motion && triggers.objectTransform(rep, m)) {
+          triggers.groupListAffine(rep, a);
+          a0 = a[0];
+          a1 = a[1];
+          a2 = a[2];
+          a3 = a[3];
+          a4 = a[4];
+          a5 = a[5];
+          rx *= Math.hypot(m[0], m[2]);
+          ry *= Math.hypot(m[1], m[3]);
+          if (triggers.carryOnlyScale?.(rep, kk)) {
+            rx /= Math.abs(kk[0]);
+            ry /= Math.abs(kk[1]);
+          }
+          if (m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1) {
+            // A classic speed portal and the like keep their x.
+            if (cl.locksX[c] === 1) {
+              a0 = 1;
+              a2 = 0;
+              a4 = 0;
+            }
+            if (triggers.groupPose?.(rep, m)) {
+              const grow = Math.max(1, Math.abs(m[1]), Math.abs(m[2]));
+              rx *= grow;
+              ry *= grow;
+            }
+          }
+        }
+        // One unit over for the rounding between the corners and each
+        // object's own point.
+        rx = rx * ENTER_GROW_FROM + ENTER_SLIDE + 1;
+        ry = ry * ENTER_GROW_FROM + ENTER_SLIDE + 1;
+        const b = c * 4;
+        const x0 = cl.box[b];
+        const y0 = cl.box[b + 1];
+        const x1 = cl.box[b + 2];
+        const y1 = cl.box[b + 3];
+        const xa = a0 * x0 + a2 * y0 + a4;
+        const xb = a0 * x1 + a2 * y0 + a4;
+        const xc = a0 * x0 + a2 * y1 + a4;
+        const xd = a0 * x1 + a2 * y1 + a4;
+        const ya = a1 * x0 + a3 * y0 + a5;
+        const yb = a1 * x1 + a3 * y0 + a5;
+        const yc = a1 * x0 + a3 * y1 + a5;
+        const yd = a1 * x1 + a3 * y1 + a5;
+        // Math.min and max keep a NaN, which no test below passes, as
+        // settle's do not: such a cluster is settled.
+        const minX = Math.min(xa, xb, xc, xd);
+        const maxX = Math.max(xa, xb, xc, xd);
+        const minY = Math.min(ya, yb, yc, yd);
+        const maxY = Math.max(ya, yb, yc, yd);
+        if (maxX + rx < view.x0 || minX - rx > view.x1 || maxY + ry < view.y0 || minY - ry > view.y1) {
+          on = 0;
+          for (let k = cl.variesFirst[c]; k < cl.variesFirst[c + 1]; k++) {
+            const o = cl.varies[k];
+            this.objects.state[o] = this.blendState(o, live);
+          }
+        }
+      }
+      cl.live[c] = on;
+      if (on !== cl.lastLive[c]) changed = true;
+    }
+    if (changed) {
+      const run = this.dynRun;
+      let n = 0;
+      let wanted = cl.always.length;
+      for (let c = 0; c < cl.count; c++) if (cl.live[c] === 1) wanted += cl.slotFirst[c + 1] - cl.slotFirst[c];
+      if (wanted * 16 < this.dynamic.length) {
+        // Few: the live clusters' slots one after another, then sorted.
+        run.set(cl.always, 0);
+        n = cl.always.length;
+        for (let c = 0; c < cl.count; c++) {
+          if (cl.live[c] === 0) continue;
+          for (let k = cl.slotFirst[c]; k < cl.slotFirst[c + 1]; k++) run[n++] = cl.slots[k];
+        }
+        run.subarray(0, n).sort();
+      } else {
+        const dynamic = this.dynamic;
+        const of = cl.slotCluster;
+        for (let k = 0; k < dynamic.length; k++) {
+          const c = of[k];
+          if (c < 0 || cl.live[c] === 1) run[n++] = dynamic[k];
+        }
+      }
+      this.dynLength = n;
+      this.dynView = run.subarray(0, n);
+      cl.lastLive.set(cl.live);
+      cl.runValid = true;
+    }
+    return this.dynView;
+  }
+
+  /** The clusters of the dynamic run's objects (Clusters), for the runtime `live` plays. */
+  private buildClusters(live: LiveScene): Clusters {
+    const triggers = live.triggers;
+    const meta = this.meta;
+    const slots = this.slots;
+    const os = this.objects;
+    const objects = this.level.objects;
+    const dynamic = this.dynamic;
+    const links = this.links;
+    const ids = new Map<string, number>();
+    const clusterOf = new Map<number, number>();
+    const slotCluster = new Int32Array(dynamic.length);
+    const always: number[] = [];
+    const memberLists: number[][] = [];
+    const slotLists: number[][] = [];
+    for (let k = 0; k < dynamic.length; k++) {
+      const s = dynamic[k];
+      const o = meta.object[slots.sprite[s]];
+      let c = clusterOf.get(o);
+      if (c === undefined) {
+        const groups = objects[o].groups;
+        if (
+          groups.length === 0 ||
+          this.carried[o] === 1 ||
+          (links !== null && links.setOf[o] >= 0) ||
+          triggers.isUIObject(o)
+        ) {
+          c = -1;
+        } else {
+          const key = `${groups.join(",")}|${triggers.objectTurns(o) ? 1 : 0}|${triggers.objectLocksX(o) ? 1 : 0}`;
+          c = ids.get(key);
+          if (c === undefined) {
+            c = memberLists.length;
+            ids.set(key, c);
+            memberLists.push([]);
+            slotLists.push([]);
+          }
+          memberLists[c].push(o);
+          // Its blend state, where it is the same whatever the colours do,
+          // is settled here for good: settle would write the same.
+          if (os.varies[o] === 0) os.state[o] = os.startState[o];
+        }
+        clusterOf.set(o, c);
+      }
+      slotCluster[k] = c;
+      if (c < 0) always.push(s);
+      else slotLists[c].push(s);
+    }
+    const count = memberLists.length;
+    const rep = new Int32Array(count);
+    const box = new Float64Array(count * 4);
+    const reach = new Float64Array(count);
+    const locksX = new Uint8Array(count);
+    const memberFirst = new Int32Array(count + 1);
+    const slotFirst = new Int32Array(count + 1);
+    const variesFirst = new Int32Array(count + 1);
+    const members: number[] = [];
+    const clusterSlots: number[] = [];
+    const varies: number[] = [];
+    for (let c = 0; c < count; c++) {
+      const list = memberLists[c].sort((p, q) => p - q);
+      rep[c] = list[0];
+      locksX[c] = triggers.objectLocksX(list[0]) ? 1 : 0;
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      let r = 0;
+      for (const o of list) {
+        const at = objects[o];
+        x0 = Math.min(x0, at.x);
+        y0 = Math.min(y0, at.y);
+        x1 = Math.max(x1, at.x);
+        y1 = Math.max(y1, at.y);
+        r = Math.max(r, os.reach[o]);
+        members.push(o);
+        if (os.varies[o] !== 0) varies.push(o);
+      }
+      box[c * 4] = x0;
+      box[c * 4 + 1] = y0;
+      box[c * 4 + 2] = x1;
+      box[c * 4 + 3] = y1;
+      reach[c] = r;
+      for (const s of slotLists[c]) clusterSlots.push(s);
+      memberFirst[c + 1] = members.length;
+      slotFirst[c + 1] = clusterSlots.length;
+      variesFirst[c + 1] = varies.length;
+    }
+    this.dynRun = new Int32Array(Math.max(1, dynamic.length));
+    this.dynLength = 0;
+    return {
+      count,
+      rep,
+      box,
+      reach,
+      locksX,
+      memberFirst,
+      members: Int32Array.from(members),
+      slotFirst,
+      slots: Int32Array.from(clusterSlots),
+      variesFirst,
+      varies: Int32Array.from(varies),
+      always: Int32Array.from(always),
+      slotCluster,
+      tainted: new Uint8Array(count),
+      taintGen: Number.NaN,
+      live: new Uint8Array(count),
+      lastLive: new Uint8Array(count),
+      runValid: false,
+      uiGen: triggers.uiAnchorGen,
+    };
   }
 
   /**
@@ -1646,7 +2223,24 @@ export class DrawList {
     const slots = this.slots;
     const meta = this.meta;
     const state = this.objects.state[o];
-    for (let s = 0; s < slots.sprite.length; s++) {
+    if (this.slotFirst === null || this.slotList === null) {
+      // Each object's slots, ascending, so this need not pass over the
+      // whole level's.
+      const n = this.level.objects.length;
+      const first = new Int32Array(n + 1);
+      const count = this.stats.slots;
+      for (let s = 0; s < count; s++) first[meta.object[slots.sprite[s]] + 1]++;
+      for (let k = 0; k < n; k++) first[k + 1] += first[k];
+      const fill = first.slice(0, n);
+      const list = new Int32Array(Math.max(1, count));
+      for (let s = 0; s < count; s++) list[fill[meta.object[slots.sprite[s]]]++] = s;
+      this.slotFirst = first;
+      this.slotList = list;
+    }
+    if (o < 0 || o >= this.level.objects.length) return null;
+    const list = this.slotList;
+    for (let k = this.slotFirst[o]; k < this.slotFirst[o + 1]; k++) {
+      const s = list[k];
       const i = slots.sprite[s];
       if (meta.object[i] !== o || meta.main[i] !== 1 || meta.glow[i] !== 0) continue;
       const mask = slots.mask[s];
@@ -2185,20 +2779,41 @@ export class DrawList {
    * [GameObject::colorForMode :173028-173089: groupColor :173063, the shift
    *  after it, transformColor :173079]
    */
-  private worn(object: LevelObject, base: Rgb, isMain: boolean, shift: HsvShift | null, colours: ColorSource): Rgb {
+  private worn(o: number, base: Rgb, isMain: boolean, shift: HsvShift | null, shiftId: number, colours: ColorSource): Rgb {
     let rgb = base;
     if (colours.pulsesForGroup) {
       // In ascending group id, each once. [gdp PlayLayer::optimizeColorGroups
       //  :96556-96595; GameObject::addToColorGroup :169721-169745]
-      for (const g of colourGroups(object)) {
-        const pulses = colours.pulsesForGroup(g);
+      const groups = this.groupsStamp[o] === this.gather ? this.groupsOf[o] : colourGroups(this.level.objects[o]);
+      for (let k = 0; k < groups.length; k++) {
+        const pulses = colours.pulsesForGroup(groups[k]);
         if (!pulses) continue;
         for (const p of pulses) {
           if (pulseAppliesTo(p, isMain)) rgb = colorForPulse(rgb, p, (n) => colours.get(n));
         }
       }
     }
-    return applyHsv(rgb, shift);
+    return shiftId === SHIFT_UNINTERNED ? applyHsv(rgb, shift) : this.hsvOf(rgb, shiftId);
+  }
+
+  /**
+   * applyHsv(rgb, the sprites' interned shift `id`), or rgb itself for -1 as
+   * applyHsv gives for an identity shift: the shift's last answer when it
+   * is asked for the same colour again.
+   */
+  private hsvOf(rgb: Rgb, id: number): Rgb {
+    if (id < 0) return rgb;
+    const k = id * 3;
+    const memo = this.hsvIn;
+    // Nothing asked yet is no answer: a colour of NaNs would match the empty key.
+    const known = this.hsvOut[id];
+    if (known !== null && Object.is(memo[k], rgb.r) && Object.is(memo[k + 1], rgb.g) && Object.is(memo[k + 2], rgb.b)) return known;
+    const out = applyHsv(rgb, this.shifts[id]);
+    memo[k] = rgb.r;
+    memo[k + 1] = rgb.g;
+    memo[k + 2] = rgb.b;
+    this.hsvOut[id] = out;
+    return out;
   }
 
   /**
@@ -2221,19 +2836,26 @@ export class DrawList {
     if (meta.black[i] === 1) {
       rgb = BLACK;
     } else if (id === CHANNEL.LIGHTER) {
-      const main = this.worn(object, colours.get(meta.mainChannel[i]), true, object.baseHsv, colours);
-      rgb = applyHsv(lighterColor(main), meta.shift[i]);
+      const main = this.worn(o, colours.get(meta.mainChannel[i]), true, object.baseHsv, SHIFT_UNINTERNED, colours);
+      rgb = this.hsvOf(lighterColor(main), this.shiftId[i]);
     } else {
       // A colour object's one colour is the detail one to a pulse.
       // [gdp GameObject::colorForMode :173051-173063; isColorObject
       //  :172527-172536]
-      rgb = this.worn(object, channel, meta.pulseMain[i] === 1, meta.shift[i], colours);
+      rgb = this.worn(o, channel, meta.pulseMain[i] === 1, meta.shift[i], this.shiftId[i], colours);
     }
     // The channel's opacity as the game rounds it for the object's sprites.
     // [channelOpacityMod; GameObject::setOpacity :167631-167636, :167683-167687]
     let alpha = meta.ownAlpha[i] * channelOpacityMod(channel.a);
     // Each group once. [gdp GameObject::groupOpacityMod :170163-170182; addToOpacityGroup :169834-169841]
-    for (const g of opacityGroups(object)) alpha *= live.triggers.groupAlphaOf(g);
+    // A group at exactly 1 leaves the product as it is, so an object none of
+    // whose groups fades it skips them.
+    if (this.groupsStamp[o] !== this.gather) {
+      for (const g of opacityGroups(object)) alpha *= live.triggers.groupAlphaOf(g);
+    } else if (this.alphaOne[o] === 0) {
+      const groups = this.groupsOf[o];
+      for (let k = 0; k < groups.length; k++) alpha *= live.triggers.groupAlphaOf(groups[k]);
+    }
     const area = live.triggers.areaVisualOf?.(o);
     if (area) {
       if (area.opacity !== undefined) alpha *= area.opacity;
@@ -2247,7 +2869,13 @@ export class DrawList {
     // A beast's glow is set to the background's colour, lightened, every
     // frame, after anything else has coloured it.
     // [gdp PlayLayer::updateVisibility :95835-95838, :95989-95990]
-    if (meta.glow[i] === GLOW_BEAST) rgb = applyHsv(colours.get(CHANNEL.BG), BEAST_GLOW_TINT);
+    if (meta.glow[i] === GLOW_BEAST) {
+      if (this.beastGather !== this.gather) {
+        this.beastGather = this.gather;
+        this.beastTint = applyHsv(colours.get(CHANNEL.BG), BEAST_GLOW_TINT);
+      }
+      rgb = this.beastTint;
+    }
     const b = at * 4;
     this.bytes[b + 40] = rgb.r;
     this.bytes[b + 41] = rgb.g;
@@ -2866,6 +3494,9 @@ function buildDrawList(
     }
   }
 
+  const carried = new Uint8Array(level.objects.length);
+  if (movingObjects) for (const o of movingObjects) if (o >= 0 && o < carried.length) carried[o] = 1;
+
   // The Item Counter labels: which sprite holds each letter.
   const labels: CounterLabel[] = [];
   const labelOf = new Map<number, CounterLabel>();
@@ -2922,6 +3553,7 @@ function buildDrawList(
     links,
     labels,
     font ?? null,
+    carried,
   );
 }
 

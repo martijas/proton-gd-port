@@ -664,6 +664,13 @@ export class ShaderBand {
   private width = 0;
   private height = 0;
   private drawing = false;
+  /**
+   * The uniform locations of `program`, looked up the first time it draws
+   * rather than by name on every frame; `locationsOf` says which program
+   * they belong to, so a program built again gets its own.
+   */
+  private locations: BandLocations | null = null;
+  private locationsOf: Program | null = null;
 
   constructor(private readonly ctx: GlContext) {}
 
@@ -740,13 +747,18 @@ export class ShaderBand {
     const gl = this.ctx.gl;
     const p = this.program;
     if (!p || !this.texture) return;
+    if (this.locationsOf !== p || !this.locations) {
+      this.locations = bandLocations(p);
+      this.locationsOf = p;
+    }
+    const at = this.locations;
     p.use();
     // The scratch unit, bound here every pass rather than once: it is shared
     // with the second font page, the middleground and every texture upload.
     gl.activeTexture(gl.TEXTURE0 + UPLOAD_UNIT);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.uniform1i(p.location("CC_Texture0"), UPLOAD_UNIT);
-    setUniforms(gl, p, u);
+    gl.uniform1i(at.CC_Texture0, UPLOAD_UNIT);
+    setUniforms(gl, at, u);
     gl.bindVertexArray(this.vao);
     if (opaque) gl.disable(gl.BLEND);
     else gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -789,118 +801,217 @@ export class ShaderBand {
   }
 }
 
+/** Every uniform `composite` sets, in the order it sets them. */
+const BAND_UNIFORM_NAMES = [
+  "CC_Texture0",
+  "_textureScale",
+  "_textureScaleInv",
+  "_screenAspect",
+  "_screenAspectInv",
+  "_shockWaveTime",
+  "_shockWaveTime1",
+  "_shockWaveTime2",
+  "_shockWaveTime3",
+  "_shockWaveTime4",
+  "_shockWaveStrength",
+  "_shockWaveWaves",
+  "_shockWaveCenter",
+  "_shockWaveInvert",
+  "_shockWaveMinSize",
+  "_shockWaveMaxSize",
+  "_shockWaveMaxDistVal",
+  "_shockLineTime",
+  "_shockLineTime1",
+  "_shockLineTime2",
+  "_shockLineTime3",
+  "_shockLineTime4",
+  "_shockLineAxis",
+  "_shockLineDirection",
+  "_shockLineDual",
+  "_shockLineWaves",
+  "_shockLineStrength",
+  "_shockLineCenter",
+  "_shockLineMaxDistVal",
+  "_glitchBot",
+  "_glitchTop",
+  "_glitchXOffset",
+  "_glitchColOffset",
+  "_glitchRnd",
+  "_cGTime",
+  "_cGRGBOffset",
+  "_cGYOffset",
+  "_cGStrength",
+  "_cGHeight",
+  "_cGLineStrength",
+  "_cGLineThick",
+  "_bulgeOrigin",
+  "_bulgeValue",
+  "_bulgeValue2",
+  "_bulgeRadius",
+  "_pinchCenterPos",
+  "_pinchValue",
+  "_pinchCalc1",
+  "_pinchRadius",
+  "_blurUseRef",
+  "_blurRefColor",
+  "_blurIntensity",
+  "_blurFade",
+  "_blurOnlyEmpty",
+  "_radialBlurCenter",
+  "_radialBlurValue",
+  "_motionBlurValue",
+  "_motionBlurMult",
+  "_motionBlurDual",
+  "_chromaticXOff",
+  "_chromaticYOff",
+  "_lensCircleStrength",
+  "_lensCircleStart",
+  "_lensCircleEnd",
+  "_lensCircleOrigin",
+  "_lensCircleTint",
+  "_lensCircleAdditive",
+  "_grayscaleValue",
+  "_grayscaleUseLum",
+  "_grayscaleTint",
+  "_sepiaValue",
+  "_invertColorValue",
+  "_hueShiftCosA",
+  "_hueShiftSinA",
+  "_colorChangeC",
+  "_colorChangeB",
+  "_rowmod",
+  "_colmod",
+  "_rowmodCalc",
+  "_colmodCalc",
+  "_splitXStart",
+  "_splitXRange",
+  "_splitXRangeMult",
+  "_splitYStart",
+  "_splitYRange",
+  "_splitYRangeMult",
+] as const;
+
+/** The band program's uniform locations by name, looked up once per program. */
+type BandLocations = Record<(typeof BAND_UNIFORM_NAMES)[number], WebGLUniformLocation | null>;
+
+function bandLocations(p: Program): BandLocations {
+  const at = {} as BandLocations;
+  for (const name of BAND_UNIFORM_NAMES) at[name] = p.location(name);
+  return at;
+}
+
 /**
  * Every uniform the shader reads, each frame. Booleans take a float, as the
  * game sets them. An unset uniform is zero, which for the split screen would
  * be "on", so `_colmod` / `_rowmod` default to 1 when the effect is off.
  */
-function setUniforms(gl: WebGL2RenderingContext, p: Program, u: BandUniforms): void {
-  f2(gl, p, "_textureScale", u.textureScale[0], u.textureScale[1]);
-  f2(gl, p, "_textureScaleInv", u.textureScaleInv[0], u.textureScaleInv[1]);
-  f1(gl, p, "_screenAspect", u.screenAspect);
-  f1(gl, p, "_screenAspectInv", 1 / u.screenAspect);
+function setUniforms(gl: WebGL2RenderingContext, at: BandLocations, u: BandUniforms): void {
+  f2(gl, at._textureScale, u.textureScale[0], u.textureScale[1]);
+  f2(gl, at._textureScaleInv, u.textureScaleInv[0], u.textureScaleInv[1]);
+  f1(gl, at._screenAspect, u.screenAspect);
+  f1(gl, at._screenAspectInv, 1 / u.screenAspect);
 
-  f1(gl, p, "_shockWaveTime", u.shockWaveTime);
-  f1(gl, p, "_shockWaveTime1", u.shockWaveTime1);
-  f1(gl, p, "_shockWaveTime2", u.shockWaveTime2);
-  f1(gl, p, "_shockWaveTime3", u.shockWaveTime3);
-  f1(gl, p, "_shockWaveTime4", u.shockWaveTime4);
-  f1(gl, p, "_shockWaveStrength", u.shockWaveStrength);
-  f1(gl, p, "_shockWaveWaves", u.shockWaveWaves);
-  f2(gl, p, "_shockWaveCenter", u.shockWaveCenter[0], u.shockWaveCenter[1]);
-  f1(gl, p, "_shockWaveInvert", u.shockWaveInvert ? 1 : 0);
-  f1(gl, p, "_shockWaveMinSize", u.shockWaveMinSize);
-  f1(gl, p, "_shockWaveMaxSize", u.shockWaveMaxSize);
-  f1(gl, p, "_shockWaveMaxDistVal", u.shockWaveMaxDistVal);
+  f1(gl, at._shockWaveTime, u.shockWaveTime);
+  f1(gl, at._shockWaveTime1, u.shockWaveTime1);
+  f1(gl, at._shockWaveTime2, u.shockWaveTime2);
+  f1(gl, at._shockWaveTime3, u.shockWaveTime3);
+  f1(gl, at._shockWaveTime4, u.shockWaveTime4);
+  f1(gl, at._shockWaveStrength, u.shockWaveStrength);
+  f1(gl, at._shockWaveWaves, u.shockWaveWaves);
+  f2(gl, at._shockWaveCenter, u.shockWaveCenter[0], u.shockWaveCenter[1]);
+  f1(gl, at._shockWaveInvert, u.shockWaveInvert ? 1 : 0);
+  f1(gl, at._shockWaveMinSize, u.shockWaveMinSize);
+  f1(gl, at._shockWaveMaxSize, u.shockWaveMaxSize);
+  f1(gl, at._shockWaveMaxDistVal, u.shockWaveMaxDistVal);
 
-  f1(gl, p, "_shockLineTime", u.shockLineTime);
-  f1(gl, p, "_shockLineTime1", u.shockLineTime1);
-  f1(gl, p, "_shockLineTime2", u.shockLineTime2);
-  f1(gl, p, "_shockLineTime3", u.shockLineTime3);
-  f1(gl, p, "_shockLineTime4", u.shockLineTime4);
-  f1(gl, p, "_shockLineAxis", u.shockLineAxis ? 1 : 0);
-  f1(gl, p, "_shockLineDirection", u.shockLineDirection ? 1 : 0);
-  f1(gl, p, "_shockLineDual", u.shockLineDual ? 1 : 0);
-  f1(gl, p, "_shockLineWaves", u.shockLineWaves);
-  f2(gl, p, "_shockLineStrength", u.shockLineStrength[0], u.shockLineStrength[1]);
-  f1(gl, p, "_shockLineCenter", u.shockLineCenter);
-  f1(gl, p, "_shockLineMaxDistVal", u.shockLineMaxDistVal);
+  f1(gl, at._shockLineTime, u.shockLineTime);
+  f1(gl, at._shockLineTime1, u.shockLineTime1);
+  f1(gl, at._shockLineTime2, u.shockLineTime2);
+  f1(gl, at._shockLineTime3, u.shockLineTime3);
+  f1(gl, at._shockLineTime4, u.shockLineTime4);
+  f1(gl, at._shockLineAxis, u.shockLineAxis ? 1 : 0);
+  f1(gl, at._shockLineDirection, u.shockLineDirection ? 1 : 0);
+  f1(gl, at._shockLineDual, u.shockLineDual ? 1 : 0);
+  f1(gl, at._shockLineWaves, u.shockLineWaves);
+  f2(gl, at._shockLineStrength, u.shockLineStrength[0], u.shockLineStrength[1]);
+  f1(gl, at._shockLineCenter, u.shockLineCenter);
+  f1(gl, at._shockLineMaxDistVal, u.shockLineMaxDistVal);
 
-  f1(gl, p, "_glitchBot", u.glitchBot);
-  f1(gl, p, "_glitchTop", u.glitchTop);
-  f1(gl, p, "_glitchXOffset", u.glitchXOffset);
-  f2(gl, p, "_glitchColOffset", u.glitchColOffset[0], u.glitchColOffset[1]);
-  f1(gl, p, "_glitchRnd", u.glitchRnd);
+  f1(gl, at._glitchBot, u.glitchBot);
+  f1(gl, at._glitchTop, u.glitchTop);
+  f1(gl, at._glitchXOffset, u.glitchXOffset);
+  f2(gl, at._glitchColOffset, u.glitchColOffset[0], u.glitchColOffset[1]);
+  f1(gl, at._glitchRnd, u.glitchRnd);
 
-  f1(gl, p, "_cGTime", u.cGTime);
-  f1(gl, p, "_cGRGBOffset", u.cGRGBOffset);
-  f1(gl, p, "_cGYOffset", u.cGYOffset);
-  f1(gl, p, "_cGStrength", u.cGStrength);
-  f1(gl, p, "_cGHeight", u.cGHeight);
-  f1(gl, p, "_cGLineStrength", u.cGLineStrength);
-  f1(gl, p, "_cGLineThick", u.cGLineThick);
+  f1(gl, at._cGTime, u.cGTime);
+  f1(gl, at._cGRGBOffset, u.cGRGBOffset);
+  f1(gl, at._cGYOffset, u.cGYOffset);
+  f1(gl, at._cGStrength, u.cGStrength);
+  f1(gl, at._cGHeight, u.cGHeight);
+  f1(gl, at._cGLineStrength, u.cGLineStrength);
+  f1(gl, at._cGLineThick, u.cGLineThick);
 
-  f2(gl, p, "_bulgeOrigin", u.bulgeOrigin[0], u.bulgeOrigin[1]);
-  f1(gl, p, "_bulgeValue", u.bulgeValue);
-  f1(gl, p, "_bulgeValue2", u.bulgeValue2);
-  f1(gl, p, "_bulgeRadius", u.bulgeRadius);
+  f2(gl, at._bulgeOrigin, u.bulgeOrigin[0], u.bulgeOrigin[1]);
+  f1(gl, at._bulgeValue, u.bulgeValue);
+  f1(gl, at._bulgeValue2, u.bulgeValue2);
+  f1(gl, at._bulgeRadius, u.bulgeRadius);
 
-  f2(gl, p, "_pinchCenterPos", u.pinchCenter[0], u.pinchCenter[1]);
-  f2(gl, p, "_pinchValue", u.pinchValue[0], u.pinchValue[1]);
-  f2(gl, p, "_pinchCalc1", u.pinchCalc[0], u.pinchCalc[1]);
-  f1(gl, p, "_pinchRadius", u.pinchRadius);
+  f2(gl, at._pinchCenterPos, u.pinchCenter[0], u.pinchCenter[1]);
+  f2(gl, at._pinchValue, u.pinchValue[0], u.pinchValue[1]);
+  f2(gl, at._pinchCalc1, u.pinchCalc[0], u.pinchCalc[1]);
+  f1(gl, at._pinchRadius, u.pinchRadius);
 
-  f1(gl, p, "_blurUseRef", u.blurUseRef ? 1 : 0);
-  f3(gl, p, "_blurRefColor", u.blurRefColor);
-  f1(gl, p, "_blurIntensity", u.blurIntensity);
-  f1(gl, p, "_blurFade", u.blurFade);
-  f1(gl, p, "_blurOnlyEmpty", u.blurOnlyEmpty ? 1 : 0);
+  f1(gl, at._blurUseRef, u.blurUseRef ? 1 : 0);
+  f3(gl, at._blurRefColor, u.blurRefColor);
+  f1(gl, at._blurIntensity, u.blurIntensity);
+  f1(gl, at._blurFade, u.blurFade);
+  f1(gl, at._blurOnlyEmpty, u.blurOnlyEmpty ? 1 : 0);
 
-  f2(gl, p, "_radialBlurCenter", u.radialBlurCenter[0], u.radialBlurCenter[1]);
-  f1(gl, p, "_radialBlurValue", u.radialBlurValue);
-  f2(gl, p, "_motionBlurValue", u.motionBlurValue[0], u.motionBlurValue[1]);
-  f1(gl, p, "_motionBlurMult", u.motionBlurMult);
-  f1(gl, p, "_motionBlurDual", u.motionBlurDual ? 1 : 0);
+  f2(gl, at._radialBlurCenter, u.radialBlurCenter[0], u.radialBlurCenter[1]);
+  f1(gl, at._radialBlurValue, u.radialBlurValue);
+  f2(gl, at._motionBlurValue, u.motionBlurValue[0], u.motionBlurValue[1]);
+  f1(gl, at._motionBlurMult, u.motionBlurMult);
+  f1(gl, at._motionBlurDual, u.motionBlurDual ? 1 : 0);
 
-  f1(gl, p, "_chromaticXOff", u.chromaticX);
-  f1(gl, p, "_chromaticYOff", u.chromaticY);
-  f1(gl, p, "_lensCircleStrength", u.lensStrength);
-  f1(gl, p, "_lensCircleStart", u.lensStart);
-  f1(gl, p, "_lensCircleEnd", u.lensEnd);
-  f2(gl, p, "_lensCircleOrigin", u.lensOrigin[0], u.lensOrigin[1]);
-  f3(gl, p, "_lensCircleTint", u.lensTint);
-  f1(gl, p, "_lensCircleAdditive", u.lensAdditive ? 1 : 0);
+  f1(gl, at._chromaticXOff, u.chromaticX);
+  f1(gl, at._chromaticYOff, u.chromaticY);
+  f1(gl, at._lensCircleStrength, u.lensStrength);
+  f1(gl, at._lensCircleStart, u.lensStart);
+  f1(gl, at._lensCircleEnd, u.lensEnd);
+  f2(gl, at._lensCircleOrigin, u.lensOrigin[0], u.lensOrigin[1]);
+  f3(gl, at._lensCircleTint, u.lensTint);
+  f1(gl, at._lensCircleAdditive, u.lensAdditive ? 1 : 0);
 
-  f1(gl, p, "_grayscaleValue", u.grayscale);
-  f1(gl, p, "_grayscaleUseLum", u.grayscaleUseLum ? 1 : 0);
-  f3(gl, p, "_grayscaleTint", u.grayscaleTint);
-  f1(gl, p, "_sepiaValue", u.sepia);
-  gl.uniform4f(p.location("_invertColorValue"), u.invert[0], u.invert[1], u.invert[2], u.invert[3]);
-  f1(gl, p, "_hueShiftCosA", u.hueCos);
-  f1(gl, p, "_hueShiftSinA", u.hueSin);
-  f3(gl, p, "_colorChangeC", u.colorChangeC);
-  f3(gl, p, "_colorChangeB", u.colorChangeB);
+  f1(gl, at._grayscaleValue, u.grayscale);
+  f1(gl, at._grayscaleUseLum, u.grayscaleUseLum ? 1 : 0);
+  f3(gl, at._grayscaleTint, u.grayscaleTint);
+  f1(gl, at._sepiaValue, u.sepia);
+  gl.uniform4f(at._invertColorValue, u.invert[0], u.invert[1], u.invert[2], u.invert[3]);
+  f1(gl, at._hueShiftCosA, u.hueCos);
+  f1(gl, at._hueShiftSinA, u.hueSin);
+  f3(gl, at._colorChangeC, u.colorChangeC);
+  f3(gl, at._colorChangeB, u.colorChangeB);
 
-  f1(gl, p, "_rowmod", u.rowmod);
-  f1(gl, p, "_colmod", u.colmod);
-  f1(gl, p, "_rowmodCalc", u.rowmodCalc);
-  f1(gl, p, "_colmodCalc", u.colmodCalc);
-  f1(gl, p, "_splitXStart", u.splitXStart);
-  f1(gl, p, "_splitXRange", u.splitXRange);
-  f1(gl, p, "_splitXRangeMult", u.splitXRangeMult);
-  f1(gl, p, "_splitYStart", u.splitYStart);
-  f1(gl, p, "_splitYRange", u.splitYRange);
-  f1(gl, p, "_splitYRangeMult", u.splitYRangeMult);
+  f1(gl, at._rowmod, u.rowmod);
+  f1(gl, at._colmod, u.colmod);
+  f1(gl, at._rowmodCalc, u.rowmodCalc);
+  f1(gl, at._colmodCalc, u.colmodCalc);
+  f1(gl, at._splitXStart, u.splitXStart);
+  f1(gl, at._splitXRange, u.splitXRange);
+  f1(gl, at._splitXRangeMult, u.splitXRangeMult);
+  f1(gl, at._splitYStart, u.splitYStart);
+  f1(gl, at._splitYRange, u.splitYRange);
+  f1(gl, at._splitYRangeMult, u.splitYRangeMult);
 }
 
-function f1(gl: WebGL2RenderingContext, p: Program, name: string, x: number): void {
-  gl.uniform1f(p.location(name), x);
+function f1(gl: WebGL2RenderingContext, at: WebGLUniformLocation | null, x: number): void {
+  gl.uniform1f(at, x);
 }
 
-function f2(gl: WebGL2RenderingContext, p: Program, name: string, x: number, y: number): void {
-  gl.uniform2f(p.location(name), x, y);
+function f2(gl: WebGL2RenderingContext, at: WebGLUniformLocation | null, x: number, y: number): void {
+  gl.uniform2f(at, x, y);
 }
 
-function f3(gl: WebGL2RenderingContext, p: Program, name: string, c: readonly number[]): void {
-  gl.uniform3f(p.location(name), c[0], c[1], c[2]);
+function f3(gl: WebGL2RenderingContext, at: WebGLUniformLocation | null, c: readonly number[]): void {
+  gl.uniform3f(at, c[0], c[1], c[2]);
 }

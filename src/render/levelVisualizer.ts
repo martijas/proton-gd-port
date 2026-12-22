@@ -92,11 +92,15 @@ export function visualizerScreenRects(
   sfx: { level: number; peak: number; age: number },
 ): MeterRect[] {
   const out: MeterRect[] = [];
-  for (const [x, m] of [
-    [VISUALIZER_MUSIC_X, music],
-    [VISUALIZER_SFX_X, sfx],
-  ] as const) {
-    for (const r of visualizerRects(m.level, m.peak, m.age)) out.push({ ...r, x: r.x + x, y: r.y + height * 0.5 });
+  for (let k = 0; k < 2; k++) {
+    const x = k === 0 ? VISUALIZER_MUSIC_X : VISUALIZER_SFX_X;
+    const m = k === 0 ? music : sfx;
+    // visualizerRects makes its rectangles afresh, so they are moved in place.
+    for (const r of visualizerRects(m.level, m.peak, m.age)) {
+      r.x = r.x + x;
+      r.y = r.y + height * 0.5;
+      out.push(r);
+    }
   }
   return out;
 }

@@ -117,9 +117,11 @@ export class AudioLibrary implements MusicSource {
     void this.fetchBytes(path);
   }
 
-  /** Forgets every prefetched song. */
-  clearPrefetched(): void {
+  /** Forgets every prefetched song but `keep`, when it has one. */
+  clearPrefetched(keep?: string | null): void {
+    const kept = keep ? this.bytes.get(keep) : undefined;
     this.bytes.clear();
+    if (keep && kept) this.bytes.set(keep, kept);
   }
 
   private song(path: string): Song {
@@ -134,19 +136,9 @@ export class AudioLibrary implements MusicSource {
   private fetchBytes(path: string): Promise<ArrayBuffer | null> {
     const have = this.bytes.get(path);
     if (have) return have;
-    // A page instead of a sound is a file that is not there: the dev server
-    // answers a missing one with its index page rather than a 404.
-    const get = (url: string): Promise<ArrayBuffer | null> =>
-      fetch(url)
-        .then((res) => (res.ok && !res.headers.get("content-type")?.includes("text/html") ? res.arrayBuffer() : null))
-        .catch(() => null);
-    // Online levels ask for songs and library sounds the build never shipped:
-    // a Newgrounds song never is, and a library one only when an official
-    // level uses it. Those come from where the host config points instead.
-    const online = onlineUrl(path);
-    const fromOnline = (): Promise<ArrayBuffer | null> =>
-      online ? online.url().then((url) => (url ? get(url) : null), () => null) : Promise.resolve(null);
-    const job = online?.only ? fromOnline() : get(assetUrl(path)).then((data) => data ?? fromOnline());
+    const early = earlyBytes.get(path);
+    if (early) earlyBytes.delete(path);
+    const job = early ?? fetchSound(path);
     // Effects are decoded once and kept, so only the music library's songs
     // keep their bytes, until the next level.
     if (path.startsWith("audio/songs/")) this.bytes.set(path, job);
@@ -166,6 +158,38 @@ export class AudioLibrary implements MusicSource {
 }
 
 /**
+ * Sounds asked for before any library exists, by path: the first library to
+ * want one takes the request already under way, once.
+ */
+const earlyBytes = new Map<string, Promise<ArrayBuffer | null>>();
+
+/**
+ * Starts fetching sounds' bytes before the audio is set up (the boot asks for
+ * the interface's while it loads the rest). The same request a library would
+ * make, so the same bytes reach it.
+ */
+export function fetchEarly(paths: readonly string[]): void {
+  for (const path of paths) if (!earlyBytes.has(path)) earlyBytes.set(path, fetchSound(path));
+}
+
+/** A sound's bytes, from the build or from online; null when neither has it. */
+function fetchSound(path: string): Promise<ArrayBuffer | null> {
+  // A page instead of a sound is a file that is not there: the dev server
+  // answers a missing one with its index page rather than a 404.
+  const get = (url: string): Promise<ArrayBuffer | null> =>
+    fetch(url)
+      .then((res) => (res.ok && !res.headers.get("content-type")?.includes("text/html") ? res.arrayBuffer() : null))
+      .catch(() => null);
+  // Online levels ask for songs and library sounds the build never shipped:
+  // a Newgrounds song never is, and a library one only when an official
+  // level uses it. Those come from where the host config points instead.
+  const online = onlineUrl(path);
+  const fromOnline = (): Promise<ArrayBuffer | null> =>
+    online ? online.url().then((url) => (url ? get(url) : null), () => null) : Promise.resolve(null);
+  return online?.only ? fromOnline() : get(assetUrl(path)).then((data) => data ?? fromOnline());
+}
+
+/**
  * Where a sound the build may not have shipped can be fetched instead.
  * `only` when the build never ships it, so the asset is not tried first.
  */
@@ -182,7 +206,7 @@ function onlineUrl(path: string): { url: () => Promise<string | null>; only: boo
  * "maybe" or "" — anything non-empty is worth trying, and a file that then
  * fails to decode simply does not play.
  */
-function pickCodec(): Codec | null {
+export function pickCodec(): Codec | null {
   const probe = document.createElement("audio");
   if (probe.canPlayType('audio/ogg; codecs="vorbis"')) return "ogg";
   if (probe.canPlayType('audio/mp4; codecs="mp4a.40.2"')) return "m4a";

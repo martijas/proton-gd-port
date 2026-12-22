@@ -13,8 +13,8 @@
 import { base64ToBytes } from "../level/decode";
 import type { LevelObject } from "../level/types";
 import type { Font, FontFile } from "../assets/miscTypes";
-import { assetUrl, fetchAsset } from "../assets/paths";
-import { uploadTexture } from "../engine/gl/texture";
+import { fetchAsset } from "../assets/paths";
+import { decodeBitmap, releaseSource, uploadTexture } from "../engine/gl/texture";
 import { facePxPerUnit, layout } from "../ui/text";
 
 /** Property 31 on a text object: the string, url-safe base64. */
@@ -215,13 +215,9 @@ export async function loadLevelFont(
   const file = await fetchAsset<FontFile>("fonts/fonts.json");
   const font = file.fonts[name];
   if (!font) return null;
-  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`${font.image} could not be loaded`));
-    img.src = assetUrl(font.image);
-  });
+  const image = await decodeBitmap(font.image);
   const texture = uploadTexture(gl, image);
+  releaseSource(image);
   return { levelFont: { font, pxPerUnit: facePxPerUnit(file, font), unit }, texture };
 }
 

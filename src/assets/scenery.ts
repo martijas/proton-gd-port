@@ -6,6 +6,7 @@
 // over the first.
 
 import type { SceneryFile, SceneryImage } from "./miscTypes";
+import { decodeBitmap } from "../engine/gl/texture";
 import { assetUrl, fetchAsset } from "./paths";
 
 /**
@@ -75,5 +76,13 @@ export class Scenery {
       this.images.set(entry.image, pending);
     }
     return pending;
+  }
+
+  /**
+   * The same image decoded for an upload (decodeBitmap): not cached, so the
+   * caller uploads it and then releases it (releaseSource).
+   */
+  bitmap(entry: SceneryImage): Promise<TexImageSource> {
+    return decodeBitmap(entry.image);
   }
 }

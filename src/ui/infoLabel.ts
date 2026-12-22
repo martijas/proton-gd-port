@@ -97,23 +97,45 @@ export function infoLabelText(v: InfoLabelValues): string {
 export class PressCounter {
   private held: boolean[] = [false, false, false, false, false, false];
 
-  count(inputs: ReadonlyArray<{ jump: boolean; tap?: boolean; buttons?: readonly boolean[]; left: boolean; right: boolean }>): number {
+  count(inputs: readonly PressInput[]): number {
     let n = 0;
-    inputs.forEach((p, i) => {
-      const k = i * 3;
-      if (p.buttons && p.buttons.length > 0) {
-        for (const b of p.buttons) if (b) n++;
-      } else if ((p.jump && !this.held[k]) || p.tap) n++;
-      if (p.left && !this.held[k + 1]) n++;
-      if (p.right && !this.held[k + 2]) n++;
-      this.held[k] = p.jump;
-      this.held[k + 1] = p.left;
-      this.held[k + 2] = p.right;
-    });
+    for (let i = 0; i < inputs.length; i++) n += this.countOne(inputs[i], i * 3);
+    return n;
+  }
+
+  /**
+   * `count([p1])`, or `count([p1, p2])` with a second player to count, without
+   * the array: the game asks this once a step.
+   */
+  countStep(p1: PressInput, p2: PressInput | null): number {
+    let n = this.countOne(p1, 0);
+    if (p2) n += this.countOne(p2, 3);
+    return n;
+  }
+
+  private countOne(p: PressInput, k: number): number {
+    let n = 0;
+    if (p.buttons && p.buttons.length > 0) {
+      for (const b of p.buttons) if (b) n++;
+    } else if ((p.jump && !this.held[k]) || p.tap) n++;
+    if (p.left && !this.held[k + 1]) n++;
+    if (p.right && !this.held[k + 2]) n++;
+    this.held[k] = p.jump;
+    this.held[k + 1] = p.left;
+    this.held[k + 2] = p.right;
     return n;
   }
 
   reset(): void {
     this.held.fill(false);
   }
+}
+
+/** What the press counter reads of a step's input. */
+interface PressInput {
+  jump: boolean;
+  tap?: boolean;
+  buttons?: readonly boolean[];
+  left: boolean;
+  right: boolean;
 }

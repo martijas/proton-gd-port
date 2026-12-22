@@ -70,9 +70,33 @@ function metricsFor(font: Font, pxPerUnit: number, opts: TextOptions): Metrics {
   };
 }
 
+/**
+ * Each face's kerning pairs keyed `prev * 65536 + code`, built the first time
+ * the face is laid out. A pair is copied only when its key is exactly what
+ * `kerning` would write, so a lookup finds the same value the string key does.
+ */
+const numericKernings = new WeakMap<Record<string, number>, Map<number, number>>();
+
+function kerningTable(kernings: Record<string, number>): Map<number, number> {
+  let table = numericKernings.get(kernings);
+  if (!table) {
+    table = new Map();
+    for (const key of Object.keys(kernings)) {
+      const comma = key.indexOf(",");
+      const prev = Number(key.slice(0, comma));
+      const code = Number(key.slice(comma + 1));
+      if (comma < 0 || !(prev >= 0 && prev < 65536 && code >= 0 && code < 65536) || `${prev},${code}` !== key) continue;
+      table.set(prev * 65536 + code, kernings[key]);
+    }
+    numericKernings.set(kernings, table);
+  }
+  return table;
+}
+
 function kerning(font: Font, prev: number, code: number): number {
   if (prev < 0 || !font.kernings) return 0;
-  return font.kernings[`${prev},${code}`] ?? 0;
+  if (prev >= 65536 || code >= 65536) return font.kernings[`${prev},${code}`] ?? 0;
+  return kerningTable(font.kernings).get(prev * 65536 + code) ?? 0;
 }
 
 /** How wide one run of characters is, with no wrapping. */
@@ -148,6 +172,17 @@ function wrap(font: Font, text: string, m: Metrics, maxWidth: number | undefined
  * out of here.
  */
 export function layout(font: Font, pxPerUnit: number, text: string, opts: TextOptions = {}): TextLayout {
+  // The same layout every frame for the same text: menus redraw theirs 60
+  // times a second. Every caller only reads what it gets back.
+  const key = cacheKey(pxPerUnit, text, opts);
+  const cached = remembered(layouts, font, key);
+  if (cached) return cached;
+  const placed = layOut(font, pxPerUnit, text, opts);
+  remember(layouts, font, key, placed);
+  return placed;
+}
+
+function layOut(font: Font, pxPerUnit: number, text: string, opts: TextOptions): TextLayout {
   const m = metricsFor(font, pxPerUnit, opts);
   const lines = wrap(font, text, m, opts.maxWidth);
   const widths = lines.map((codes) => runWidth(font, codes, m));
@@ -184,10 +219,55 @@ export function layout(font: Font, pxPerUnit: number, text: string, opts: TextOp
 
 /** The box `layout` would produce, without placing anything. */
 export function measure(font: Font, pxPerUnit: number, text: string, opts: TextOptions = {}): { width: number; height: number; lines: number } {
-  const m = metricsFor(font, pxPerUnit, opts);
-  const lines = wrap(font, text, m, opts.maxWidth);
-  const width = lines.reduce((max, codes) => Math.max(max, runWidth(font, codes, m)), 0);
-  return { width, height: lines.length * m.lineHeight, lines: lines.length };
+  const key = cacheKey(pxPerUnit, text, opts);
+  let size = remembered(measures, font, key);
+  if (!size) {
+    const m = metricsFor(font, pxPerUnit, opts);
+    const lines = wrap(font, text, m, opts.maxWidth);
+    const width = lines.reduce((max, codes) => Math.max(max, runWidth(font, codes, m)), 0);
+    size = { width, height: lines.length * m.lineHeight, lines: lines.length };
+    remember(measures, font, key, size);
+  }
+  // A copy, since a caller may keep or change what it is given.
+  return { width: size.width, height: size.height, lines: size.lines };
+}
+
+// --- remembering what was laid out ------------------------------------------
+
+/** How many texts each face remembers, oldest dropped first. */
+const REMEMBERED = 512;
+
+const layouts = new WeakMap<Font, Map<string, TextLayout>>();
+const measures = new WeakMap<Font, Map<string, { width: number; height: number; lines: number }>>();
+
+/** A number as a key, keeping -0 apart from 0 (a scale of -0 lays out differently). */
+function keyOf(n: number | undefined): string {
+  return n === 0 && 1 / n < 0 ? "-0" : String(n);
+}
+
+/** Everything layout and measure read besides the face, as one string. */
+function cacheKey(pxPerUnit: number, text: string, opts: TextOptions): string {
+  return `${keyOf(pxPerUnit)}|${keyOf(opts.scale)}|${keyOf(opts.maxWidth)}|${opts.align}|${keyOf(opts.tracking)}|${keyOf(opts.lineSpacing)}|${text}`;
+}
+
+function remembered<T>(caches: WeakMap<Font, Map<string, T>>, font: Font, key: string): T | undefined {
+  const cache = caches.get(font);
+  const hit = cache?.get(key);
+  if (hit === undefined || !cache) return undefined;
+  // Most recently used goes to the back of the line.
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function remember<T>(caches: WeakMap<Font, Map<string, T>>, font: Font, key: string, value: T): void {
+  let cache = caches.get(font);
+  if (!cache) {
+    cache = new Map();
+    caches.set(font, cache);
+  }
+  cache.set(key, value);
+  if (cache.size > REMEMBERED) cache.delete(cache.keys().next().value as string);
 }
 
 /**

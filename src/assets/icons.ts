@@ -8,6 +8,7 @@
 
 import type { Atlas, AtlasFrame } from "./atlasTypes";
 import type { IconDef, IconFile, IconKind, IconLayer } from "./iconTypes";
+import { decodeBitmap } from "../engine/gl/texture";
 import { assetUrl, fetchAsset } from "./paths";
 
 /** A frame located on one icon page, shaped so frameQuad can take it. */
@@ -18,6 +19,8 @@ export interface IconFrame {
   frame: AtlasFrame;
 }
 
+let shared: Promise<IconSet> | null = null;
+
 export class IconSet {
   private readonly images = new Map<number, Promise<HTMLImageElement>>();
   private readonly pageAtlas: Atlas[];
@@ -26,8 +29,21 @@ export class IconSet {
     this.pageAtlas = file.pages.map((p, i) => ({ name: `icons-${i}`, image: p.image, w: p.w, h: p.h, frames: p.frames }));
   }
 
-  static async load(): Promise<IconSet> {
-    return new IconSet(await fetchAsset<IconFile>("icons/icons.json"));
+  /**
+   * The one IconSet, shared: the game and the level renderer both ask for it
+   * at boot, and the file is close to a megabyte of JSON. It is read-only, so
+   * sharing it (and its page images) changes nothing either of them sees. A
+   * load that fails is forgotten, so asking again tries again.
+   */
+  static load(): Promise<IconSet> {
+    if (!shared) {
+      const loading = fetchAsset<IconFile>("icons/icons.json").then((file) => new IconSet(file));
+      shared = loading;
+      loading.catch(() => {
+        if (shared === loading) shared = null;
+      });
+    }
+    return shared;
   }
 
   get pxPerUnit(): number {
@@ -77,5 +93,15 @@ export class IconSet {
     });
     this.images.set(page, promise);
     return promise;
+  }
+
+  /**
+   * The same page decoded for an upload (decodeBitmap): not cached, so the
+   * caller uploads it and then releases it (releaseSource).
+   */
+  bitmap(page: number): Promise<TexImageSource> {
+    const entry = this.file.pages[page];
+    if (!entry) return Promise.reject(new Error(`No icon page ${page}`));
+    return decodeBitmap(entry.image);
   }
 }

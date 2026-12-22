@@ -316,11 +316,19 @@ void main() {
 }
 `;
 
+/**
+ * The batch whose program each context last made current. The game has two
+ * batches on one context (the interface's and the level's), so a batch that
+ * skips re-sending a uniform checks here before it skips `useProgram` too.
+ * Anything else that changes the program is followed by `resume` or
+ * `beginFrame`, which always make it current.
+ */
+const current = new WeakMap<WebGL2RenderingContext, SpriteBatch>();
+
 export class SpriteBatch {
   private readonly program: Program;
   private readonly vao: WebGLVertexArrayObject;
   private readonly buffer: WebGLBuffer;
-  private capacity: number;
   private readonly sheetLocations: (WebGLUniformLocation | null)[] = [];
   private readonly cameraLocation: WebGLUniformLocation | null;
   private readonly turnLocation: WebGLUniformLocation | null;
@@ -341,13 +349,25 @@ export class SpriteBatch {
    *  (GL_SRC_ALPHA, GL_ONE): parentForZLayer :435785ff]
    */
   bandAlpha = false;
+  /**
+   * The uMirror pair last sent to this batch's program, NaN for none. A
+   * uniform belongs to its program and nothing else writes this one, so a
+   * pair equal to the last is already in place.
+   */
+  private mirrorX = NaN;
+  private mirrorSign = NaN;
+  /**
+   * The GL blend pair this batch last set, -1 for unknown. Blend state is the
+   * context's, not the batch's, so this is forgotten wherever other code may
+   * have drawn: `beginFrame` and `resume`. Every run puts the usual
+   * ONE / ONE_MINUS_SRC_ALPHA back before it returns, as the post pass and
+   * every other batch on the context do too.
+   */
+  private blendSrc = -1;
+  private blendDst = -1;
 
-  constructor(
-    private readonly gl: WebGL2RenderingContext,
-    capacity = 8192,
-  ) {
+  constructor(private readonly gl: WebGL2RenderingContext) {
     this.program = new Program(gl, VERTEX_SOURCE, FRAGMENT_SOURCE, "sprites");
-    this.capacity = capacity;
 
     const vao = gl.createVertexArray();
     const buffer = gl.createBuffer();
@@ -357,7 +377,9 @@ export class SpriteBatch {
 
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, capacity * INSTANCE_BYTES, gl.DYNAMIC_DRAW);
+    // Some storage for the attribute pointers to be set against; each run
+    // replaces it with exactly its own instances (drawRun).
+    gl.bufferData(gl.ARRAY_BUFFER, INSTANCE_BYTES, gl.STREAM_DRAW);
     const stride = INSTANCE_BYTES;
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, 0);
@@ -376,7 +398,7 @@ export class SpriteBatch {
     gl.vertexAttribDivisor(4, 1);
     gl.bindVertexArray(null);
 
-    this.program.use();
+    this.use();
     this.cameraLocation = this.program.location("uCamera");
     this.turnLocation = this.program.location("uTurn");
     this.mirrorLocation = this.program.location("uMirror");
@@ -415,7 +437,8 @@ export class SpriteBatch {
   beginFrame(centreX: number, centreY: number, unitsWide: number, unitsHigh: number, degrees = 0): void {
     this.drawCalls = 0;
     this.instances = 0;
-    this.program.use();
+    this.forgetState();
+    this.use();
     if (this.cameraLocation) {
       this.gl.uniform4f(this.cameraLocation, centreX, centreY, 2 / unitsWide, 2 / unitsHigh);
     }
@@ -437,8 +460,16 @@ export class SpriteBatch {
    */
   setMirror(f: number): void {
     if (!this.mirrorLocation) return;
-    this.program.use();
-    this.gl.uniform2f(this.mirrorLocation, 1 - 2 * f, f >= 0.5 ? -1 : 1);
+    const x = 1 - 2 * f;
+    const sign = f >= 0.5 ? -1 : 1;
+    if (x === this.mirrorX && sign === this.mirrorSign) {
+      if (current.get(this.gl) !== this) this.use();
+      return;
+    }
+    this.mirrorX = x;
+    this.mirrorSign = sign;
+    this.use();
+    this.gl.uniform2f(this.mirrorLocation, x, sign);
   }
 
   /**
@@ -446,7 +477,32 @@ export class SpriteBatch {
    * set, after another program has drawn in the middle of a frame.
    */
   resume(): void {
+    this.forgetState();
+    this.use();
+  }
+
+  private use(): void {
     this.program.use();
+    current.set(this.gl, this);
+  }
+
+  /**
+   * Forgets the GL state this batch skips setting again: another program
+   * may have been current, and the blend may have been changed.
+   */
+  private forgetState(): void {
+    this.mirrorX = NaN;
+    this.mirrorSign = NaN;
+    this.blendSrc = -1;
+    this.blendDst = -1;
+  }
+
+  /** gl.blendFunc, skipped when the pair is already the one set. */
+  private blendFunc(src: number, dst: number): void {
+    if (src === this.blendSrc && dst === this.blendDst) return;
+    this.blendSrc = src;
+    this.blendDst = dst;
+    this.gl.blendFunc(src, dst);
   }
 
   /**
@@ -475,27 +531,27 @@ export class SpriteBatch {
   /** One contiguous run under one GL blend. */
   private drawRun(data: Float32Array, count: number, start: number, blend: number): void {
     const gl = this.gl;
-    if (count > this.capacity) this.grow(count);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-    // Orphan the old storage so the driver never waits on the previous frame.
-    gl.bufferData(gl.ARRAY_BUFFER, this.capacity * INSTANCE_BYTES, gl.DYNAMIC_DRAW);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, start * INSTANCE_FLOATS, count * INSTANCE_FLOATS);
+    // New storage of exactly this run's size, filled in the same call: the
+    // driver never waits on the previous draw, and nothing past the run is
+    // allocated or cleared. The draw reads instances [0, count).
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW, start * INSTANCE_FLOATS, count * INSTANCE_FLOATS);
     this.applyBlend(blend);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
     // Only additive sprites add to the band's alpha, so a run without one
     // has no second pass.
     if (this.bandAlpha && this.hasAdditive(data, start, count)) {
       gl.colorMask(false, false, false, true);
-      gl.blendFunc(gl.ONE, gl.ONE);
+      this.blendFunc(gl.ONE, gl.ONE);
       gl.uniform1f(this.addAlphaLocation, 1);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
       gl.uniform1f(this.addAlphaLocation, 0);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.colorMask(true, true, true, true);
       this.drawCalls++;
     } else if (blendNeedsGl(blend)) {
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     }
     gl.bindVertexArray(null);
     this.drawCalls++;
@@ -509,9 +565,9 @@ export class SpriteBatch {
    */
   private applyBlend(blend: number): void {
     const gl = this.gl;
-    if (blend === BLEND.MULTIPLY) gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA);
-    else if (blend === BLEND.INVERT) gl.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR);
-    else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    if (blend === BLEND.MULTIPLY) this.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA);
+    else if (blend === BLEND.INVERT) this.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE_MINUS_SRC_COLOR);
+    else this.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   }
 
   /** Byte views of the arrays handed to `draw`, made once per array rather than per draw. */
@@ -532,12 +588,5 @@ export class SpriteBatch {
     let at = data.byteOffset + start * INSTANCE_BYTES + BLEND_BYTE;
     for (let i = 0; i < count; i++, at += INSTANCE_BYTES) if (blendAdds(bytes[at])) return true;
     return false;
-  }
-
-  private grow(needed: number): void {
-    this.capacity = Math.max(needed, Math.ceil(this.capacity * 1.5));
-    const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, this.capacity * INSTANCE_BYTES, gl.DYNAMIC_DRAW);
   }
 }

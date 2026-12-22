@@ -572,6 +572,36 @@ export class SceneryRenderer {
 
   constructor(private readonly gl: WebGL2RenderingContext) {}
 
+  /**
+   * Every scenery image on the GPU, by its path, each uploaded once with
+   * REPEAT however often a level or a trigger asks for it: a texture is the
+   * same texels whichever call made it. A load still on its way is shared.
+   * The first upload takes Scenery.image, the decoded image Scenery keeps, so
+   * a swap lands no later than it did before there was a cache.
+   */
+  private readonly uploaded = new Map<string, Promise<WebGLTexture>>();
+
+  /** Forgets the uploaded images, for a context that was lost and is to be filled again. */
+  forgetTextures(): void {
+    this.uploaded.clear();
+  }
+
+  private texture(scenery: Scenery, entry: SceneryImage): Promise<WebGLTexture> {
+    let pending = this.uploaded.get(entry.image);
+    if (!pending) {
+      pending = scenery.image(entry).then(
+        (image) => uploadTexture(this.gl, image, { wrap: this.gl.REPEAT }),
+        (e: unknown) => {
+          // One that would not load is asked for afresh next time.
+          this.uploaded.delete(entry.image);
+          throw e;
+        },
+      );
+      this.uploaded.set(entry.image, pending);
+    }
+    return pending;
+  }
+
   /** Uploads the three images this level needs. Cheap: they are one PNG each. */
   async setLevel(scenery: Scenery, header: LevelHeader): Promise<(WebGLTexture | null)[]> {
     await this.setBackground(scenery, header.background);
@@ -601,9 +631,9 @@ export class SceneryRenderer {
 
   private async makeTile(scenery: Scenery, entry: SceneryImage | undefined, unit: number): Promise<Tile | null> {
     if (!entry) return null;
-    const image = await scenery.image(entry);
+    const texture = await this.texture(scenery, entry);
     return {
-      texture: uploadTexture(this.gl, image, { wrap: this.gl.REPEAT }),
+      texture,
       unit,
       width: entry.w / scenery.pxPerUnit,
       height: entry.h / scenery.pxPerUnit,
@@ -626,8 +656,8 @@ export class SceneryRenderer {
     const entry = scenery.foreground(index);
     if (!entry) return;
     const ppu = scenery.pxPerUnit;
-    const base = uploadTexture(this.gl, await scenery.image(entry.base), { wrap: this.gl.REPEAT });
-    const detail = entry.detail ? uploadTexture(this.gl, await scenery.image(entry.detail), { wrap: this.gl.REPEAT }) : null;
+    const base = await this.texture(scenery, entry.base);
+    const detail = entry.detail ? await this.texture(scenery, entry.detail) : null;
     this.middleground = {
       base,
       detail,

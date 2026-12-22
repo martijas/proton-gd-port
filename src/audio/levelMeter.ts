@@ -73,6 +73,8 @@ class BusTap {
   private readonly split: ChannelSplitterNode;
   private readonly sides: AnalyserNode[];
   private readonly buffer: Float32Array<ArrayBuffer>;
+  /** Each side's peak, refilled by every level(). */
+  private readonly peaks = [0, 0];
 
   constructor(
     ctx: BaseAudioContext,
@@ -97,10 +99,11 @@ class BusTap {
   }
 
   level(): number {
-    const peaks = this.sides.map((a) => {
-      a.getFloatTimeDomainData(this.buffer);
-      return peakOf(this.buffer);
-    });
+    const peaks = this.peaks;
+    for (let i = 0; i < this.sides.length; i++) {
+      this.sides[i].getFloatTimeDomainData(this.buffer);
+      peaks[i] = peakOf(this.buffer);
+    }
     return busLevel(peaks, this.bus.gain.value);
   }
 

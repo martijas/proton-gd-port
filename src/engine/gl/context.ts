@@ -32,6 +32,15 @@ export class GlContext {
   readonly gl: WebGL2RenderingContext;
   private lost = false;
   private size: GlSize = { width: 1, height: 1, cssWidth: 1, cssHeight: 1, dpr: 1 };
+  /**
+   * Whether the canvas's CSS size may have changed since `resize` last
+   * measured it. Measuring is a layout query, and one that forces a layout
+   * whenever the page has changed, so a frame where nothing could have moved
+   * skips it. A window resize, a change of device pixel ratio (zoom, another
+   * screen) and any change to the canvas's own box all set it; the window
+   * event lands before the frame that follows it is drawn.
+   */
+  private dirty = true;
   /** Raised when the driver takes the context away; the caller has to rebuild. */
   onLost: (() => void) | null = null;
   onRestored: (() => void) | null = null;
@@ -67,7 +76,27 @@ export class GlContext {
     // never changes it. The screen-effect band (render/post.ts and
     // SpriteBatch.bandAlpha) changes it and puts it back. See spriteBatch.
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.watchSize();
     this.resize();
+  }
+
+  /** Arms everything that can make `resize` measure again (`dirty`). */
+  private watchSize(): void {
+    const mark = () => {
+      this.dirty = true;
+    };
+    window.addEventListener("resize", mark);
+    const watchDpr = () => {
+      const query = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      // A query for the ratio now fires once, when it stops matching; the
+      // next one is for the ratio after that.
+      query?.addEventListener("change", () => {
+        mark();
+        watchDpr();
+      }, { once: true });
+    };
+    watchDpr();
+    if (typeof ResizeObserver === "function") new ResizeObserver(mark).observe(this.canvas);
   }
 
   get isLost(): boolean {
@@ -77,6 +106,8 @@ export class GlContext {
   /** Matches the drawing buffer to the canvas's CSS size. Returns true when it changed. */
   resize(maxDpr = 2): boolean {
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    if (!this.dirty && dpr === this.size.dpr) return false;
+    this.dirty = false;
     const rect = this.canvas.getBoundingClientRect();
     const cssWidth = Math.max(1, Math.round(rect.width));
     const cssHeight = Math.max(1, Math.round(rect.height));

@@ -157,6 +157,8 @@ let macroSeed: number | undefined;
 let tailTicks = 0;
 let diedAt: number | null = null;
 let loadToken = 0;
+/** The load whose level finished building (tools/perf/bench.mjs waits on it in dev). */
+let levelReady = 0;
 
 // fps / ticks-per-second counters
 let frameCount = 0;
@@ -321,6 +323,7 @@ async function loadLevelById(id: number): Promise<void> {
       if (built.missingFrames > 0) console.warn(`${built.missingFrames} sprite(s) had no frame`);
     }
     await startLevelAudio(lv, id, token);
+    if (token === loadToken) levelReady = token;
   } catch (e) {
     if (token !== loadToken) return;
     setMsg(e instanceof Error ? e.message : "Level could not be loaded.");
@@ -512,6 +515,9 @@ if (import.meta.env.DEV) {
       },
       get sim() {
         return sim;
+      },
+      get levelReady() {
+        return levelReady;
       },
     },
   });

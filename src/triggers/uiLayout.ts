@@ -52,6 +52,15 @@ export function uiOffsetFromCentre(
   viewHalfW: number,
   viewHalfH: number,
 ): { dx: number; dy: number } {
+  const out = OFFSET_SCRATCH;
+  uiOffsetFromCentreInto(a, viewHalfW, viewHalfH, out);
+  return { dx: out[0], dy: out[1] };
+}
+
+const OFFSET_SCRATCH = new Float64Array(2);
+
+/** uiOffsetFromCentre into `out` [dx, dy], for a caller that asks every frame. */
+export function uiOffsetFromCentreInto(a: UiAnchor, viewHalfW: number, viewHalfH: number, out: Float64Array): void {
   let xref = a.xref;
   let yref = a.yref;
   if (xref <= 1) xref = a.objX >= a.guideX ? 4 : 3;
@@ -101,5 +110,6 @@ export function uiOffsetFromCentre(
       screenY = (a.objY - a.guideY) * sy + viewHalfH;
   }
 
-  return { dx: screenX - viewHalfW + (a.plusX ?? 0), dy: screenY - viewHalfH + (a.plusY ?? 0) };
+  out[0] = screenX - viewHalfW + (a.plusX ?? 0);
+  out[1] = screenY - viewHalfH + (a.plusY ?? 0);
 }

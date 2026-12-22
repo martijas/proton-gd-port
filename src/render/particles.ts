@@ -407,11 +407,12 @@ export class ParticleEmitter {
   follow(x: number, y: number, rotation: number, scaleX: number, scaleY: number, flipped: boolean): void {
     this.x = x;
     this.y = y;
-    const t = (rotation * Math.PI) / 180;
-    // cocos turns clockwise; this world has y up.
-    const cos = Math.cos(t);
-    const sin = Math.sin(t);
+    // The turn's cos and sin are taken only in the two branches that read them.
     if (this.grouped) {
+      const t = (rotation * Math.PI) / 180;
+      // cocos turns clockwise; this world has y up.
+      const cos = Math.cos(t);
+      const sin = Math.sin(t);
       this.node[0] = cos * scaleX;
       this.node[1] = -sin * scaleX;
       this.node[2] = sin * scaleY;
@@ -424,6 +425,9 @@ export class ParticleEmitter {
     }
     // The decompile's 0.017453 and 57.296 are the floats of π/180 and 180/π:
     // GeometryDash.exe holds those two and neither printed value.
+    const t = (rotation * Math.PI) / 180;
+    const cos = Math.cos(t);
+    const sin = Math.sin(t);
     const a = Math.fround(this.def.angle * Math.fround(Math.PI / 180));
     const dx = Math.cos(a) * scaleX;
     const dy = Math.sin(a) * scaleY;
@@ -749,16 +753,8 @@ export class ParticleEmitter {
     // variance's one random amount; the alpha always has its own.
     // [initParticle :844795-844883]
     const colours = this.colours;
-    const ramp = (base: number[], vary: readonly number[], sync: boolean, out: number): void => {
-      const common = vary[0] * this.signed();
-      for (let k = 0; k < 3; k++) {
-        const offset = sync ? common : k === 0 ? common : vary[k] * this.signed();
-        colours[c + out + k] = clamp01(base[k] + offset);
-      }
-      colours[c + out + 3] = clamp01(base[3] + vary[3] * this.signed());
-    };
-    ramp(this.startColor, def.startColorVar, def.startRGBVarSync, 0);
-    ramp(this.endColor, def.endColorVar, def.endRGBVarSync, 4);
+    this.ramp(this.startColor, def.startColorVar, def.startRGBVarSync, c);
+    this.ramp(this.endColor, def.endColorVar, def.endRGBVarSync, c + 4);
     for (let k = 0; k < 4; k++) colours[c + 4 + k] = (colours[c + 4 + k] - colours[c + k]) / life;
 
     // The fades, each held inside what is left of the life. [:844885-844933]
@@ -819,6 +815,17 @@ export class ParticleEmitter {
       if (facing) rot += 90 - (Math.atan2(pool[p + P_VY], pool[p + P_VX]) * 180) / Math.PI;
     }
     pool[p + P_ROT] = rot;
+  }
+
+  /** One end of add()'s colour ramp, written at colours[at..at+3], its random draws in add()'s order. */
+  private ramp(base: number[], vary: readonly number[], sync: boolean, at: number): void {
+    const colours = this.colours;
+    const common = vary[0] * this.signed();
+    for (let k = 0; k < 3; k++) {
+      const offset = sync ? common : k === 0 ? common : vary[k] * this.signed();
+      colours[at + k] = clamp01(base[k] + offset);
+    }
+    colours[at + 3] = clamp01(base[3] + vary[3] * this.signed());
   }
 
   private advance(dt: number): void {
@@ -959,7 +966,8 @@ export class ParticleEmitter {
     // A grouped emitter's particles live in its own space: from where they
     // started, through its turn and scale, onto where it is now.
     const grouped = this.grouped;
-    const [na, nb, nc, nd] = this.node;
+    const node = this.node;
+    const na = node[0], nb = node[1], nc = node[2], nd = node[3];
     for (let i = 0; i < this.live; i++) {
       const p = i * P_STRIDE;
       const c = i * C_STRIDE;
@@ -1074,6 +1082,21 @@ interface Placed {
   trails?: ParticleEmitter[];
   /** The object's rotation X as loaded (loadAngles), which never changes. */
   turn?: number;
+  /**
+   * No trigger can have moved its object (ParticleScene.mayHaveMoved), so
+   * objectTransform would answer false: follow skips asking. Worked out
+   * again whenever the scene's motionGen changes.
+   */
+  fixed?: boolean;
+  /**
+   * The last follow found the object unmoved, and stillX and stillY are the
+   * scale it returned then. While it stays unmoved the emitter already sits
+   * where follow would put it (nothing but follow writes its place, turn or
+   * node, and successor copies them), so follow returns those at once.
+   */
+  still?: boolean;
+  stillX?: number;
+  stillY?: number;
   /** How many Animate triggers had reached it the last time it looked. */
   animations: number;
   /** A free or relative emitter's object scale when last seen on screen, x then y, to tell a scale trigger. */
@@ -1121,6 +1144,17 @@ export interface ParticleScene {
    * false for one that has not moved. Absent, every emitter stays put.
    */
   objectTransform?(objectIndex: number, out: Float64Array): boolean;
+  /**
+   * Whether any trigger may have moved the object so far
+   * (TriggerRuntime.mayHaveMoved): false promises objectTransform answers
+   * false. Absent, every object may have.
+   */
+  mayHaveMoved?(objectIndex: number): boolean;
+  /**
+   * A number that changes whenever mayHaveMoved may answer differently
+   * (TriggerRuntime.motionGen). Absent with mayHaveMoved.
+   */
+  motionGen?(): number;
   /**
    * Whether a group toggle has switched the object off
    * (TriggerRuntime.objectDisabled): it is not shown, so it has no system.
@@ -1253,6 +1287,8 @@ export class ParticleField {
   /** The Spawn Particle trigger's systems, and every system in the order they draw. */
   private spawned: Placed[] = [];
   private drawOrder: Placed[] = this.placed;
+  /** The scene's motionGen when each placed system's `fixed` was last worked out: -1 for a scene without one, NaN for never. */
+  private lastMotionGen = NaN;
   private pending: SpawnRequest[] = [];
   /** A Custom Particles object's definition and quad, read the first time a trigger spawns it. */
   private readonly spawnDefs = new Map<number, { def: ParticleDef; quad: BakedQuad } | null>();
@@ -1413,11 +1449,31 @@ export class ParticleField {
     }
     this.placed.sort(byPlace);
     this.reorder();
+    // The new systems have no `fixed` yet: work it out again at the next update.
+    this.lastMotionGen = NaN;
   }
 
   /** The placed systems and the spawned ones, merged by z and place; the placed draw first on a tie. */
   private reorder(): void {
     this.drawOrder = this.spawned.length === 0 ? this.placed : [...this.placed, ...this.spawned].sort(byPlace);
+  }
+
+  /**
+   * reorder() for one system just pushed onto the end of `spawned`, without
+   * sorting again: the sort is stable, so the newest system lands after
+   * every one it ties with, at the upper bound of its z and place.
+   */
+  private ordered(e: Placed): void {
+    if (this.drawOrder === this.placed) this.drawOrder = this.placed.slice();
+    const order = this.drawOrder;
+    let lo = 0;
+    let hi = order.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (byPlace(order[mid], e) > 0) hi = mid;
+      else lo = mid + 1;
+    }
+    order.splice(lo, 0, e);
   }
 
   /**
@@ -1477,7 +1533,7 @@ export class ParticleField {
       spawned: true,
       effect: true,
     });
-    this.reorder();
+    this.ordered(this.spawned[this.spawned.length - 1]);
   }
 
   private startSpawned(r: SpawnRequest, scene: ParticleScene): void {
@@ -1522,6 +1578,7 @@ export class ParticleField {
       builtIn: null,
       spawned: true,
     });
+    this.ordered(this.spawned[this.spawned.length - 1]);
   }
 
   get emitterCount(): number {
@@ -1574,6 +1631,7 @@ export class ParticleField {
       if (e.builtIn) e.builtIn.pool.free = e.builtIn.pool.size;
     }
     this.pending = [];
+    this.lastMotionGen = NaN;
     if (this.spawned.length > 0) {
       this.spawned = [];
       this.reorder();
@@ -1615,11 +1673,24 @@ export class ParticleField {
     if (this.pending.length > 0) {
       for (const r of this.pending) this.startSpawned(r, scene);
       this.pending = [];
-      this.reorder();
+    }
+    // Which placed systems no trigger can have moved, for follow and the
+    // skip below.
+    const mayHaveMoved = scene.motionGen ? scene.mayHaveMoved : undefined;
+    const gen = mayHaveMoved ? scene.motionGen!() : -1;
+    if (gen !== this.lastMotionGen) {
+      for (const e of this.placed) e.fixed = mayHaveMoved ? !mayHaveMoved(e.object.index) : false;
+      this.lastMotionGen = gen;
     }
     let spent = false;
     for (const e of this.drawOrder) {
       const emitter = e.emitter;
+      // A system no trigger can move, already placed, off screen, holding
+      // no system and owing none, with nothing handed back: every branch
+      // below would leave it as it is.
+      if (e.fixed === true && e.still === true && !e.claimed && e.trails === undefined && e.denied !== true && !e.spawned) {
+        if (emitter.x < x0 || emitter.x > x1 || emitter.y < y0 || emitter.y > y1) continue;
+      }
       if (e.spawned) {
         if (!e.effect) customOpacity(e.object, emitter, scene);
         emitter.step(dt, budget);
@@ -1672,8 +1743,9 @@ export class ParticleField {
       //  ParticleGameObject::deactivateObject :302695-302708 (+1548 = -1);
       //  claimParticle :306373-306379; claimCustomParticle :453165-453190
       //  (resetSystem)]
-      const off = scene.objectDisabled ? scene.objectDisabled(e.object.index) : false;
+      // Off screen, a toggle changes nothing, so it is asked only on screen.
       const offScreen = emitter.x < x0 || emitter.x > x1 || emitter.y < y0 || emitter.y > y1;
+      const off = !offScreen && scene.objectDisabled ? scene.objectDisabled(e.object.index) : false;
       // In Low Detail Mode the objects' own systems were never made.
       // [gdp GJBaseGameLayer::createParticle :458879-458880]
       if ((off || offScreen || scene.lowDetail === true) && e.builtIn) {
@@ -1789,8 +1861,10 @@ export class ParticleField {
       if (at > from) this.counted(e, from, at);
     }
     if (spent) {
-      this.spawned = this.spawned.filter((e) => e.emitter.running || e.emitter.count > 0);
-      this.reorder();
+      // What is left of a sorted list is still in order.
+      const alive = (e: Placed): boolean => e.emitter.running || e.emitter.count > 0;
+      this.spawned = this.spawned.filter(alive);
+      this.drawOrder = this.spawned.length === 0 ? this.placed : this.drawOrder.filter((e) => !e.spawned || alive(e));
     }
     this.lastCount = at;
     return { data: this.data, count: at };
@@ -1827,7 +1901,12 @@ export class ParticleField {
   private follow(e: Placed, scene: ParticleScene): [number, number] {
     const o = e.object;
     const m = this.m9;
-    const moved = scene.objectTransform ? scene.objectTransform(o.index, m) : false;
+    const moved = e.fixed !== true && scene.objectTransform ? scene.objectTransform(o.index, m) : false;
+    if (!moved && e.still === true) {
+      this.scaleOut[0] = e.stillX!;
+      this.scaleOut[1] = e.stillY!;
+      return this.scaleOut;
+    }
     const x = moved ? m[0] * o.x + m[2] * o.y + m[4] : o.x;
     const y = moved ? m[1] * o.x + m[3] * o.y + m[5] : o.y;
     const rotation = (e.turn ??= loadAngles(o).x) + (moved ? m[6] : 0);
@@ -1853,6 +1932,9 @@ export class ParticleField {
     }
     this.scaleOut[0] = sx;
     this.scaleOut[1] = sy;
+    e.still = !moved;
+    e.stillX = sx;
+    e.stillY = sy;
     return this.scaleOut;
   }
 }

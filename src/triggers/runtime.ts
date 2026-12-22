@@ -79,7 +79,7 @@ import {
   persistentSpecOf,
   type PersistentCarry,
 } from "./persistent";
-import { uiKeysOf, uiOffsetFromCentre, type UiAnchor } from "./uiLayout";
+import { uiKeysOf, uiOffsetFromCentre, uiOffsetFromCentreInto, type UiAnchor } from "./uiLayout";
 import { flag, hsvOf, idList, int, isSettingsObject, isSpawnableTrigger, isStoppableTrigger, num, type TargetGroup, type TriggerIndex, type TriggerSpec } from "./spec";
 import { CowRows, type CowRowsSnapshot } from "./cowRows";
 import {
@@ -1296,6 +1296,16 @@ function cloneArea(a: AreaInstance): AreaInstance {
   return { ...a, vals: { ...a.vals }, tweens: a.tweens.map((t) => ({ ...t })), sides: new Map(a.sides) };
 }
 
+/** What takeDirty hands the sim. */
+export interface DirtyTaken {
+  all: boolean;
+  groups: readonly number[];
+  silent: ReadonlySet<number>;
+  objects: readonly number[];
+  /** Moved objects no dirty group stands for: what an Advanced Follow's leader carried. */
+  carried: readonly number[];
+}
+
 export interface TriggerSnapshot {
   areas: readonly AreaInstance[];
   areaOffsets: ReadonlyMap<number, AreaOffset>;
@@ -1461,6 +1471,7 @@ export class TriggerRuntime {
   private persistentTimers = new Set<number>();
   /** UI Trigger layout: object index -> anchor for screen pinning. */
   private uiAnchors = new Map<number, UiAnchor>();
+  private uiAnchorGenCounter = 0;
   /** How each timer a Time trigger started runs; a timer missing here stands still. */
   private timerRuns = new Map<number, TimerRun>();
   /** Armed Time Event triggers, oldest first. */
@@ -1917,6 +1928,7 @@ export class TriggerRuntime {
     this.activeSlot = index.channelSlot.get(0) ?? -1;
     this.disabledMask = new Uint8Array(level.objects.length);
     this.movedMark = new Uint8Array(level.objects.length);
+    this.ownMotionMark = new Uint8Array(level.objects.length);
     this.changedSeen = new Int32Array(level.objects.length);
     this.groupSig = new Int32Array(level.objects.length).fill(-1);
     this.movedGroupFlag = new Uint8Array(index.groupCount);
@@ -2190,6 +2202,7 @@ export class TriggerRuntime {
     // snapshot need their geometry again (see changedObjects); worked out
     // before the snapshot's state replaces this one.
     const changed = moved && !this.allDirty ? this.changedObjects(s) : null;
+    if (moved) this.markRestoredMotion(s);
     this.areas = s.areas as AreaInstance[];
     this.areaOffsets = s.areaOffsets;
     this.areaVisuals = s.areaVisuals;
@@ -2312,6 +2325,24 @@ export class TriggerRuntime {
       this.dirtyCarried.clear();
       this.silentDirty.clear();
     }
+  }
+
+  /**
+   * ownMotionMark for what a restore installs: every object the snapshot's
+   * area offsets, Follow Player Y lifts or Advanced Follow pushes hold. Only
+   * the chunks not shared with the state now can hold anything unmarked.
+   */
+  private markRestoredMotion(s: TriggerSnapshot): void {
+    if (this.areaOffsets !== s.areaOffsets) for (const i of s.areaOffsets.keys()) this.markOwnMotion(i);
+    const fd = this.followDy;
+    if (s.followDy && (!fd || fd.current !== s.followDy)) {
+      this.markOwnRows(s.followDy, fd ? fd.current : null, 1);
+    }
+    const am = this.advMotion;
+    if (s.advMotion && (!am || am.current !== s.advMotion)) {
+      this.markOwnRows(s.advMotion, am ? am.current : null, 3);
+    }
+    this.motionGenCounter++;
   }
 
   /**
@@ -2452,7 +2483,7 @@ export class TriggerRuntime {
     if (!o || o.groups.length === 0 || !this.motion) return false;
     const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
     for (const g of o.groups) {
-      if (!this.movedGroups.has(g)) continue;
+      if (!this.groupMoved(g)) continue;
       if (turns) out[0] += this.groupSpin[g];
       out[1] *= this.poseScale[g * 2];
       out[2] *= this.poseScale[g * 2 + 1];
@@ -2510,29 +2541,38 @@ export class TriggerRuntime {
     this.maskGen = this.toggleGen;
   }
 
-  /** Groups whose transform has moved since the last time geometry was rebuilt. */
-  takeDirty(): {
-    all: boolean;
-    groups: Iterable<number>;
-    silent: ReadonlySet<number>;
-    objects: readonly number[];
-    /** Moved objects no dirty group stands for: what an Advanced Follow's leader carried. */
-    carried: readonly number[];
-  } {
-    const out = {
-      all: this.allDirty,
-      groups: this.dirty.size > 0 ? [...this.dirty] : NO_DIRTY,
-      silent: this.silentDirty.size > 0 ? new Set(this.silentDirty) : NO_GROUPS,
-      objects: this.restoreDirty,
-      carried: this.dirtyCarried.size > 0 ? [...this.dirtyCarried] : NO_DIRTY,
-    };
+  /**
+   * Groups whose transform has moved since the last time geometry was
+   * rebuilt. The answer, and the lists and set in it, are the runtime's own
+   * and are reused by the next call: read it before calling again.
+   */
+  takeDirty(): DirtyTaken {
+    const out = this.dirtyTaken;
+    const groups = out.groups as number[];
+    const carried = out.carried as number[];
+    groups.length = 0;
+    carried.length = 0;
+    for (const g of this.dirty) groups.push(g);
+    for (const i of this.dirtyCarried) carried.push(i);
+    // The silent set goes out as it is, and the one handed out last time
+    // takes its place, emptied.
+    const silent = this.silentDirty;
+    this.silentDirty = this.silentSpare;
+    this.silentDirty.clear();
+    this.silentSpare = silent;
+    out.all = this.allDirty;
+    out.silent = silent;
+    out.objects = this.restoreDirty;
     this.allDirty = false;
     this.dirty.clear();
     this.dirtyCarried.clear();
-    this.silentDirty.clear();
     this.restoreDirty = NO_DIRTY;
     return out;
   }
+
+  private readonly dirtyTaken: DirtyTaken = { all: false, groups: [], silent: NO_GROUPS, objects: NO_DIRTY, carried: [] };
+  /** takeDirty's other silent set: the one it handed out last. */
+  private silentSpare = new Set<number>();
 
   private markDirty(group: number): void {
     if (group > 0 && group < this.index.groupCount) this.dirty.add(group);
@@ -2577,30 +2617,202 @@ export class TriggerRuntime {
   /** movedObjects as one byte an object. */
   private readonly movedMark: Uint8Array;
   private activeMovingStale = false;
+  /**
+   * movedGroups and movedCarried in the order they gained each entry, and how
+   * much of each movedObjects has taken in: both only grow, so what is new
+   * since the last refresh is the tail.
+   */
+  private readonly movedGroupOrder: number[] = [];
+  private readonly movedCarriedOrder: number[] = [];
+  private movedGroupsTaken = 0;
+  private movedCarriedTaken = 0;
+  /** Every object movedObjects has gained, in the order it gained them. Append-only. */
+  private readonly movedAdded: number[] = [];
 
-  /** Objects the collision broadphase has to offer on top of the spatial hash. */
+  /**
+   * Objects the collision broadphase has to offer on top of the spatial hash:
+   * every member of a moved group and every carried object, ascending. A new
+   * array whenever it gains anything, so the identity says whether it changed.
+   */
   get movedObjects(): Int32Array {
     if (this.activeMovingStale) {
-      const seen = new Set<number>();
-      for (const g of this.movedGroups) {
-        for (const i of this.index.groups.get(g) ?? []) seen.add(i);
+      // movedMark is exactly the list so far, so the new members are the
+      // unmarked ones; merged in, they give the same sorted union a rebuild
+      // from the two sets would.
+      const mark = this.movedMark;
+      const fresh: number[] = [];
+      const newGroups: number[] = [];
+      const order = this.movedGroupOrder;
+      for (let k = this.movedGroupsTaken; k < order.length; k++) {
+        const g = order[k];
+        newGroups.push(g);
+        const members = this.index.groups.get(g);
+        if (!members) continue;
+        for (let m = 0; m < members.length; m++) {
+          const i = members[m];
+          if (mark[i] === 0) {
+            mark[i] = 1;
+            fresh.push(i);
+          }
+        }
       }
-      for (const i of this.movedCarried) seen.add(i);
-      this.activeMoving = Int32Array.from([...seen].sort((a, b) => a - b));
-      this.movedList = Int32Array.from([...this.movedGroups].sort((a, b) => a - b));
-      for (const i of this.activeMoving) this.movedMark[i] = 1;
+      this.movedGroupsTaken = order.length;
+      const carried = this.movedCarriedOrder;
+      for (let k = this.movedCarriedTaken; k < carried.length; k++) {
+        const i = carried[k];
+        if (mark[i] === 0) {
+          mark[i] = 1;
+          fresh.push(i);
+        }
+      }
+      this.movedCarriedTaken = carried.length;
+      fresh.sort(ascending);
+      newGroups.sort(ascending);
+      this.activeMoving = mergeSorted(this.activeMoving, fresh);
+      this.movedList = mergeSorted(this.movedList, newGroups);
+      for (let k = 0; k < fresh.length; k++) this.movedAdded.push(fresh[k]);
       this.activeMovingStale = false;
     }
     return this.activeMoving;
+  }
+
+  /**
+   * Every object movedObjects has gained so far, in the order it gained them:
+   * a reader that keeps how far it has read takes in only what is new.
+   * Read movedObjects first to bring it up to date.
+   */
+  get movedAddedLog(): readonly number[] {
+    return this.movedAdded;
   }
 
   private noteMoved(group: number): void {
     this.motion = true;
     if (!this.movedGroups.has(group)) {
       this.movedGroups.add(group);
+      this.movedGroupOrder.push(group);
       if (group >= 0 && group < this.movedGroupFlag.length) this.movedGroupFlag[group] = 1;
       this.activeMovingStale = true;
+      this.motionGenCounter++;
     }
+  }
+
+  /** movedCarried.add, keeping movedObjects and motionGen in step. */
+  private noteCarried(i: number): void {
+    if (this.movedCarried.has(i)) return;
+    this.movedCarried.add(i);
+    this.movedCarriedOrder.push(i);
+    this.activeMovingStale = true;
+    this.motionGenCounter++;
+  }
+
+  /**
+   * One byte an object: has it ever had a motion of its own, one no group
+   * stands for (a Follow Player Y lift, an Advanced Follow push, an area
+   * offset). A high-water mark like movedGroups: set wherever such a motion
+   * is written, never cleared, so it can only over-count. With movedGroups it
+   * bounds what objectTransform can move (see mayHaveMoved).
+   */
+  private readonly ownMotionMark: Uint8Array;
+  /** Bumped whenever mayHaveMoved can newly answer true for some object. */
+  private motionGenCounter = 0;
+
+  private markOwnMotion(i: number): void {
+    if (this.ownMotionMark[i] === 0) {
+      this.ownMotionMark[i] = 1;
+      this.motionGenCounter++;
+    }
+  }
+
+  /**
+   * Marks every row of `rows` (an object table, OBJECT_CHUNK_SHIFT) that
+   * holds anything but zeros, passing over the chunks it shares with `now`.
+   */
+  private markOwnRows(rows: CowRowsSnapshot, now: CowRowsSnapshot | null, stride: number): void {
+    const n = this.ownMotionMark.length;
+    const perChunk = 1 << OBJECT_CHUNK_SHIFT;
+    for (let c = 0; c < rows.length; c++) {
+      const ch = rows[c];
+      if (now !== null && now[c] === ch) continue;
+      for (let r = 0; r < perChunk; r++) {
+        const i = c * perChunk + r;
+        if (i >= n) break;
+        for (let k = 0; k < stride; k++) {
+          if (ch[r * stride + k] !== 0) {
+            this.markOwnMotion(i);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /** Changes whenever the set of objects mayHaveMoved answers true for grows. */
+  get motionGen(): number {
+    return this.motionGenCounter;
+  }
+
+  /** Whether an object has ever had a motion of its own (see ownMotionMark). */
+  hasOwnMotion(objectIndex: number): boolean {
+    return this.ownMotionMark[objectIndex] === 1;
+  }
+
+  /**
+   * False only for an object objectTransform would leave where it is (false,
+   * and the identity): it has no motion of its own, no Advanced Follow
+   * carried it, and none of its groups has moved.
+   */
+  mayHaveMoved(objectIndex: number): boolean {
+    if (this.ownMotionMark[objectIndex] === 1 || this.movedCarried.has(objectIndex)) return true;
+    const o = this.level.objects[objectIndex];
+    if (!o) return false;
+    const groups = o.groups;
+    for (let k = 0; k < groups.length; k++) if (this.groupMoved(groups[k])) return true;
+    return false;
+  }
+
+  /** Whether an object takes its groups' spin (see fixedAngle). */
+  objectTurns(objectIndex: number): boolean {
+    return this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
+  }
+
+  /** Whether an object keeps its x under a move (see lockX). */
+  objectLocksX(objectIndex: number): boolean {
+    return this.lockX !== null && this.lockX[objectIndex] === 1;
+  }
+
+  /** Whether a beginTransformBatch is open. */
+  get transformBatchOpen(): boolean {
+    return this.batchId !== 0;
+  }
+
+  /**
+   * The composition of an object's groups alone, into `out` (identity first):
+   * objectTransform's first part, without the object's own motion, the area
+   * offsets, the fixed-angle rewrite or the x lock. False when no group of it
+   * has moved. For an object with no own motion (hasOwnMotion), one that
+   * turns and does not lock its x, this is objectTransform exactly.
+   */
+  groupListAffine(objectIndex: number, out: Float64Array): boolean {
+    out[0] = 1;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 1;
+    out[4] = 0;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 1;
+    out[8] = 1;
+    if (!this.motion) return false;
+    const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
+    if (this.batchId !== 0 && objectIndex >= 0 && objectIndex < this.groupSig.length) {
+      let sig = this.groupSig[objectIndex];
+      if (sig === -1) sig = this.sigOf(objectIndex);
+      if (sig === NO_GROUPS_SIG) return false;
+      return this.composeBatched(sig, turns, out);
+    }
+    const o = this.level.objects[objectIndex];
+    if (!o || o.groups.length === 0) return false;
+    return this.composeGroups(o.groups, turns, out);
   }
 
   /** movedGroups.has(group). */
@@ -3101,7 +3313,11 @@ export class TriggerRuntime {
     const followFrom = this.followFrom;
     followFrom.clear();
     let followers = false;
-    for (const c of this.commands) {
+    // Every loop here but the last passes over the opacity fades, so they
+    // walk the list without them (see motionCommands).
+    let view = this.motionCommands();
+    for (let k = 0; k < view.length; k++) {
+      const c = view[k];
       if (c.finished || c.paused || c.kind === "alpha" || commandPass(c) >= 0) continue;
       followers = true;
       if (c.kind !== "follow" || followFrom.has(c.followGroup)) continue;
@@ -3145,7 +3361,9 @@ export class TriggerRuntime {
     this.steppedRotates.clear();
     this.rotatePairs = null;
     this.anchorsRead.clear();
-    for (const c of this.commands) {
+    view = this.motionCommands();
+    for (let k = 0; k < view.length; k++) {
+      const c = view[k];
       if (c.finished) continue;
       if (c.kind === "keyframe" && !c.paused && c.anchor >= 0) this.readAnchor(c);
       if (c.kind === "keyframe" || (c.dynamic && (c.kind === "move" || c.kind === "aim"))) {
@@ -3167,7 +3385,9 @@ export class TriggerRuntime {
     for (let pass = 0; pass < COMMAND_PASSES; pass++) {
       if (pass === 1 && !this.multiRotation) {
         newest.clear();
-        for (const c of this.commands) {
+        view = this.motionCommands();
+        for (let k = 0; k < view.length; k++) {
+          const c = view[k];
           // One a scale has claimed this step was registered all the same.
           const claimed = this.claimedRotates.has(c);
           if (c.paused || (c.finished && !claimed)) continue;
@@ -3175,7 +3395,9 @@ export class TriggerRuntime {
           else if (c.kind === "keyframe" && (c.dueRotation !== 0 || claimed)) newest.set(c.group, c);
         }
       }
-      for (const c of this.commands) {
+      view = this.motionCommands();
+      for (let k = 0; k < view.length; k++) {
+        const c = view[k];
         if (c.paused) continue;
         // A keyframe works its whole pose out with the scales, then hands
         // its turn to the rotate pass and its move to the move pass, as the
@@ -3206,6 +3428,25 @@ export class TriggerRuntime {
     for (const c of this.commands) finished ||= c.finished;
     if (finished) this.commands = this.commands.filter((c) => !c.finished);
   }
+
+  /**
+   * this.commands without the opacity fades, in the same order, for the
+   * loops in stepCommands that pass over them anyway: GRIEF runs 85 fades
+   * among 122 commands. Every change to the list makes a new array (nothing
+   * changes it in place), so the view is good for as long as the list is
+   * the same array, and a loop that reads the view at its start walks what
+   * a for-of over the list as it was then would.
+   */
+  private motionCommands(): readonly Command[] {
+    if (this.motionViewOf !== this.commands) {
+      this.motionView = this.commands.filter((c) => c.kind !== "alpha");
+      this.motionViewOf = this.commands;
+    }
+    return this.motionView;
+  }
+
+  private motionView: readonly Command[] = [];
+  private motionViewOf: readonly Command[] | null = null;
 
   /** A plain move's share of one step: the port's stepOne arithmetic, into `out`. */
   private moveShare(c: Command, playerDx: number, playerDy: number, cameraDx: number, cameraDy: number, out: PendingMove): void {
@@ -3418,10 +3659,7 @@ export class TriggerRuntime {
         if (!carried.has(i)) continue;
         this.motion = true;
         this.dirtyCarried.add(i);
-        if (!this.movedCarried.has(i)) {
-          this.movedCarried.add(i);
-          this.activeMovingStale = true;
-        }
+        this.noteCarried(i);
       }
     }
     for (const g of before) this.markDirty(g);
@@ -3598,14 +3836,28 @@ export class TriggerRuntime {
     const v = a.vals;
     const rand = this.areaRand as AreaRandom;
     const movingGroups = this.index.movingGroups;
+    const moving = this.movingGroupFlags();
+    // An object's groups need adding to `groups` once a call: a.group is the
+    // same throughout, and adding what a set holds changes neither what it
+    // holds nor its order.
+    if (this.pushedGen === null) this.pushedGen = new Int32Array(this.level.objects.length);
+    const pushed = this.pushedGen;
+    const gen = ++this.pushGen;
     // The push on one object of a led piece, made if it has none yet.
     const pushOn = (c: number): AreaOffset => {
       let off = offsets.get(c);
       if (!off) {
         off = [0, 0, 0, 1, 1];
         offsets.set(c, off);
+        this.markOwnMotion(c);
       }
-      for (const g of this.level.objects[c].groups) if (g === a.group || movingGroups.has(g)) groups.add(g);
+      if (pushed[c] === gen) return off;
+      pushed[c] = gen;
+      const own = this.level.objects[c].groups;
+      for (let k = 0; k < own.length; k++) {
+        const g = own[k];
+        if (g === a.group || (g >= 0 && g < moving.length ? moving[g] === 1 : movingGroups.has(g))) groups.add(g);
+      }
       return off;
     };
     for (const i of members) {
@@ -3700,10 +3952,28 @@ export class TriggerRuntime {
         off[3] *= (sx - 1) * strength + 1;
         off[4] *= (sy - 1) * strength + 1;
       }
-      if (fresh) offsets.set(i, off);
+      if (fresh) {
+        offsets.set(i, off);
+        this.markOwnMotion(i);
+      }
       groups.add(a.group);
     }
   }
+
+  /** index.movingGroups as one byte a group id: it is fixed at load. */
+  private movingGroupFlags(): Uint8Array {
+    let f = this.movingFlags;
+    if (f === null) {
+      f = this.movingFlags = new Uint8Array(this.index.groupCount);
+      for (const g of this.index.movingGroups) if (g >= 0 && g < f.length) f[g] = 1;
+    }
+    return f;
+  }
+
+  private movingFlags: Uint8Array | null = null;
+  /** stepAreaMembers' pass each object's groups were last added in (pushGen). */
+  private pushedGen: Int32Array | null = null;
+  private pushGen = 0;
 
   /**
    * rotateAreaObjects: an Area Rotate's turn for a led piece. Each object is
@@ -4549,6 +4819,7 @@ export class TriggerRuntime {
         }
         const fd = this.followDy as CowRows;
         fd.write(i)[fd.at(i)] += step;
+        this.markOwnMotion(i);
       }
       if (!moved) continue;
       this.followGroups.add(group);
@@ -5414,15 +5685,33 @@ export class TriggerRuntime {
     const ui = this.uiAnchors.size > 0;
     const A = this.boxA;
     const B = this.boxB;
+    // Nothing a box is made from changes during the call, so each inner
+    // block's box is made once, the first time a test needs it, and kept in
+    // slot j + 1 (slot 0 the player's block): state 0 not made yet, 1 made,
+    // 2 none (disabled, or no player block).
+    const slots = nb + 1;
+    if (this.pairBoxState.length < slots) {
+      this.pairBoxState = new Uint8Array(slots * 2);
+      this.pairBoxes = new Float64Array(slots * 2 * 9);
+    }
+    const state = this.pairBoxState;
+    const boxes = this.pairBoxes;
+    state.fill(0, 0, slots);
+    // A block that does not scan only meets one that does: with no player
+    // block and no dynamic block on the inner side, such an outer block
+    // meets nothing, and its box is never needed.
+    let innerScans = pb >= 0;
+    for (let j = 0; j < nb && !innerScans; j++) if (this.dynamicBlocks.has(b![j])) innerScans = true;
     for (let i = pa < 0 ? 0 : -1; i < na; i++) {
       const ia = i < 0 ? -1 - pa : a![i];
+      const scansA = i < 0 || this.dynamicBlocks.has(ia);
+      if (!scansA && !innerScans) continue;
       if (i < 0) {
         if (!this.playerBlockBox(pa, A)) continue;
       } else {
         if (this.objectDisabled(ia)) continue;
         this.blockBox(ia, A);
       }
-      const scansA = i < 0 || this.dynamicBlocks.has(ia);
       const uiA = ui && i >= 0 && this.uiAnchors.has(ia);
       for (let j = pb < 0 ? 0 : -1; j < nb; j++) {
         const ib = j < 0 ? -1 - pb : b![j];
@@ -5433,19 +5722,33 @@ export class TriggerRuntime {
         // [gdp updateCollisionBlocks :426144-426153, :426257-426262;
         //  addUIObject :444342-444345]
         if (ui && uiA !== (j >= 0 && this.uiAnchors.has(ib))) continue;
-        if (j < 0) {
-          if (!this.playerBlockBox(pb, B)) continue;
-        } else {
-          if (this.objectDisabled(ib)) continue;
-          this.blockBox(ib, B);
+        const slot = j + 1;
+        const at = slot * 9;
+        let st = state[slot];
+        if (st === 0) {
+          if (j < 0) st = this.playerBlockBox(pb, B) ? 1 : 2;
+          else if (this.objectDisabled(ib)) st = 2;
+          else {
+            this.blockBox(ib, B);
+            st = 1;
+          }
+          if (st === 1) for (let k = 0; k < 9; k++) boxes[at + k] = B[k];
+          state[slot] = st;
         }
-        if (Math.abs(A[0] - B[0]) > A[7] + B[7] || Math.abs(A[1] - B[1]) > A[8] + B[8]) continue;
-        if (A[6] === 0 && B[6] === 0) return true;
-        if (obbsTouch(A[0], A[1], A[2], A[3], A[4], A[5], B[0], B[1], B[2], B[3], B[4], B[5])) return true;
+        if (st === 2) continue;
+        if (Math.abs(A[0] - boxes[at]) > A[7] + boxes[at + 7] || Math.abs(A[1] - boxes[at + 1]) > A[8] + boxes[at + 8]) continue;
+        if (A[6] === 0 && boxes[at + 6] === 0) return true;
+        if (obbsTouch(A[0], A[1], A[2], A[3], A[4], A[5], boxes[at], boxes[at + 1], boxes[at + 2], boxes[at + 3], boxes[at + 4], boxes[at + 5])) return true;
       }
     }
     return false;
   }
+
+  /** pairOverlaps' inner boxes, nine numbers a slot, and whether each is made yet. */
+  private pairBoxState = new Uint8Array(0);
+  private pairBoxes = new Float64Array(0);
+  /** wrapDegrees of each block's own rotation, which never changes; NaN until first asked. */
+  private ownAngles: Float64Array | null = null;
 
   /**
    * A collision block's box, carried by whatever group moves it. One that
@@ -5463,7 +5766,10 @@ export class TriggerRuntime {
     out[1] = m[1] * o.x + m[3] * o.y + m[5];
     let hw = COLLISION_BLOCK_HALF * Math.abs(o.scaleX || 1) * Math.abs(m[7]);
     let hh = COLLISION_BLOCK_HALF * Math.abs(o.scaleY || 1) * Math.abs(m[8]);
-    const own = wrapDegrees(o.rotation || 0);
+    let angles = this.ownAngles;
+    if (angles === null) angles = this.ownAngles = new Float64Array(this.level.objects.length).fill(NaN);
+    let own = angles[index];
+    if (own !== own) own = angles[index] = wrapDegrees(o.rotation || 0);
     const spin = moved ? m[6] : 0;
     if (spin === 0 && own % 90 === 0) {
       if (own % 180 !== 0) {
@@ -7369,16 +7675,14 @@ export class TriggerRuntime {
     this.fork();
     const mot = this.advMotion.write(objectIndex);
     const at = this.advMotion.at(objectIndex);
+    this.markOwnMotion(objectIndex);
     mot[at] += dx;
     mot[at + 1] += dy;
     mot[at + 2] += drot;
     this.motion = true;
     if (this.index.carriedObjects.has(objectIndex)) {
       this.dirtyCarried.add(objectIndex);
-      if (!this.movedCarried.has(objectIndex)) {
-        this.movedCarried.add(objectIndex);
-        this.activeMovingStale = true;
-      }
+      this.noteCarried(objectIndex);
     }
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.noteMoved(g);
     for (const g of this.level.objects[objectIndex]?.groups ?? []) this.markDirty(g);
@@ -8247,6 +8551,19 @@ export class TriggerRuntime {
     return uiOffsetFromCentre(a, viewHalfW, viewHalfH);
   }
 
+  /** uiOffsetOf into `out` [dx, dy] without making an object; false (out untouched) for an object not pinned. */
+  uiOffsetInto(objectIndex: number, viewHalfW: number, viewHalfH: number, out: Float64Array): boolean {
+    const a = this.uiAnchors.get(objectIndex);
+    if (!a) return false;
+    uiOffsetFromCentreInto(a, viewHalfW, viewHalfH, out);
+    return true;
+  }
+
+  /** Changes whenever the UI-pinned objects (uiAnchors) do. */
+  get uiAnchorGen(): number {
+    return this.uiAnchorGenCounter;
+  }
+
   /**
    * Whether a UI trigger has taken the object out of the level and onto the
    * screen: it is then in no section, so no player meets it, and a collision
@@ -8299,6 +8616,7 @@ export class TriggerRuntime {
     const pin = (i: number, like: number): void => {
       const o = this.level.objects[like];
       const own = this.level.objects[i];
+      this.uiAnchorGenCounter++;
       this.uiAnchors.set(i, {
         objX: o.x,
         objY: o.y,
@@ -9055,5 +9373,21 @@ function lockedX(objects: readonly LevelObject[]): Uint8Array {
 function fixedAngles(objs: ObjectSet): Uint8Array {
   const out = new Uint8Array(objs.n);
   for (let i = 0; i < objs.n; i++) out[i] = objs.kind[i] === K_SOLID || objs.kind[i] === K_SLOPE ? 1 : 0;
+  return out;
+}
+
+function ascending(a: number, b: number): number {
+  return a - b;
+}
+
+/** A new array: `a` (ascending, no repeats) with `add` (ascending, none of them in `a`) merged in. */
+function mergeSorted(a: Int32Array, add: readonly number[]): Int32Array {
+  const out = new Int32Array(a.length + add.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < a.length && j < add.length) out[k++] = a[i] < add[j] ? a[i++] : add[j++];
+  while (i < a.length) out[k++] = a[i++];
+  while (j < add.length) out[k++] = add[j++];
   return out;
 }

@@ -86,7 +86,8 @@ export class Mods {
 
   /** Whether a run would save nothing right now: a cheat is on, or safe mode. */
   blocksSaving(): boolean {
-    return this.on("safeMode") || this.cheats().length > 0;
+    // What cheats() lists, asked without building the list.
+    return this.on("safeMode") || this.macro.mode === "play" || this.store.anyCheat();
   }
 
   /** How fast the level runs: the speedhack's speed, or 1. */

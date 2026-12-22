@@ -73,8 +73,42 @@ export function areaRandom(objectCount: number): AreaRandom {
 
 /** One object's draw for one field: its slot of the table, in [-1, 1]. */
 export function variance(rand: AreaRandom, object: number, key: number): number {
-  const slot = VARIANCE_SLOT[key];
-  if (slot === undefined) return 0;
+  // VARIANCE_SLOT as a switch: an area reads it several times an object a step.
+  let slot: number;
+  switch (key) {
+    case 223:
+      slot = 0;
+      break;
+    case 221:
+      slot = 1;
+      break;
+    case 253:
+      slot = 2;
+      break;
+    case 238:
+      slot = 8;
+      break;
+    case 240:
+      slot = 9;
+      break;
+    case 219:
+      slot = 10;
+      break;
+    case 232:
+      slot = 11;
+      break;
+    case 234:
+      slot = 12;
+      break;
+    case 236:
+      slot = 13;
+      break;
+    case 271:
+      slot = 18;
+      break;
+    default:
+      return 0;
+  }
   return rand.table[rand.index[object] + slot];
 }
 

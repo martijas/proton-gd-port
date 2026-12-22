@@ -463,6 +463,16 @@ function objectSetFor(level: Level, table: ObjectTable): ObjectSet {
 }
 
 /**
+ * Builds the level's shared, immutable tables (the trigger index and the
+ * object set) ahead of the first createSim, so a caller can do it while
+ * something else is on screen. createSim reuses what this made.
+ */
+export function prepareSim(level: Level, table: ObjectTable): void {
+  triggerIndexFor(level, table);
+  objectSetFor(level, table);
+}
+
+/**
  * GJBaseGameLayer::getBumpMod: what a yellow, pink or red pad is worth for
  * the player's mode, before propellPlayer's 16. Mini means a scale under 1,
  * which the ship and UFO read for the red pad alone.
@@ -751,6 +761,8 @@ export class SimImpl implements Sim, PlayerWorld {
   private movedGrid: MovedGrid | null = null;
   /** The movedObjects list the grid was last brought up to date with. */
   private movedGridSource: Int32Array | null = null;
+  /** How much of the runtime's movedAddedLog the grid has taken in. */
+  private movedGridLogAt = 0;
   /** Scratch for addMovedCandidates. */
   private readonly gridHits: number[] = [];
   /** 1 for an object whose geometry was last rebuilt with no self-spin or scale (rebuildObject). */
@@ -2906,10 +2918,24 @@ export class SimImpl implements Sim, PlayerWorld {
     const moved = this.triggers.movedObjects;
     if (moved !== this.movedGridSource) {
       const o = this.objs;
-      for (const i of moved) {
-        if (o.kind[i] === K_NONE || grid.has(i)) continue;
-        grid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
+      // movedObjects only grows, so after the first pass only what it has
+      // gained since needs filing: the rest was filed then, and each
+      // object's kind is fixed at load. Cells are sets and a query sorts its
+      // hits, so the order things are filed in makes no difference.
+      const log = this.triggers.movedAddedLog;
+      if (this.movedGridSource === null) {
+        for (const i of moved) {
+          if (o.kind[i] === K_NONE || grid.has(i)) continue;
+          grid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
+        }
+      } else {
+        for (let k = this.movedGridLogAt; k < log.length; k++) {
+          const i = log[k];
+          if (o.kind[i] === K_NONE || grid.has(i)) continue;
+          grid.file(i, o.x0[i], o.y0[i], o.x1[i], o.y1[i]);
+        }
       }
+      this.movedGridLogAt = log.length;
       this.movedGridSource = moved;
     }
     return grid;
