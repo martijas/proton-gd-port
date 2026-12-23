@@ -245,7 +245,7 @@ function source(r) {
 /** The cache drive: on or off, what it holds, and how much room is left. */
 function cacheLine() {
   if (!cacheInfo) return c.dim + "Cache …" + c.reset;
-  if (!cacheInfo.on) return `Cache ${c.yellow}○ off${c.reset}  ${c.dim}no cache drive: plug in a USB drive with an ext4 partition, then REBOOT${c.reset}`;
+  if (!cacheInfo.on) return `Cache ${c.yellow}○ off${c.reset}  ${c.dim}no cache drive. One used here before reconnects when plugged in; a new one (ext4) needs REBOOT${c.reset}`;
   const used = cacheInfo.size ? 1 - cacheInfo.free / cacheInfo.size : 0;
   const h = stats(HOUR);
   return (
@@ -415,7 +415,9 @@ async function command(raw) {
       if (!cacheInfo || !cacheInfo.on)
         return say("Cache", [
           `${c.yellow}Off:${c.reset} no cache drive. Levels and songs come from RobTop every time.`,
-          "Plug a USB drive with an ext4 partition into the Pi and type REBOOT. Nothing on it is erased.",
+          "A drive used here before reconnects within a minute of being plugged in. If it dropped out by",
+          "itself, check its cable and power.",
+          "A new drive: plug one with an ext4 partition into the Pi and type REBOOT. Nothing on it is erased.",
         ]);
       const hour = stats(HOUR);
       const by = (tag) => recent.filter((r) => r.c === tag).length;

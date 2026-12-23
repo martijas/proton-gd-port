@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the Geometry Dash relay's cache drive attached
+After=local-fs.target
+
+[Service]
+ExecStart=/bin/bash /opt/gd-relay/cache-watch.sh
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

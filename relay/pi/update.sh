@@ -40,5 +40,12 @@ if curl -fsSL --max-time 60 "$REPO/pi/dashboard.mjs" -o "$tmp/dashboard.mjs" && 
   echo "status screen updated"
   systemctl try-restart gd-relay-dashboard.service
 fi
+# The cache drive's minder, checked for syntax before it is swapped in.
+if curl -fsSL --max-time 60 "$REPO/pi/cache-watch.sh" -o "$tmp/cache-watch.sh" && [ -s "$tmp/cache-watch.sh" ] && bash -n "$tmp/cache-watch.sh" &&
+  ! cmp -s "$tmp/cache-watch.sh" /opt/gd-relay/cache-watch.sh; then
+  install -m 644 "$tmp/cache-watch.sh" /opt/gd-relay/cache-watch.sh
+  echo "cache drive minder updated"
+  systemctl try-restart gd-relay-cache-watch.service
+fi
 [ -f /etc/gd-relay/ngrok.yml ] && /usr/local/bin/ngrok update --config=/etc/gd-relay/ngrok.yml >/dev/null 2>&1 && systemctl try-restart gd-relay-ngrok.service
 exit 0

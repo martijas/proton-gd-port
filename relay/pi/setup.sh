@@ -121,7 +121,7 @@ fi
 
 # --- The relay ---------------------------------------------------------------
 install -d -m 755 /opt/gd-relay
-for f in worker.js node-server.mjs cache.mjs dashboard.mjs; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
+for f in worker.js node-server.mjs cache.mjs dashboard.mjs cache-watch.sh; do [ -f /opt/gd-relay/$f ] || install -m 644 "$SRC/$f" /opt/gd-relay/$f; done
 install -m 755 "$SRC/update.sh" /opt/gd-relay/update.sh
 # The relay's own user, which owns the cache drive.
 id -u gd-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gd-relay
@@ -131,7 +131,7 @@ id -u gd-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr
 id -u gd-relay-dashboard >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin gd-relay-dashboard
 install -d -m 755 /etc/polkit-1/rules.d
 install -m 644 "$SRC/50-gd-relay-dashboard.rules" /etc/polkit-1/rules.d/50-gd-relay-dashboard.rules
-for u in gd-relay.service gd-relay-ngrok.service gd-relay-setup.service gd-relay-update.service gd-relay-update.timer gd-relay-dashboard.service; do
+for u in gd-relay.service gd-relay-ngrok.service gd-relay-setup.service gd-relay-update.service gd-relay-update.timer gd-relay-dashboard.service gd-relay-cache-watch.service; do
   install -m 644 "$SRC/$u" /etc/systemd/system/$u
 done
 
@@ -223,6 +223,14 @@ fi
 systemctl daemon-reload
 systemctl enable gd-relay-setup.service gd-relay-update.timer gd-relay-dashboard.service >/dev/null 2>&1
 systemctl start gd-relay-update.timer
+# The drive's minder (cache-watch.sh): if the drive drops off USB while the
+# Pi runs, it is mounted again once it is back, with no restart.
+if [ "$(get CACHE_DRIVE)" != off ]; then
+  systemctl enable gd-relay-cache-watch.service >/dev/null 2>&1
+  systemctl restart gd-relay-cache-watch.service
+else
+  systemctl disable --now gd-relay-cache-watch.service >/dev/null 2>&1
+fi
 systemctl enable gd-relay.service >/dev/null 2>&1
 systemctl restart gd-relay.service
 systemctl restart gd-relay-dashboard.service

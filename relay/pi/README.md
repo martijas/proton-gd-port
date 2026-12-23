@@ -46,6 +46,12 @@ Then set `hostApi` in `.github/pages/host-config.json` to
   is sent again once its version is confirmed as the newest (from a recent
   search, or a one-level listing from RobTop), and downloaded again when a
   newer one is out. Without a drive the relay runs uncached.
+- `gd-relay-cache-watch.service` (`cache-watch.sh`): checks every 20 s that
+  the cache drive still answers. If it drops off USB while the Pi runs, the
+  dead mount is cleared, the relay carries on uncached, the drive's USB port
+  is switched off and on, and the drive is mounted again once it is back,
+  with no restart. What the kernel said when it dropped is kept in
+  `/var/log/gd-relay-cache-drive.log` on the SD card.
 - `gd-relay-update.timer`: once a day, fetches `worker.js`,
   `node-server.mjs` and `cache.mjs` from this repository's `main` and updates ngrok. A
   version that doesn't load is not swapped in.
