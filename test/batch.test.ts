@@ -34,7 +34,7 @@ import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS, SHAPE } from "../src/engine/gl/
 import type { TriggerRuntime } from "../src/triggers/runtime";
 import { LAYER_Z, OBJECT_Z } from "../src/triggers/shaderState";
 import { makeHeader } from "./levelKit";
-import { builtPath } from "./helpers";
+import { builtPath, loadBotLevel } from "./helpers";
 
 const ASSETS = builtPath("assets");
 const ASSETS_SKIP = existsSync(`${ASSETS}/objects.json`) && existsSync(`${ASSETS}/atlas/hd.json`) ? false : "run `npm run assets` first";
@@ -714,4 +714,62 @@ test("the shipped table cuts the block sets' slope tiles and turns the slopes' e
   }
   assert.equal(rec(1744).dd, undefined);
   assert.equal(rec(1744).ch?.[0].g, "blockOutline_15new_glow_001.png");
+});
+
+// --- editor icons ---------------------------------------------------------------------
+
+test("an object whose art is its editor icon draws nothing of it in play, and keeps its place in the list", { skip: ASSETS_SKIP }, async () => {
+  // The fire and bubble particle objects (1586, 1700) and the damage square
+  // and circle (3610, 3611) carry the icon the editor shows for them, on a
+  // sheet the game ships. In play only their particles show: Fingerdash's
+  // lava pools hold 1700s and the game draws bubbles there and no icon.
+  const file = JSON.parse(readFileSync(`${ASSETS}/objects.json`, "utf8")) as ObjectsFile;
+  const atlasFile = JSON.parse(readFileSync(`${ASSETS}/atlas/hd.json`, "utf8")) as AtlasFile;
+  const shipped = new (AtlasSet as unknown as new (f: AtlasFile) => AtlasSet)(atlasFile);
+  // Where each editor frame sits on its sheet, as shares of the sheet.
+  // An instance says where on its sheet it reads, not which sheet, so a frame
+  // is matched by its exact place and size, within a pixel and a half.
+  const icons: { name: string; u: number; v: number; du: number; dv: number; pu: number; pv: number }[] = [];
+  for (const sheet of atlasFile.atlases) {
+    for (const f of sheet.frames) {
+      if (!f.n.startsWith("edit_")) continue;
+      const [w, h] = f.r ? [f.h, f.w] : [f.w, f.h];
+      icons.push({ name: f.n, u: (f.x + w / 2) / sheet.w, v: (f.y + h / 2) / sheet.h, du: w / sheet.w, dv: h / sheet.h, pu: 1.5 / sheet.w, pv: 1.5 / sheet.h });
+    }
+  }
+  assert.ok(icons.some((i) => i.name === "edit_eParticleBtn_001.png"), "the particle objects' icon is on a shipped sheet");
+  /** The editor frames a list draws anywhere in the view. */
+  const iconsDrawn = (list: DrawList, table: ColorTable, view = VIEW): string[] => {
+    const data = list.visible(view, live(table), 0);
+    const out = new Set<string>();
+    for (let i = 0; i < list.visibleCount; i++) {
+      const [u0, v0, du, dv] = data.subarray(i * INSTANCE_FLOATS + 6, i * INSTANCE_FLOATS + 10);
+      const u = u0 + du / 2;
+      const v = v0 + dv / 2;
+      for (const icon of icons) {
+        const same = Math.abs(u - icon.u) < icon.pu && Math.abs(v - icon.v) < icon.pv;
+        if (same && Math.abs(Math.abs(du) - icon.du) < 2 * icon.pu && Math.abs(Math.abs(dv) - icon.dv) < 2 * icon.pv) out.add(icon.name);
+      }
+    }
+    return [...out];
+  };
+
+  const ids = Object.keys(file.objects)
+    .map(Number)
+    .filter((id) => file.objects[String(id)].f?.startsWith("edit_") && file.objects[String(id)].k !== "trigger" && !HIDDEN_IN_PLAY_IDS.has(id));
+  for (const id of [1586, 1700, 3610, 3611]) assert.ok(ids.includes(id), `${id} carries an editor icon`);
+  const header = makeHeader();
+  const table = ColorTable.resolve(header);
+  const level: Level = { header, objects: ids.map((id, index) => ({ ...object(id, index * 60 - 120), index })), lengthUnits: 1000 };
+  const list = DrawList.build(level, (id) => file.objects[String(id)], shipped, table);
+  assert.deepEqual(iconsDrawn(list, table), [], "no editor icon is drawn");
+  // Still in the list and on screen, which is what starts a system of its own.
+  for (const [o, id] of ids.entries()) assert.ok(list.objectFade(o) > 0, `${id} keeps its place`);
+
+  // Fingerdash end to end: 174 particle objects, none of them showing an icon.
+  const fingerdash = await loadBotLevel(21);
+  assert.ok(fingerdash.objects.filter((o) => o.id === 1586 || o.id === 1700).length > 100);
+  const colours = ColorTable.resolve(fingerdash.header);
+  const whole = DrawList.build(fingerdash, (id) => file.objects[String(id)], shipped, colours);
+  assert.deepEqual(iconsDrawn(whole, colours, { x0: -1000, y0: -1000, x1: fingerdash.lengthUnits + 1000, y1: 4000 }), []);
 });

@@ -247,6 +247,43 @@ export const HIDDEN_IN_PLAY_IDS: ReadonlySet<number> = new Set([
 ]);
 
 /**
+ * An object whose own art is the icon the editor draws for it (an edit_*
+ * frame): nothing of it draws in play. Most such objects are triggers or in
+ * HIDDEN_IN_PLAY_IDS already; this catches the rest, whose icon happens to
+ * sit on a sheet the game ships: the fire and bubble particle objects (1586,
+ * 1700), which show only their particles, the damage square and circle
+ * (3610, 3611) and 34. Their hitboxes and particle systems are untouched.
+ * [Seen in the game: Fingerdash's lava pools hold 1700s and show bubbles and
+ *  no icon. The decompile does not name what hides them: customSetup
+ *  :177534-177549 and :177683-177696 set no +855 for 1586 and 1700, and
+ *  ObjectToolbox's frame table (sub_41F85C) is not in it, so the frame names
+ *  here are gdclone's.]
+ */
+export function editorArt(record: { f?: string }): boolean {
+  return record.f !== undefined && record.f.startsWith("edit_");
+}
+
+const EMPTY_FRAME = "emptyFrame.png";
+const NO_EDITOR_ART = new WeakMap<ObjectRecord, ObjectRecord>();
+
+/**
+ * The record as play draws it: the game's blank frame for the icon, and no
+ * child or glow that is an editor frame too. The object stays in the draw
+ * list with its place, size, layer and colours, which is what stamps it as
+ * on screen and lets a system of its own start (objectFade).
+ */
+function withoutEditorArt(record: ObjectRecord): ObjectRecord {
+  let plain = NO_EDITOR_ART.get(record);
+  if (!plain) {
+    plain = { ...record, f: EMPTY_FRAME };
+    if (record.ch) plain.ch = record.ch.filter((child) => !child.f.startsWith("edit_"));
+    if (record.g?.startsWith("edit_")) delete plain.g;
+    NO_EDITOR_ART.set(record, plain);
+  }
+  return plain;
+}
+
+/**
  * The gradient objects: one soft-edged sprite each (d_gradient_*), decoration
  * with no hitbox, which levels lay over their blocks as light. With their
  * colour blending they add a soft glow and cover nothing; Performance Mode
@@ -3468,6 +3505,7 @@ function softGlowGuard(
     const unseen =
       INVISIBLE_IDS.has(object.id) ||
       HIDDEN_IN_PLAY_IDS.has(object.id) ||
+      editorArt(record) ||
       objectFlag(object, OBJECT_KEY.hide) ||
       !smartFrame(object, record);
     if (!hazard && !unseen) continue;
@@ -3574,11 +3612,14 @@ function buildDrawList(
   const rodBall = rodBallFrame(Math.random());
 
   for (const object of level.objects) {
-    const record = render(object.id);
-    if (!record) {
+    const shipped = render(object.id);
+    if (!shipped) {
       stats.skippedNoArt++;
       continue;
     }
+    // An editor icon never draws in play; the object keeps its place in the
+    // list, so its particle system still runs (editorArt, withoutEditorArt).
+    const record = editorArt(shipped) ? withoutEditorArt(shipped) : shipped;
     // A trigger is invisible in play. Its only art is the editor's palette icon,
     // which this build does not ship — 131 of the 133 trigger records point at
     // an edit_* frame, and the levels place 10,426 of them.
