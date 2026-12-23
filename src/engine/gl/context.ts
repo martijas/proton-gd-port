@@ -103,6 +103,39 @@ export class GlContext {
     return this.lost || this.gl.isContextLost();
   }
 
+  private renderer: string | null = null;
+
+  /**
+   * What the browser says draws the picture: the graphics card's own name
+   * where the browser gives it out (WEBGL_debug_renderer_info), else the
+   * plain RENDERER string. Read once: it cannot change under a context, and
+   * asking is a round trip to the graphics process.
+   */
+  get rendererName(): string {
+    if (this.renderer !== null) return this.renderer;
+    const gl = this.gl;
+    let name = "";
+    try {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      name = String((ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || "");
+    } catch {
+      // A browser that refuses the question has no name to give.
+    }
+    // A lost context answers null; ask again once it is back.
+    if (name || !gl.isContextLost()) this.renderer = name;
+    return name;
+  }
+
+  private maxTexture = 0;
+
+  /** The largest texture side the graphics card takes (MAX_TEXTURE_SIZE), read once; 0 while it cannot be read. */
+  get maxTextureSize(): number {
+    if (this.maxTexture > 0) return this.maxTexture;
+    const size = Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)) || 0;
+    this.maxTexture = size;
+    return size;
+  }
+
   /** Matches the drawing buffer to the canvas's CSS size. Returns true when it changed. */
   resize(maxDpr = 2): boolean {
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);

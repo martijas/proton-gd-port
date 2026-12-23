@@ -12,6 +12,7 @@ import { defaultDeathOptions, type DeathOptions } from "../deathTracker/options"
 import type { IconKind } from "../assets/iconTypes";
 import type { IconChoice } from "../render/player";
 import { DEFAULT_ICONS } from "../render/player";
+import { VIEW_UNITS_HIGH, VIEW_UNITS_WIDE } from "../ui/viewport";
 
 export const SAVE_KEY = "gd:save";
 
@@ -73,7 +74,10 @@ export interface Settings {
   showPercentage: boolean;
   showProgressBar: boolean;
   autoRetry: boolean;
-  /** Which sprite sheets load, as the game's Low, Medium and High: sd, hd and uhd. */
+  /**
+   * Which sprite sheets load, as the game's Low, Medium and High: sd, hd and
+   * uhd. Auto, a new save's, leaves it to `pickTextureRes`.
+   */
   textureQuality: TextureQuality;
   particles: boolean;
   shaders: boolean;
@@ -84,6 +88,13 @@ export interface Settings {
    * them (Game.applyPerformance, Game.applyMods). See `performanceModeOn`.
    */
   performanceMode: boolean;
+  /**
+   * Whether the game has offered Performance Mode on its own, which it does
+   * once for a save: when levels run slowly, or when the browser draws
+   * without the graphics card (Game.offerPerformance). The answer does not
+   * matter, No included.
+   */
+  performanceAsked: boolean;
   /** Whether the menus play their loop. [gdp OptionsLayer::onMenuMusic, gv 0122 inverted] */
   menuMusic: boolean;
   /**
@@ -210,8 +221,91 @@ export type TextureQuality = "auto" | "low" | "medium" | "high";
 /** The order the arrows step through. [gdp VideoOptionsLayer::updateTextureQuality :364084] */
 export const TEXTURE_QUALITIES: readonly TextureQuality[] = ["auto", "low", "medium", "high"];
 
-/** The sheet resolution each quality loads. Auto uses the sharpest sheets. */
-export const TEXTURE_RES: Record<TextureQuality, "sd" | "hd" | "uhd"> = { auto: "uhd", low: "sd", medium: "hd", high: "uhd" };
+/** A set of sprite sheets by the pixels each has to a unit: sd 1, hd 2, uhd 4. */
+export type TextureRes = "sd" | "hd" | "uhd";
+
+/** The sets from the smallest up, which is the order a step down walks back. */
+const TEXTURE_TIERS: readonly TextureRes[] = ["sd", "hd", "uhd"];
+
+/**
+ * The side a set's largest sheet stays within: a graphics card that cannot
+ * hold one that size cannot show the set.
+ */
+export const TEXTURE_SHEET_MAX: Readonly<Record<TextureRes, number>> = { sd: 1024, hd: 2048, uhd: 4096 };
+
+/**
+ * How much of its size the art that exists only at uhd (the interface's page,
+ * the fonts, the icon pages, the backgrounds and grounds) is decoded at for
+ * each set, so the whole picture is one sharpness.
+ */
+export const TEXTURE_LOOSE_SCALE: Readonly<Record<TextureRes, number>> = { sd: 0.25, hd: 0.5, uhd: 1 };
+
+/** What `pickTextureRes` needs to know about the device. */
+export interface TextureEnv {
+  /**
+   * The picture's size in device pixels: the larger of the canvas and the
+   * screen, with the device pixel ratio capped at 2 as the canvas caps it.
+   */
+  pxWidth: number;
+  pxHeight: number;
+  /** The graphics card's largest texture side (gl.MAX_TEXTURE_SIZE). */
+  maxTextureSize: number;
+  /** Sets to come down by: the session's count of lost graphics contexts that asked for less (Game.onContextLost). */
+  stepDown: number;
+}
+
+/** Performance Mode's usual drawing scale (FrameBudget's second step), which Auto sizes its sheets for. */
+const PERFORMANCE_DRAW_SCALE = 0.75;
+
+/**
+ * The set of sheets to load. It is chosen once, as the game boots: every
+ * sheet is uploaded then, so a change needs a reload (Game.textureResStale).
+ *
+ *  - Low, Medium and High are the player's own choice: sd, hd, uhd, with
+ *    Performance Mode on or off.
+ *  - Auto with the mode off is uhd on every screen: the picture the game has
+ *    always drawn.
+ *  - Auto with the mode on is hd: a quarter of the memory, and at the mode's
+ *    drawing scale still at least as dense as what a 1080p screen is given
+ *    (1080 x 0.75 / 320 = 2.5 pixels a unit against hd's 2, where uhd's 4
+ *    would be minified either way). It is sd where even sd covers what is
+ *    drawn: a picture of one pixel a unit or less.
+ *  - Then `stepDown` sets lower, and never a set whose largest sheet the
+ *    graphics card cannot hold.
+ *
+ * The view is 320 units high, or 480 wide on a screen narrower than 3:2
+ * (ui/viewport.ts designSize), so the smaller of the two ratios is the
+ * picture's pixels to a unit.
+ */
+export function pickTextureRes(settings: Pick<Settings, "textureQuality" | "performanceMode">, env: TextureEnv): TextureRes {
+  let tier: number;
+  switch (settings.textureQuality) {
+    case "low":
+      tier = 0;
+      break;
+    case "medium":
+      tier = 1;
+      break;
+    case "high":
+      tier = 2;
+      break;
+    default: {
+      if (!settings.performanceMode) tier = 2;
+      else {
+        const pxPerUnit = Math.min(env.pxHeight / VIEW_UNITS_HIGH, env.pxWidth / VIEW_UNITS_WIDE) * PERFORMANCE_DRAW_SCALE;
+        // A size that cannot be read (0, NaN) is not a small screen.
+        tier = pxPerUnit > 0 && pxPerUnit <= 1 ? 0 : 1;
+      }
+    }
+  }
+  const down = Number.isFinite(env.stepDown) ? Math.max(0, Math.trunc(env.stepDown)) : 0;
+  tier = Math.max(0, tier - down);
+  // A card that reports no size (a lost context reads 0) is not held to one.
+  if (env.maxTextureSize > 0) {
+    while (tier > 0 && TEXTURE_SHEET_MAX[TEXTURE_TIERS[tier]] > env.maxTextureSize) tier--;
+  }
+  return TEXTURE_TIERS[tier];
+}
 
 export interface PlayerLook {
   icons: IconChoice;
@@ -283,10 +377,10 @@ export interface Totals {
 export interface SaveV1 {
   /**
    * 2 since the pause menu's options could set the bar and the percentage, 3
-   * since Performance Mode took over from the old Low Detail Mode box; see
-   * `migrate`.
+   * since Performance Mode took over from the old Low Detail Mode box, 4
+   * since a new save's texture quality is Auto; see `migrate`.
    */
-  version: 3;
+  version: 4;
   createdAt: string;
   updatedAt: string;
   levels: Record<string, LevelProgress>;
@@ -465,10 +559,13 @@ export function defaultSettings(): Settings {
     showPercentage: false,
     showProgressBar: false,
     autoRetry: true,
-    textureQuality: "high",
+    // Auto, not the game's High: the same sheets until Performance Mode is
+    // on, which then loads smaller ones (pickTextureRes).
+    textureQuality: "auto",
     particles: true,
     shaders: true,
     performanceMode: false,
+    performanceAsked: false,
     menuMusic: true,
     orbGuide: false,
     disablePortalGuide: false,
@@ -488,7 +585,7 @@ export function defaultSettings(): Settings {
 export function defaultSave(): SaveV1 {
   const now = new Date().toISOString();
   return {
-    version: 3,
+    version: 4,
     createdAt: now,
     updatedAt: now,
     levels: {},

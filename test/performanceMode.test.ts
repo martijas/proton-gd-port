@@ -22,13 +22,13 @@ test("a fresh save has Performance Mode off, and the mode is its own field", () 
   assert.equal(performanceModeOn({ ...s, particles: false, shaders: false }), false);
   assert.equal(performanceModeOn({ ...s, performanceMode: true }), true);
   assert.equal(migrate(null).settings.performanceMode, false);
-  assert.equal(defaultSave().version, 3);
+  assert.equal(defaultSave().version, 4);
   assert.equal(PERFORMANCE_FPS, 60);
 });
 
 test("a version-2 save with the old box ticked loads with the mode on and both choices back on", () => {
   const out = migrate({ version: 2, settings: { particles: false, shaders: false, musicVolume: 0.5 } });
-  assert.equal(out.version, 3);
+  assert.equal(out.version, 4);
   assert.equal(out.settings.performanceMode, true);
   assert.equal(out.settings.particles, true);
   assert.equal(out.settings.shaders, true);

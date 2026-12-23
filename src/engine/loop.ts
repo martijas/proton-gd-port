@@ -1,6 +1,7 @@
 import { TICK_DT, type PlayerInput } from "../physics/types";
 import { ACTION, actionDown } from "../input/keybinds";
 import type { FrameBudget } from "./frameBudget";
+import type { FramePacer } from "./gl/framePacer";
 
 /**
  * Fixed-step game loop: the sim always advances in whole 240 Hz ticks, the
@@ -14,6 +15,8 @@ export class GameLoop {
   private running = false;
   /** When the next frame may draw, while `drawFps` caps drawing; NaN: the next frame draws and starts the count. */
   private nextDraw = Number.NaN;
+  /** The time of the frames that have drawn nothing since the last picture, in seconds: the next frame that draws is given it. */
+  private undrawn = 0;
   /** Physics time scale (time warp trigger, slow-mo debug). */
   timeScale = 1;
   /** Never simulate more than this many seconds per frame. */
@@ -26,6 +29,8 @@ export class GameLoop {
    * The most frames a second requestAnimationFrame draws; 0 draws every one.
    * Only the drawing is capped: every frame still runs its ticks, so a press
    * reaches the sim on the same frame, and at the same tick, as with no cap.
+   * A frame that does not draw passes its time on to the next that does
+   * (`advance`).
    * The deadline carries over from one drawn frame to the next, so a faster
    * screen gets an even cap (60 on a 75, 90 or 144 Hz screen, not 37.5, 45
    * or 48 as gating on the time since the last drawn frame gave).
@@ -33,10 +38,26 @@ export class GameLoop {
   drawFps = 0;
   /** Told about every requestAnimationFrame frame: when, whether it drew, and how long its work took. */
   budget: FrameBudget | null = null;
+  /**
+   * Holds a frame's picture back while the GPU has not finished the frames
+   * before it, so pictures (and with them the result of a press) do not pile
+   * up in the browser's queue on a machine whose GPU is behind. A held frame
+   * is a capped frame: it runs every tick it owes and draws nothing, so the
+   * sim, and the tick a press lands on, are the same with or without it.
+   */
+  pacer: FramePacer | null = null;
+  /** false: no frame is held and no fence is made (the benchmark's own clock, where every frame has to draw). */
+  pacing = true;
+  /** Called after every requestAnimationFrame frame, as `budget` is: when, whether it drew, and how long its work took. */
+  onFrame: ((now: number, drawn: boolean, workMs: number) => void) | null = null;
 
   constructor(
     private readonly tick: () => void,
-    /** `draw` false: the frame's time still passes, but it puts nothing on the screen. */
+    /**
+     * `dtSeconds`: the time since the last frame that drew. `draw` false: the
+     * frame puts nothing on the screen and is given no time; the next frame
+     * that draws gets it.
+     */
     private readonly render: (alpha: number, dtSeconds: number, draw: boolean) => void,
   ) {}
 
@@ -45,13 +66,25 @@ export class GameLoop {
     this.running = true;
     this.last = performance.now();
     this.nextDraw = Number.NaN;
+    this.undrawn = 0;
     const frame = (now: number) => {
       if (!this.running) return;
       this.rafFrames++;
       const t0 = performance.now();
-      const draw = this.drawDue(now);
+      const pacer = this.pacing ? this.pacer : null;
+      // Pacing switched off with frames in flight: nothing waits on them.
+      if (!pacer) this.pacer?.reset();
+      else pacer.fine = this.budget?.measuring ?? false;
+      // The hold comes before the cap: a held frame must not use up the
+      // cap's deadline, or the frame after it would be skipped as well.
+      const held = pacer ? pacer.begin(t0) : false;
+      const draw = !held && this.drawDue(now);
       this.advance(now, draw);
-      this.budget?.frame(now, draw, performance.now() - t0);
+      // (Not when the frame itself stopped the loop: `stop` has let the fences go.)
+      if (draw && pacer && this.running) pacer.drawn(performance.now());
+      const work = performance.now() - t0;
+      this.budget?.frame(now, draw, work, pacer ? pacer.gpuMs : Number.NaN, held);
+      this.onFrame?.(now, draw, work);
       this.raf = requestAnimationFrame(frame);
     };
     this.raf = requestAnimationFrame(frame);
@@ -86,6 +119,16 @@ export class GameLoop {
    * One frame of real time. Public so an external driver (setInterval when
    * the embedding pane starves rAF) can keep the sim moving; such a frame
    * always draws.
+   *
+   * A frame that draws nothing (capped, or held for the GPU) runs its ticks
+   * and hands the renderer no time; the time goes to the next frame that
+   * draws. The renderer steps what it shows (particles, trails, the menus'
+   * motion) by the time it is handed, once for each picture, so time handed
+   * to a frame with no picture was lost to all of that: on a machine holding
+   * two frames in three, particles ran at a third of their speed. This way
+   * each picture is stepped by the whole time since the last, as on a screen
+   * that refreshes that much more slowly: up to `maxFrameSeconds`, which is
+   * the most the renderer has ever been handed at once.
    */
   advance(now: number, draw = true): void {
     if (!this.running) return;
@@ -99,12 +142,17 @@ export class GameLoop {
       this.tick();
       this.accumulator -= TICK_DT;
     }
-    this.render(this.accumulator / TICK_DT, dt, draw);
+    const since = Math.min(this.undrawn + dt, this.maxFrameSeconds);
+    this.undrawn = draw ? 0 : since;
+    this.render(this.accumulator / TICK_DT, draw ? since : 0, draw);
   }
 
   stop(): void {
     this.running = false;
     cancelAnimationFrame(this.raf);
+    // The frames in flight belong to a stretch that is over (a hidden tab,
+    // a lost context): the next start must not wait on them.
+    this.pacer?.reset();
   }
 
   get isRunning(): boolean {

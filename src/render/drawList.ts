@@ -245,6 +245,18 @@ export const HIDDEN_IN_PLAY_IDS: ReadonlySet<number> = new Set([
 ]);
 
 /**
+ * The gradient objects: one soft-edged sprite each (d_gradient_*), decoration
+ * with no hitbox, which levels lay over their blocks as light. With their
+ * colour blending they add a soft glow and cover nothing; Performance Mode
+ * leaves them out then (DrawDetail.softGlow). The sets that carry a gradient
+ * as a child of other art (1758-1763, 1886-1888) are not among them.
+ * [assets/objects.json: the 17 records whose own frame is a d_gradient]
+ */
+export const SOFT_GLOW_IDS: ReadonlySet<number> = new Set([
+  503, 504, 505, 1009, 1010, 1011, 1012, 1013, 1269, 1270, 1271, 1272, 1273, 1274, 1291, 1292, 1293,
+]);
+
+/**
  * Each portal's back half, which PlayLayer::addObject adds as an object of its
  * own (emitPortalExtras): the gravity, mode, mirror, size and dual portals,
  * both teleports and their exits, and the green gravity toggle. A 2064 is an
@@ -554,6 +566,8 @@ export interface DrawListStats {
   hidden: number;
   /** Decoration the level flags high detail (key 103), left out by DrawDetail.highDetail off. */
   lowDetailHidden: number;
+  /** Gradient objects left out while they add, by DrawDetail.softGlow off (SOFT_GLOW_IDS). */
+  softGlowHidden: number;
   missingFrames: number;
   wide: number;
   columns: number;
@@ -575,8 +589,9 @@ export interface DrawListStats {
 }
 
 /**
- * How much of a level the draw list carries, for Performance Mode. Both are
- * read once, when the list is built. Leaving either out draws everything.
+ * How much of a level the draw list carries, for Performance Mode. All are
+ * read once, when the list is built. Leaving the whole thing out draws
+ * everything.
  */
 export interface DrawDetail {
   /**
@@ -594,9 +609,19 @@ export interface DrawDetail {
    * too. [GameObject::addGlow :165828-165831 (+928, the INVISIBLE_IDS flag)]
    */
   glow: boolean;
+  /**
+   * Off leaves out the gradient objects (SOFT_GLOW_IDS) on the frames their
+   * colour blends, when all they do is add light over what is behind them:
+   * large, soft and drawn over a good part of the screen, for nothing the
+   * player plays against. One that covers (its colour not blending) stays,
+   * as does one resting on a hazard, solid or slope that shows nothing of
+   * its own (softGlowGuard), where the light may be all that marks it.
+   * Absent is on. The port's own; the game has no such option.
+   */
+  softGlow?: boolean;
 }
 
-const FULL_DETAIL: DrawDetail = { highDetail: true, glow: true };
+const FULL_DETAIL: DrawDetail = { highDetail: true, glow: true, softGlow: true };
 
 /**
  * The kinds that keep their glow with DrawDetail.glow off, on top of the
@@ -812,6 +837,8 @@ interface ObjectState {
   reach: Float32Array;
   /** Packed RGB its glow is locked to (GLOW_LOCKED), or -1. */
   glowLock: Int32Array;
+  /** 1 for a gradient object that is not drawn while it adds (DrawDetail.softGlow off). */
+  softGlowOff: Uint8Array;
   /**
    * The channels its two batches follow, the main half's and its colour
    * sprite's (BLEND_NEVER without one), which of them a colour trigger can
@@ -926,6 +953,19 @@ interface Clusters {
   runValid: boolean;
   /** TriggerRuntime.uiAnchorGen when it was made. */
   uiGen: number;
+  /**
+   * The channels the `varies` members' blending follows, and whether each
+   * blended on the last gather (2 before the first). `blendGen` goes up when
+   * any of them differs from that, and `stateGen` is the blendGen each
+   * cluster's off-screen blend states were last written under: a blend state
+   * depends on nothing else, so a cluster written under the current one is
+   * left alone. `flagGather` is the gather the flags were read on.
+   */
+  blendChannels: Int32Array;
+  blendFlags: Uint8Array;
+  blendGen: number;
+  stateGen: Int32Array;
+  flagGather: number;
 }
 
 function objectState(n: number): ObjectState {
@@ -944,6 +984,7 @@ function objectState(n: number): ObjectState {
     hoverY: new Float32Array(size),
     reach: new Float32Array(size),
     glowLock: new Int32Array(size).fill(-1),
+    softGlowOff: new Uint8Array(size),
     mainBlend: new Int32Array(size).fill(BLEND_NEVER),
     colourBlend: new Int32Array(size).fill(BLEND_NEVER),
     varies: new Uint8Array(size),
@@ -1062,6 +1103,15 @@ export class DrawList {
     this.uiState = new Uint8Array(all);
     this.uiDx = new Float64Array(all);
     this.uiDy = new Float64Array(all);
+    this.hidesSoftGlow = stats.softGlowHidden > 0;
+    this.restX = new Float64Array(all);
+    this.restY = new Float64Array(all);
+    this.colourGroupsOf = new Array<readonly number[] | undefined>(all).fill(undefined);
+    for (let o = 0; o < all; o++) {
+      const object = level.objects[o];
+      this.restX[o] = object.x;
+      this.restY[o] = object.y;
+    }
     // Each sprite's hue shift by value, for the memo in hsvOf.
     const ids = new Map<string, number>();
     this.shiftId = new Int32Array(meta.shift.length).fill(-1);
@@ -1298,6 +1348,32 @@ export class DrawList {
     return os.alpha[o];
   }
 
+  /** Whether any object is flagged softGlowOff, so a list with none never looks. */
+  private readonly hidesSoftGlow: boolean;
+
+  /**
+   * Set by the scene each frame: nothing this frame reads the alpha the
+   * list's sprites leave behind (no partial screen-effect band, whose second
+   * pass adds an additive sprite's coverage to the band's alpha whatever its
+   * colour: SpriteBatch.bandAlpha). An additive sprite tinted black then
+   * changes no pixel, and the gather leaves it out.
+   */
+  skipBlackAdditive = false;
+
+  /**
+   * Each object's resting position and its colour groups (colourGroups), read
+   * once here for settle, which asks for them for every object it settles on
+   * every gather: the positions as the list is built, the groups the first
+   * time an object is settled with a level in play (a list of its own for
+   * every object in two groups or more, which most of a large level's
+   * objects never need at once). The level's objects are not moved and
+   * their groups are not edited once the list is built: what moves them is
+   * the runtime's transform, on top of these.
+   */
+  private readonly restX: Float64Array;
+  private readonly restY: Float64Array;
+  private readonly colourGroupsOf: (readonly number[] | undefined)[];
+
   /**
    * objectTransform for settle, into m9, kept with carryOnlyScale's answer
    * for the object's sprites in this gather (transformOf, carryOnly).
@@ -1497,6 +1573,8 @@ export class DrawList {
     const slots = this.slots;
     const os = this.objects;
     const moving = live ? live.triggers.hasMotion : false;
+    const hidesSoftGlow = this.hidesSoftGlow;
+    const skipBlack = this.skipBlackAdditive;
     const pulse = live?.pulse ? live.pulse() : null;
     const bouncing = this.bounces.size > 0;
     const hover = hoverY(seconds);
@@ -1603,6 +1681,11 @@ export class DrawList {
       if (live) alpha = this.shade(at, i, o, live);
       alpha *= frameAlpha * (meta.glow[i] === 1 ? os.glowAlpha[o] : os.alpha[o]);
       if (alpha <= 0) continue;
+      // Performance Mode: a gradient object that only adds light is left
+      // out. Asked each frame of the blend byte shade has just written (the
+      // built one without a level in play), as a colour trigger can switch
+      // its channel's blending either way. (DrawDetail.softGlow)
+      if (hidesSoftGlow && os.softGlowOff[o] === 1 && this.bytes[at * 4 + 46] === BLEND.ADD_SPRITE) continue;
       const pulseKind = meta.pulse[i];
       // An orb mid-bounce is drawn at the bounce's size, every sprite of it,
       // and the music pulse leaves it alone until the bounce is over.
@@ -1620,13 +1703,31 @@ export class DrawList {
       // setGlowColor recolours the glow alone; the object's other sprites
       // keep their channels'. [GameObject::setGlowColor :164902-164915]
       if (os.tint[o] >= 0 && meta.glow[i] === 1) {
-        const b = at * 4;
+        const g = at * 4;
         const tint = os.tint[o];
-        this.bytes[b + 40] = (tint >> 16) & 255;
-        this.bytes[b + 41] = (tint >> 8) & 255;
-        this.bytes[b + 42] = tint & 255;
+        this.bytes[g + 40] = (tint >> 16) & 255;
+        this.bytes[g + 41] = (tint >> 8) & 255;
+        this.bytes[g + 42] = tint & 255;
       }
-      this.bytes[out * INSTANCE_BYTES + 43] = Math.round(Math.min(1, alpha) * 255);
+      // A sprite that changes no pixel is not handed over. One whose opacity
+      // rounds to nothing writes (0, 0, 0, 0) under either blend the list
+      // gives a sprite (NORMAL, ADD_SPRITE: the shader scales its colour by
+      // that opacity), which ONE / ONE_MINUS_SRC_ALPHA leaves the picture as
+      // it was by, and it adds nothing to a band's alpha either. An additive
+      // sprite tinted black adds (0, 0, 0): see skipBlackAdditive.
+      const b = at * 4;
+      const opacity = Math.round(Math.min(1, alpha) * 255);
+      if (opacity === 0) continue;
+      if (
+        skipBlack &&
+        this.bytes[b + 46] === BLEND.ADD_SPRITE &&
+        this.bytes[b + 40] === 0 &&
+        this.bytes[b + 41] === 0 &&
+        this.bytes[b + 42] === 0
+      ) {
+        continue;
+      }
+      this.bytes[b + 43] = opacity;
       // The slots are in batch order, so a batch's sprites are one run.
       const z = slots.z[s];
       if (z !== runZ && nodeRuns < MAX_RUNS) {
@@ -1664,8 +1765,8 @@ export class DrawList {
     const os = this.objects;
     os.stamp[o] = this.gather;
     os.state[o] = this.blendState(o, live);
-    let x = this.level.objects[o].x;
-    let y = this.level.objects[o].y;
+    let x = this.restX[o];
+    let y = this.restY[o];
     // Its reach about where it is now, carried by its groups' turn and scale
     // and grown by whatever an enter effect can do to it.
     let rx = os.reach[o];
@@ -1737,7 +1838,7 @@ export class DrawList {
     if (live) {
       // Its colour groups and whether any of them fades it, once for all its
       // sprites (shade, worn).
-      const groups = colourGroups(this.level.objects[o]);
+      const groups = (this.colourGroupsOf[o] ??= colourGroups(this.level.objects[o]));
       let one = 1;
       for (let k = 0; k < groups.length; k++) {
         if (live.triggers.groupAlphaOf?.(groups[k]) !== 1) {
@@ -1889,6 +1990,24 @@ export class DrawList {
       }
       cl.taintGen = gen;
     }
+    {
+      // Whether any channel a member's blending follows blends differently
+      // from the last gather. A gather in between that did not come through
+      // here (one with no level in play) settled every object its own way,
+      // so what was written before it no longer stands.
+      const chans = cl.blendChannels;
+      const flags = cl.blendFlags;
+      let moved = cl.flagGather !== this.gather - 1;
+      for (let i = 0; i < chans.length; i++) {
+        const f = this.blends(chans[i], live) ? 1 : 0;
+        if (f !== flags[i]) {
+          flags[i] = f;
+          moved = true;
+        }
+      }
+      if (moved) cl.blendGen++;
+      cl.flagGather = this.gather;
+    }
     const motion = triggers.hasMotion;
     const a = this.clusterA;
     const m = this.clusterM;
@@ -1961,9 +2080,15 @@ export class DrawList {
         const maxY = Math.max(ya, yb, yc, yd);
         if (maxX + rx < view.x0 || minX - rx > view.x1 || maxY + ry < view.y0 || minY - ry > view.y1) {
           on = 0;
-          for (let k = cl.variesFirst[c]; k < cl.variesFirst[c + 1]; k++) {
-            const o = cl.varies[k];
-            this.objects.state[o] = this.blendState(o, live);
+          // Their blend states, unless they were written since a channel
+          // last changed its blending: settle, when the cluster is on screen
+          // in between, writes the same from the same channels.
+          if (cl.stateGen[c] !== cl.blendGen) {
+            for (let k = cl.variesFirst[c]; k < cl.variesFirst[c + 1]; k++) {
+              const o = cl.varies[k];
+              this.objects.state[o] = this.blendState(o, live);
+            }
+            cl.stateGen[c] = cl.blendGen;
           }
         }
       }
@@ -2088,6 +2213,14 @@ export class DrawList {
       slotFirst[c + 1] = clusterSlots.length;
       variesFirst[c + 1] = varies.length;
     }
+    // Every channel blendState reads for a `varies` member: BLEND_ALWAYS and
+    // BLEND_NEVER, below 0, answer the same on every gather.
+    const chanSet = new Set<number>();
+    for (const o of varies) {
+      if ((os.varies[o] & MAIN_BLENDS) !== 0 && os.mainBlend[o] >= 0) chanSet.add(os.mainBlend[o]);
+      if ((os.varies[o] & COLOUR_BLENDS) !== 0 && os.colourBlend[o] >= 0) chanSet.add(os.colourBlend[o]);
+    }
+    const blendChannels = Int32Array.from(chanSet);
     this.dynRun = new Int32Array(Math.max(1, dynamic.length));
     this.dynLength = 0;
     return {
@@ -2110,6 +2243,11 @@ export class DrawList {
       lastLive: new Uint8Array(count),
       runValid: false,
       uiGen: triggers.uiAnchorGen,
+      blendChannels,
+      blendFlags: new Uint8Array(blendChannels.length).fill(2),
+      blendGen: 0,
+      stateGen: new Int32Array(count).fill(-1),
+      flagGather: -1,
     };
   }
 
@@ -3141,6 +3279,117 @@ function fadeHalfOf(object: LevelObject, record: ObjectRecord, atlas: AtlasSet):
   return w > 30 ? w / 2 - 15 : 0;
 }
 
+/** The side of softGlowGuard's cells: a block. */
+const GUARD_CELL = 30;
+/** How far past a played-against object's box its cells reach: half a block. */
+const GUARD_MARGIN = 15;
+/** An object reaching over more cells than this is taken as reaching everywhere. */
+const GUARD_MAX_CELLS = 4096;
+/**
+ * What the player plays against, for softGlowGuard: what kills or carries,
+ * and what is pressed, passed through or picked up, each of which a level
+ * can hide (key 135) to dress in art of its own.
+ */
+const GUARD_KINDS: ReadonlySet<ObjectKind> = new Set<ObjectKind>(["hazard", "solid", "slope", "orb", "pad", "portal", "collectible"]);
+
+/**
+ * Half the width and height of the upright box about an object where it
+ * rests, into `out`: the larger of its main frame and its hitbox, scaled,
+ * and a block for an object with neither. A quarter turn takes the larger of
+ * the two both ways and any other turn their diagonal, so the box is never
+ * too small.
+ */
+function restHalfSize(object: LevelObject, record: ObjectRecord, atlas: AtlasSet, out: Float64Array): void {
+  let hw = 0;
+  let hh = 0;
+  const f = smartFrame(object, record);
+  const found = f ? atlas.frame(f) : undefined;
+  if (found) {
+    const src = frameSourceSize(found.frame);
+    hw = src.w / atlas.pxPerUnit / 2;
+    hh = src.h / atlas.pxPerUnit / 2;
+  }
+  const hb = record.hb;
+  if (hb) {
+    if (hb.type === "circle") {
+      hw = Math.max(hw, Math.abs(hb.ox) + hb.r);
+      hh = Math.max(hh, Math.abs(hb.oy) + hb.r);
+    } else {
+      hw = Math.max(hw, (hb.type === "box" ? Math.abs(hb.ox) : 0) + hb.w / 2);
+      hh = Math.max(hh, (hb.type === "box" ? Math.abs(hb.oy) : 0) + hb.h / 2);
+    }
+  }
+  if (hw === 0 && hh === 0) hw = hh = 15;
+  hw *= Math.abs(object.scaleX);
+  hh *= Math.abs(object.scaleY);
+  const angles = loadAngles(object);
+  if (angles.x % 180 !== 0 || angles.y % 180 !== 0) {
+    hw = hh = angles.x % 90 === 0 && angles.y % 90 === 0 ? Math.max(hw, hh) : Math.hypot(hw, hh);
+  }
+  out[0] = hw;
+  out[1] = hh;
+}
+
+/**
+ * For DrawDetail.softGlow off: whether a gradient object rests on something
+ * the player plays against that shows nothing of its own, where its light
+ * may be the only thing that marks it, and so is kept. That is a hazard,
+ * solid, slope, orb, pad, portal or pickup (GUARD_KINDS) that is one of the
+ * invisible ones (INVISIBLE_IDS), hidden in play (key 135,
+ * HIDDEN_IN_PLAY_IDS) or without art. Each such object
+ * marks the cells of a 30-unit grid its box reaches with half a block to
+ * spare, once a level; a gradient is kept when its own box is on a marked
+ * cell. Two cells sharing a key only keeps a gradient that could have gone.
+ *
+ * From resting positions and from what an object is made as: light a
+ * trigger later carries onto such an object, or such an object under the
+ * light, is not seen here, and neither is one a trigger or its colour's
+ * opacity fades out.
+ */
+function softGlowGuard(
+  level: Level,
+  render: (id: number) => ObjectRecord | undefined,
+  atlas: AtlasSet,
+): (object: LevelObject, record: ObjectRecord) => boolean {
+  const cells = new Set<number>();
+  const half = new Float64Array(2);
+  const key = (cx: number, cy: number): number => (cx + 0x100000) * 0x10000 + (cy + 0x8000);
+  let everywhere = false;
+  for (const object of level.objects) {
+    const record = render(object.id);
+    if (!record || !GUARD_KINDS.has(record.k)) continue;
+    const unseen =
+      INVISIBLE_IDS.has(object.id) ||
+      HIDDEN_IN_PLAY_IDS.has(object.id) ||
+      objectFlag(object, OBJECT_KEY.hide) ||
+      !smartFrame(object, record);
+    if (!unseen) continue;
+    restHalfSize(object, record, atlas, half);
+    const x0 = Math.floor((object.x - half[0] - GUARD_MARGIN) / GUARD_CELL);
+    const x1 = Math.floor((object.x + half[0] + GUARD_MARGIN) / GUARD_CELL);
+    const y0 = Math.floor((object.y - half[1] - GUARD_MARGIN) / GUARD_CELL);
+    const y1 = Math.floor((object.y + half[1] + GUARD_MARGIN) / GUARD_CELL);
+    // NaN from a broken position or scale fails this test too.
+    if (!((x1 - x0 + 1) * (y1 - y0 + 1) <= GUARD_MAX_CELLS)) {
+      everywhere = true;
+      break;
+    }
+    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) cells.add(key(cx, cy));
+  }
+  return (object, record) => {
+    if (everywhere) return true;
+    if (cells.size === 0) return false;
+    restHalfSize(object, record, atlas, half);
+    const x0 = Math.floor((object.x - half[0]) / GUARD_CELL);
+    const x1 = Math.floor((object.x + half[0]) / GUARD_CELL);
+    const y0 = Math.floor((object.y - half[1]) / GUARD_CELL);
+    const y1 = Math.floor((object.y + half[1]) / GUARD_CELL);
+    if (!((x1 - x0 + 1) * (y1 - y0 + 1) <= GUARD_MAX_CELLS)) return true;
+    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) if (cells.has(key(cx, cy))) return true;
+    return false;
+  };
+}
+
 function buildDrawList(
   level: Level,
   render: (id: number) => ObjectRecord | undefined,
@@ -3164,6 +3413,7 @@ function buildDrawList(
     skippedNoArt: 0,
     hidden: 0,
     lowDetailHidden: 0,
+    softGlowHidden: 0,
     missingFrames: 0,
     wide: 0,
     columns: 0,
@@ -3177,6 +3427,9 @@ function buildDrawList(
   };
   const objects = objectState(level.objects.length);
   const anims: AnimState[] = [];
+  // Made only for a list that leaves soft glow out, and only when the level
+  // has a gradient object to ask about.
+  const guard = detail.softGlow === false && level.objects.some((o) => SOFT_GLOW_IDS.has(o.id)) ? softGlowGuard(level, render, atlas) : null;
   const variable = blendVariableChannels(level);
   const legacy = legacyLayers(level.capacity);
   const rodBall = rodBallFrame(Math.random());
@@ -3218,6 +3471,14 @@ function buildDrawList(
     }
     stats.objects++;
     const i = object.index;
+    // A gradient object, with Performance Mode: built as ever, and left out
+    // by the gather on the frames it adds. It has no hitbox and stays in
+    // level.objects, so nothing the sim or a trigger does with it changes.
+    // (DrawDetail.softGlow)
+    if (guard !== null && record.k === "decoration" && SOFT_GLOW_IDS.has(object.id) && !guard(object, record)) {
+      objects.softGlowOff[i] = 1;
+      stats.softGlowHidden++;
+    }
     const angles = loadAngles(object);
     const sx = object.scaleX * (object.flipX ? -1 : 1);
     const sy = object.scaleY * (object.flipY ? -1 : 1);

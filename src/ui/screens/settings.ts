@@ -17,7 +17,7 @@ import { hostConfig } from "../../online/hostConfig";
 import { FRAMES, type FontName } from "../art";
 import { dropDown, label, listRowTint, NO_ART, openLink, shade, sizeOf, spriteButton, tableBars, tableRect, TRANSPARENT, type ArtLookup } from "../chrome";
 import type { Screen } from "../screen";
-import { gvOn, performanceModeOn, setGv, shopItemOwned, TEXTURE_QUALITIES, TEXTURE_RES, type Settings, type TextureQuality } from "../../save/schema";
+import { gvOn, performanceModeOn, setGv, shopItemOwned, TEXTURE_QUALITIES, type Settings, type TextureQuality } from "../../save/schema";
 import { pageArrows, TABBED, tabbedPanel, tabRow } from "../tabbedPopup";
 import { TextField } from "../textField";
 import { KeybindingsScreen } from "./keybindings";
@@ -1052,11 +1052,11 @@ export class VideoOptionsScreen implements Screen {
     const saved = this.game.save.get().settings.textureQuality;
     if (this.quality !== saved) {
       changeSettings(this.game, (s) => void (s.textureQuality = this.quality));
-      // The sheets only change when the chosen quality wants different ones.
-      if (TEXTURE_RES[this.quality] !== TEXTURE_RES[saved]) {
-        window.location.reload();
-        return;
-      }
+      // The sheets are chosen as the game loads, so they only change with a
+      // reload, and only when the new quality wants other ones than are
+      // loaded (Auto and High are the same sheets with Performance Mode off).
+      // This page opens from the main menu alone, so no level is lost.
+      if (this.game.reloadForTextures?.()) return;
     }
     if (this.resolution !== this.resolutionStart) notInPort(this.game);
     this.game.stack.pop();
@@ -1092,10 +1092,17 @@ export class InfoScreen implements Screen {
     readonly title: string,
     readonly text: string,
     private readonly width = INFO_W,
+    /** Called once the alert has been closed, by OK or a key. */
+    private readonly onClose?: () => void,
   ) {}
 
   enter(): void {
     this.game.input.clear();
+  }
+
+  private close(): void {
+    this.game.stack.pop();
+    this.onClose?.();
   }
 
   build(view: UiViewport): Widget[] {
@@ -1120,13 +1127,13 @@ export class InfoScreen implements Screen {
 
   onPress(id: string): boolean {
     if (id !== "ok") return false;
-    this.game.stack.pop();
+    this.close();
     return true;
   }
 
   onKey(code: string, down: boolean): boolean {
     if (down && (code === "Escape" || code === "Enter" || code === "Space")) {
-      this.game.stack.pop();
+      this.close();
       return true;
     }
     return false;
@@ -1507,7 +1514,15 @@ export class SupportScreen extends SettingsDropDown {
         changeSettings(this.game, (s) => {
           s.performanceMode = on;
         });
-        if (on) this.game.stack.push(new InfoScreen(this.game, "Performance Mode", PERFORMANCE_HINT));
+        // The mode loads smaller art, and art is loaded once, as the game
+        // starts: so where the art loaded is no longer the art wanted (the
+        // texture quality on Auto), the game starts over. Turning on, that
+        // waits for the hint, which says so; turning off, it is at once.
+        // Never with a level open (Game.reloadForTextures refuses).
+        const reloads = this.game.textureResStale?.() === true && this.game.canReload?.() === true;
+        const reload = (): void => void this.game.reloadForTextures?.();
+        if (on) this.game.stack.push(new InfoScreen(this.game, "Performance Mode", reloads ? PERFORMANCE_HINT_RELOAD : PERFORMANCE_HINT, undefined, reload));
+        else reload();
         return true;
       }
     }
@@ -1518,6 +1533,10 @@ export class SupportScreen extends SettingsDropDown {
 /** What Performance Mode does, shown when it is turned on. */
 export const PERFORMANCE_HINT =
   "Runs the game faster on slower devices with simpler visuals: no particles, fewer screen effects, plain backgrounds, less decoration, and a lower resolution when needed. Levels play exactly the same. Some changes start with the next level you play.";
+
+/** The same where turning it on also reloads the game for its smaller art: closing the hint does it. */
+export const PERFORMANCE_HINT_RELOAD =
+  "Runs the game faster on slower devices with simpler visuals: no particles, fewer screen effects, plain backgrounds, less decoration, and a lower resolution when needed. Levels play exactly the same. The game will reload when you press OK.";
 
 /** One link's row. [2209 CustomListView::getCellHeight(0x20) = 24] */
 const LINK_ROW = 24;

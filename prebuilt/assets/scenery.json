@@ -5,297 +5,356 @@
   "1": {
    "image": "scenery/bg_01.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "2": {
    "image": "scenery/bg_02.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "3": {
    "image": "scenery/bg_03.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "4": {
    "image": "scenery/bg_04.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "5": {
    "image": "scenery/bg_05.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "6": {
    "image": "scenery/bg_06.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "7": {
    "image": "scenery/bg_07.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "8": {
    "image": "scenery/bg_08.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "9": {
    "image": "scenery/bg_09.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "10": {
    "image": "scenery/bg_10.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "11": {
    "image": "scenery/bg_11.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "12": {
    "image": "scenery/bg_12.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "13": {
    "image": "scenery/bg_13.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "14": {
    "image": "scenery/bg_14.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "15": {
    "image": "scenery/bg_15.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "16": {
    "image": "scenery/bg_16.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "17": {
    "image": "scenery/bg_17.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "18": {
    "image": "scenery/bg_18.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "19": {
    "image": "scenery/bg_19.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "20": {
    "image": "scenery/bg_20.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "21": {
    "image": "scenery/bg_21.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "22": {
    "image": "scenery/bg_22.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "23": {
    "image": "scenery/bg_23.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "24": {
    "image": "scenery/bg_24.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "25": {
    "image": "scenery/bg_25.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "26": {
    "image": "scenery/bg_26.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "27": {
    "image": "scenery/bg_27.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "28": {
    "image": "scenery/bg_28.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "29": {
    "image": "scenery/bg_29.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "30": {
    "image": "scenery/bg_30.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "31": {
    "image": "scenery/bg_31.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "32": {
    "image": "scenery/bg_32.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "33": {
    "image": "scenery/bg_33.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "34": {
    "image": "scenery/bg_34.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "35": {
    "image": "scenery/bg_35.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "36": {
    "image": "scenery/bg_36.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "37": {
    "image": "scenery/bg_37.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "38": {
    "image": "scenery/bg_38.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "39": {
    "image": "scenery/bg_39.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "40": {
    "image": "scenery/bg_40.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "41": {
    "image": "scenery/bg_41.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "42": {
    "image": "scenery/bg_42.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "43": {
    "image": "scenery/bg_43.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "44": {
    "image": "scenery/bg_44.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "45": {
    "image": "scenery/bg_45.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "46": {
    "image": "scenery/bg_46.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "47": {
    "image": "scenery/bg_47.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "48": {
    "image": "scenery/bg_48.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "49": {
    "image": "scenery/bg_49.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "50": {
    "image": "scenery/bg_50.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "51": {
    "image": "scenery/bg_51.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "52": {
    "image": "scenery/bg_52.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "53": {
    "image": "scenery/bg_53.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "54": {
    "image": "scenery/bg_54.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "55": {
    "image": "scenery/bg_55.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "56": {
    "image": "scenery/bg_56.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "57": {
    "image": "scenery/bg_57.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "58": {
    "image": "scenery/bg_58.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   },
   "59": {
    "image": "scenery/bg_59.png",
    "w": 2048,
-   "h": 2048
+   "h": 2048,
+   "opaque": true
   }
  },
  "grounds": {

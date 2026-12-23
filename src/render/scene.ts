@@ -8,7 +8,7 @@
 // level exactly as its header describes it.
 
 import { GlContext } from "../engine/gl/context";
-import { SpriteBatch, INSTANCE_BYTES, MAX_SHEETS, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_PLAYER, SHEET_PLAYER_2, UPLOAD_UNIT } from "../engine/gl/spriteBatch";
+import { SpriteBatch, INSTANCE_BYTES, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_PLAYER, SHEET_PLAYER_2, UPLOAD_UNIT } from "../engine/gl/spriteBatch";
 import { AnimSet, type AnimEntity } from "../assets/anims";
 import { IconSet } from "../assets/icons";
 import { PlayerRenderer } from "./player";
@@ -340,7 +340,12 @@ export class Scene {
   private iconTextures = new Map<number, WebGLTexture | null>();
   /** Icon page uploads still loading, so a page is only ever uploaded once. */
   private readonly iconUploads = new Map<number, Promise<void>>();
-  /** Pages whose image would not load. Not retried: the icon set keeps the failure too. */
+  /**
+   * Pages whose image would not load, which are not asked for again frame
+   * after frame. Forgotten when a level is entered or left (releaseLevelArt):
+   * a page is decoded afresh each time it is brought back, so one bad try
+   * must not leave that mode's player undrawn for as long as the tab lives.
+   */
   private readonly failedPages = new Set<number>();
   private boundPages: number[] = [];
   /** The pages the players last needed, and the modes that answer was for. */
@@ -384,10 +389,12 @@ export class Scene {
   async loadSheets(atlas: AtlasSet): Promise<void> {
     const gl = this.gl.gl;
     this.batch ??= new SpriteBatch(gl);
-    const count = Math.min(atlas.atlases.length, MAX_SHEETS);
-    if (atlas.atlases.length > MAX_SHEETS) {
-      console.warn(`${atlas.atlases.length} sheets but only ${MAX_SHEETS} texture units are used`);
-    }
+    // Only the sheets that have a unit: the ones before the scenery's
+    // (SHEET_BACKGROUND). A list can go on past them — the hd one does, with
+    // the death effect's nineteen sheets, which nothing here draws from — and
+    // one uploaded past them would be 16 MB that setLevel's scenery then
+    // takes the unit of, or that no unit ever shows.
+    const count = sheetCount(atlas.atlases.length);
     // Decoded for the upload alone (AtlasSet.bitmap), uploaded as each
     // arrives, then let go: a sheet is tens of megabytes decoded, so at most
     // SHEET_DECODES are held at once rather than all of them. Each lands in its
@@ -427,12 +434,17 @@ export class Scene {
     if (!icons || this.iconTextures.has(page) || this.failedPages.has(page)) return Promise.resolve();
     let pending = this.iconUploads.get(page);
     if (!pending) {
-      // From IconSet.image, which the interface may already hold decoded: a
-      // fresh decode (IconSet.bitmap) would land the page frames later.
+      // Decoded for this upload alone, off the main thread (IconSet.bitmap),
+      // and let go after it: nothing else holds a page decoded, and an image
+      // decoded where the upload asks for it stops the frame it lands on.
       pending = icons
-        .image(page)
-        .then((img) => {
-          this.iconTextures.set(page, uploadTexture(this.gl.gl, img));
+        .bitmap(page)
+        .then((source) => {
+          try {
+            this.iconTextures.set(page, uploadTexture(this.gl.gl, source));
+          } finally {
+            releaseSource(source);
+          }
         })
         // A page that will not load leaves that mode's player undrawn, which
         // is all there is to do without the image; it must not also throw from
@@ -491,9 +503,47 @@ export class Scene {
   async bindPages(pages: readonly number[]): Promise<ReadonlyMap<number, number>> {
     if (!this.icons || !this.batch) return this.iconUnits;
     const wanted = pages.slice(0, 2);
+    this.menuPages = wanted;
     await Promise.all(wanted.map((p) => this.uploadPage(p)));
     this.bindUploaded(wanted);
     return this.iconUnits;
+  }
+
+  /** The pages a menu last asked bindPages for, which releaseLevelArt leaves in place. */
+  private menuPages: readonly number[] = [];
+
+  /**
+   * Lets go of the art a level brought in, for when the level is left: the
+   * icon pages its modes needed and the scenery its header and triggers
+   * asked for stay on the GPU otherwise, 16 MB a page and a background, for
+   * as long as the tab lives — a few hundred megabytes after a handful of
+   * levels.
+   *
+   * What stays is what something may draw before it could be loaded again:
+   * the pages on the two units now, the pages a menu last asked for (the
+   * main menu's runner, the icon kit's grid), the player's own cube, which
+   * nearly every level starts as, and the scenery now shown. A page still
+   * loading is not here to let go. The next level loads what it needs again
+   * before its first attempt (preloadPlayerPages, setLevel), as it does the
+   * first time it is entered.
+   */
+  releaseLevelArt(): void {
+    const gl = this.gl.gl;
+    const keep = pagesToKeep(this.iconUnits.keys(), this.menuPages, this.player.pagesFor("cube"));
+    for (const [page, texture] of this.iconTextures) {
+      if (keep.has(page)) continue;
+      gl.deleteTexture(texture);
+      this.iconTextures.delete(page);
+    }
+    // A page that would not load gets another try the next time it is asked
+    // for: what went here is loaded again, and a load can fail once.
+    this.failedPages.clear();
+    // The units hold nothing that went, but the players' pages are asked for
+    // again all the same, so the next level's first frame binds its own.
+    this.refreshPlayerPages();
+    // The scene's own three stay too, should a swap that lost a race have
+    // left the scenery showing other art than the units hold.
+    this.scenery?.releaseUnshown([this.textures[SHEET_BACKGROUND], this.textures[SHEET_GROUND], this.textures[SHEET_GROUND_DETAIL]]);
   }
 
   /**
@@ -705,8 +755,9 @@ export class Scene {
    * off-screen by where it was placed. A sim's own index wins.
    *
    * What lowDetail is now decides the list's detail (DrawDetail): Performance
-   * Mode leaves out the creator's high-detail decoration and most glow until
-   * the next setLevel, since the list is baked here.
+   * Mode leaves out the creator's high-detail decoration, most glow and the
+   * soft light of the gradient objects until the next setLevel, since the
+   * list is baked here.
    */
   async setLevel(
     level: Level,
@@ -750,7 +801,7 @@ export class Scene {
       },
       idx?.carriedObjects,
       this.ownedCoinSet,
-      { highDetail: !this.lowDetail, glow: !this.lowDetail },
+      { highDetail: !this.lowDetail, glow: !this.lowDetail, softGlow: !this.lowDetail },
     );
     this.player.setAtlas(atlas);
     this.sheetAtlas = atlas;
@@ -779,6 +830,8 @@ export class Scene {
       // kA25 picks the middleground; it shares the scratch unit, so nothing
       // may assume its binding survives a frame and each pass rebinds it.
       const mg = Number(level.header.raw.kA25 ?? 0);
+      // Before the uploads, which is when a background is measured.
+      this.scenery.wantMean = this.lowDetail;
       await this.scenery.setMiddleground(this.sceneryFile, mg, UPLOAD_UNIT);
       const extra = await this.scenery.setLevel(this.sceneryFile, level.header);
       for (let i = 0; i < extra.length; i++) if (extra[i] !== undefined) this.textures[i] = extra[i];
@@ -1747,7 +1800,12 @@ export class Scene {
       const bg = flash ? flashColour(this.colors.get(CHANNEL.BG), false) : this.colors.get(CHANNEL.BG);
       // Performance Mode's plain sky (drawPart) is this colour alone, shaded
       // by the background art's mean so it stays about as bright as the art.
+      // The scenery measures a background as it uploads it while the mode is
+      // on; one uploaded before the mode was turned on is measured when first
+      // asked for here, and the art is drawn until its mean is in (skyArt).
+      if (this.scenery) this.scenery.wantMean = this.lowDetail;
       const mean = this.lowDetail ? this.scenery?.backdropMean : null;
+      this.skyArt = !this.lowDetail || this.scenery?.backdropMeanPending === true;
       this.background = mean ? plainSky(bg, mean) : { r: bg.r / 255, g: bg.g / 255, b: bg.b / 255 };
     }
     gl.clear(this.background.r, this.background.g, this.background.b);
@@ -1766,6 +1824,17 @@ export class Scene {
     // The simulation's clock drives every animation, so a pause holds them and
     // two runs of one macro draw the same frames.
     const seconds = this.sim ? this.sim.tick / TICK_RATE : this.wallClock;
+    // The screen effects, when any is on: the band of layers they reach is
+    // drawn into a texture of its own and back through the shader, between
+    // what lies below it and what lies above. Performance Mode keeps fewer
+    // (lowDetailShader), asked once a frame: the band and its composite both
+    // read the reduced state through this.split. Settled before the gather,
+    // which is told what this frame's band will read of the sprites' alpha.
+    const raw = this.effectsEnabled && this.band?.ready ? this.live?.triggers.visual.shader : undefined;
+    const st = raw && this.lowDetail ? lowDetailShader(raw) : raw;
+    this.split = st && shaderActive(st) ? st : null;
+    this.phase = 0;
+    this.list.skipBlackAdditive = blackAdditiveIdle(this.split);
     // The cull box is padded; the enter effects measure from the real edge,
     // of the view as it would be unturned. [:452589-452592]
     const data = this.list.visible(view, this.live, seconds, this.camera.bounds(0, alpha));
@@ -1804,16 +1873,6 @@ export class Scene {
     this.frameDeaths = this.deaths.build(seconds + this.afterlife) > 0 ? this.deaths : null;
     this.frameMarkers = this.markers.build(this.checkpointMarkers, this.sheetAtlas, this.camera.bounds(0, alpha)) > 0 ? this.markers : null;
     this.placeGradients(alpha);
-
-    // The screen effects, when any is on: the band of layers they reach is
-    // drawn into a texture of its own and back through the shader, between
-    // what lies below it and what lies above. Performance Mode keeps fewer
-    // (lowDetailShader), asked once a frame: the band and its composite both
-    // read the reduced state through this.split.
-    const raw = this.effectsEnabled && this.band?.ready ? this.live?.triggers.visual.shader : undefined;
-    const st = raw && this.lowDetail ? lowDetailShader(raw) : raw;
-    this.split = st && shaderActive(st) ? st : null;
-    this.phase = 0;
 
     // Back to front, in the game's order (SCENE_PART): the background, the
     // middleground, the object layer, the ground. Inside the object layer the
@@ -1858,6 +1917,12 @@ export class Scene {
     this.stats.drawCalls = this.batch.drawCalls;
   }
 
+  /**
+   * Whether this frame draws the background's art: always outside
+   * Performance Mode, and in it only for the few frames a background's mean
+   * is still being measured (SceneryRenderer.backdropMeanPending).
+   */
+  private skyArt = true;
   /** The layer being split this frame, or null to draw straight to the screen. */
   private split: ShaderState | null = null;
   /** 0 below the band, 1 inside it, 2 above it. */
@@ -2016,11 +2081,14 @@ export class Scene {
         // Performance Mode leaves the art out: the clear colour (or an opaque
         // band's) is the sky. Its drift still steps, so turning the mode off
         // puts the art where it would have been.
-        if (!this.lowDetail) this.drawBackdrop();
+        if (this.skyArt) this.drawBackdrop();
         this.drawGradients(GRADIENT_SLOT.BACKGROUND);
         return;
       case SCENE_PART.MIDDLEGROUND:
-        this.drawMiddleground();
+        // Left out with the sky in Performance Mode: far silhouettes between
+        // a sky that is already plain and the level, which nothing is played
+        // against. Its drift steps on as the background's does.
+        if (!this.lowDetail) this.drawMiddleground();
         this.drawGradients(GRADIENT_SLOT.MIDDLEGROUND);
         return;
       case SCENE_PART.STREAK:
@@ -2137,8 +2205,9 @@ export class Scene {
   private openBand(st: ShaderState): void {
     const band = this.band;
     const size = this.gl.dimensions;
-    // A band that holds the background is opaque; any other starts empty.
-    const opaque = st.layerMin <= 1;
+    // A band that holds the background is opaque; any other starts empty
+    // (bandIsPartial, which the gather was told by before this frame's draw).
+    const opaque = !bandIsPartial(st);
     const bg = this.background;
     if (!band || !this.batch || !band.begin(size.width, size.height, opaque ? bg.r : 0, opaque ? bg.g : 0, opaque ? bg.b : 0, opaque ? 1 : 0)) {
       // Nothing to draw into: go on drawing the scene as it is.
@@ -2254,11 +2323,19 @@ export class Scene {
     }
   }
 
-  /** The sky. */
+  /**
+   * The sky. Art with no pixel under full alpha (SceneryImage.opaque), at
+   * the background channel's full opacity, replaces all it is drawn over, so
+   * it goes through the batch's plain program with blending off
+   * (SpriteBatch.drawOpaque): the same pixels for a fraction of the sprite
+   * shader, over the whole screen. Inside a partial band every draw is still
+   * the usual one.
+   */
   private drawBackdrop(): void {
     if (!this.scenery || !this.colors || !this.batch) return;
     const n = this.scenery.buildBackground(this.camera, this.colors, this.backgroundDrift, this.frameAlpha);
-    this.batch.draw(this.scenery.data, n);
+    if (n > 0 && backdropCovers(this.scenery.backgroundOpaque, this.scenery.backgroundTintAlpha, this.batch.bandAlpha)) this.batch.drawOpaque(this.scenery.data, n);
+    else this.batch.draw(this.scenery.data, n);
   }
 
   /**
@@ -2881,6 +2958,51 @@ export async function decodeSheets<S, T>(
   };
   await Promise.all(Array.from({ length: Math.min(limit, count) }, worker));
   return out;
+}
+
+/** How many of a list of `listed` sheets are uploaded: those with a unit of their own, before the scenery's. */
+export function sheetCount(listed: number): number {
+  return Math.min(listed, SHEET_BACKGROUND);
+}
+
+/**
+ * The icon pages releaseLevelArt leaves on the GPU: those on a unit now,
+ * those a menu last asked for and the player's own.
+ */
+export function pagesToKeep(bound: Iterable<number>, menu: Iterable<number>, own: Iterable<number>): Set<number> {
+  return new Set([...bound, ...menu, ...own]);
+}
+
+/**
+ * Whether a frame's band is one the sprites' alpha is read from: a band
+ * that does not hold the background starts empty and is laid over the screen
+ * by its alpha, so every draw into it is followed by the additive sprites'
+ * alpha pass (SpriteBatch.bandAlpha). One that holds the background is
+ * opaque from its first pixel.
+ */
+export function bandIsPartial(split: { layerMin: number }): boolean {
+  return !(split.layerMin <= 1);
+}
+
+/**
+ * Whether an additive sprite tinted black changes nothing this frame
+ * (DrawList.skipBlackAdditive): it adds (0, 0, 0) to the colour and nothing
+ * to the alpha wherever it is drawn, except inside a partial band, whose
+ * alpha pass adds its coverage whatever its colour. `split` is the frame's
+ * screen-effect state, null for none. A band that then fails to open draws
+ * the frame without one, where the sprite would have added nothing either.
+ */
+export function blackAdditiveIdle(split: { layerMin: number } | null): boolean {
+  return !split || !bandIsPartial(split);
+}
+
+/**
+ * Whether the background may be drawn as covering (SpriteBatch.drawOpaque):
+ * its image marked opaque, its tint's alpha byte full, and no partial band
+ * open, whose alpha the usual draw is what keeps.
+ */
+export function backdropCovers(artOpaque: boolean, tintAlpha: number, bandAlpha: boolean): boolean {
+  return artOpaque && tintAlpha === 255 && !bandAlpha;
 }
 
 /**

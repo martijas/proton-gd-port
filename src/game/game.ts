@@ -17,9 +17,11 @@ import { AudioVisualizer } from "../render/levelVisualizer";
 import { awardedOrbs, baseOrbs, orbsFor } from "./orbs";
 import { GlContext } from "../engine/gl/context";
 import { SpriteBatch } from "../engine/gl/spriteBatch";
-import { uploadTexture } from "../engine/gl/texture";
+import { setLooseScale, uploadTexture } from "../engine/gl/texture";
 import { GameLoop, InputState } from "../engine/loop";
+import { FramePacer } from "../engine/gl/framePacer";
 import { FrameBudget } from "../engine/frameBudget";
+import { SlowWatch, softwareRenderer } from "../engine/slowWatch";
 import type { Level } from "../level/types";
 import { progressKey, type OnlineLevel } from "../online/api";
 import { loadHostConfig } from "../online/hostConfig";
@@ -37,7 +39,7 @@ import { Scene } from "../render/scene";
 import { levelFontName } from "../render/text";
 import { attachHostBridge } from "../save/host";
 import { demoLevel, loadDemoLevel } from "./demoLevel";
-import { gvOn, performanceModeOn, shopItemOwned, TEXTURE_RES, type LevelProgress } from "../save/schema";
+import { gvOn, performanceModeOn, pickTextureRes, shopItemOwned, TEXTURE_LOOSE_SCALE, type LevelProgress, type TextureEnv, type TextureRes } from "../save/schema";
 import { SaveStore } from "../save/store";
 import { DeathTrackerRun } from "../deathTracker/run";
 import { achieved, describeAchievement, progressOf } from "../save/unlocks";
@@ -48,6 +50,7 @@ import { drawIcon, type IconArt } from "../ui/icons";
 import { UiInput } from "../ui/input";
 import { UiRenderer } from "../ui/render";
 import { ScreenStack } from "../ui/screen";
+import { ConfirmScreen } from "../ui/screens/alert";
 import { PlayScreen } from "../ui/screens/play";
 import { rect, viewportFor, type UiViewport } from "../ui/viewport";
 import type { Widget } from "../ui/widgets";
@@ -265,6 +268,74 @@ export function showsTwoPlayerGuide(twoPlayer: boolean, platformer: boolean, fro
   return twoPlayer && !platformer && !fromStartPosition;
 }
 
+/** Told about every display refresh once its work is done: when it came, whether it drew, and how long the work took. */
+export type FrameListener = (now: number, drawn: boolean, workMs: number) => void;
+
+/**
+ * The session's memory of lost graphics contexts, in sessionStorage so it
+ * lasts through the reload a loss ends in and no longer than the tab: how
+ * many sets of sheets smaller to load (schema.pickTextureRes's stepDown), and
+ * how many losses there have been.
+ */
+const TEX_STEP_KEY = "gd.texStep";
+const GL_LOST_KEY = "gd.glLost";
+/** When the last loss was (Date.now), which says whether the next belongs with it. */
+const GL_LOST_AT_KEY = "gd.glLostAt";
+/**
+ * Losses further apart than this are not counted together. The session is
+ * the tab's, and inside the catalog that is the catalog's tab, which may stay
+ * open for days: a driver restart one day and a laptop changing its graphics
+ * card another are two first losses, not a device that keeps running out.
+ */
+const GL_LOST_APART_MS = 10 * 60_000;
+/** How long a lost context is waited for before the page says the picture has stopped. */
+const GL_LOST_WAIT_MS = 4000;
+/**
+ * A session that has lost its context more often than this, one loss soon
+ * after another (GL_LOST_APART_MS), stops reloading for it and says so
+ * instead: a device that loses it every time would otherwise reload for ever.
+ */
+const GL_LOST_RELOADS = 3;
+
+/**
+ * The watch that asks the page the game is framed in to keep still
+ * (Game.hostWatch): three 2 s windows in a row under 40 pictures a second, a
+ * window being at least four gaps between pictures, so 6 s on anything that
+ * draws two a second or more.
+ */
+export const HOST_SLOW_WINDOWS = 3;
+export const HOST_SLOW_GAPS = 4;
+
+/** A whole number kept for the session; 0 when absent, unreadable or refused. */
+function sessionCount(key: string): number {
+  try {
+    const n = Number(window.sessionStorage.getItem(key));
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setSessionCount(key: string, n: number): void {
+  try {
+    window.sessionStorage.setItem(key, String(n));
+  } catch {
+    // A browser that refuses storage forgets the count, and nothing else.
+  }
+}
+
+/**
+ * The screens the offer of Performance Mode may come up over: the menus a
+ * player lands on between runs or stops a run with, where nothing is being
+ * played and nothing is being typed. Not the end screen: a level just beaten
+ * is not the moment, and the page it leads back to is here.
+ * [the port's own]
+ */
+const OFFER_OVER: ReadonlySet<string> = new Set(["menu", "levels", "onlineLevel", "pause"]);
+
+/** The offer's panel width, the game's wide alert. [gdp FLAlertLayer::create(…, 380)] */
+const OFFER_WIDTH = 380;
+
 export class Game {
   readonly gl: GlContext;
   readonly batch: SpriteBatch;
@@ -281,6 +352,44 @@ export class Game {
   readonly budget = new FrameBudget();
   /** Whether Performance Mode was on at the last frame, to notice a change. */
   private performanceWas = false;
+  /** What the page this one is framed in was last told about the mode; null: nothing yet. */
+  private hostToldPerformance: boolean | null = null;
+  /**
+   * Whether levels are running slowly with the mode off, which is when the
+   * game offers the mode (`offerPerformance`). Fed only until the offer has
+   * been made.
+   */
+  private readonly slowWatch = new SlowWatch();
+  /**
+   * Whether the game is drawing slowly, at a menu or in a level, whatever the
+   * mode: fed while the game is framed in another page, which is then asked
+   * to keep still round the game as it is for Performance Mode (`tellHost`).
+   * Inside the catalog's window the desktop's own moving background and the
+   * blur of the windows behind are drawn by the same graphics chip for every
+   * frame the game draws; on a small one they took the game from 14 pictures
+   * a second to 2, and a press's picture from a tenth of a second late to
+   * three quarters. Once asked, it stays asked until the page is loaded
+   * again: a desktop that started moving again whenever the game caught up
+   * would slow it straight back down.
+   */
+  private readonly hostWatch = new SlowWatch(HOST_SLOW_WINDOWS, HOST_SLOW_GAPS);
+  private hostQuiet = false;
+  private readonly frameListeners: FrameListener[] = [];
+  /**
+   * The sheets the game loaded, chosen once as it booted
+   * (schema.pickTextureRes); null until then.
+   */
+  textureRes: TextureRes | null = null;
+  /** What that choice was made from, kept so a later look asks the same question of the same device. */
+  private textureEnv: TextureEnv | null = null;
+  /** The graphics context has been taken away; nothing draws until the reload that follows its return. */
+  private graphicsLost = false;
+  private graphicsLostTimer = 0;
+  /**
+   * Set by the boot code: called when the graphics context is gone and is
+   * not coming back by itself, for the page to say so.
+   */
+  onGraphicsLost: (() => void) | null = null;
 
   /**
    * These arrive during `boot`, and the loop is deliberately running before it
@@ -401,6 +510,165 @@ export class Game {
       () => this.tick(),
       (alpha, dt, draw) => this.render(alpha, dt, draw),
     );
+    // Drawing is paced on the graphics card: a frame is held back, its ticks
+    // still run, while the card has not finished the ones before it.
+    this.loop.pacer = new FramePacer(this.gl.gl);
+    this.loop.onFrame = (now, drawn, workMs) => this.frameDone(now, drawn, workMs);
+    this.gl.onLost = () => this.contextLost();
+    this.gl.onRestored = () => this.contextRestored();
+    this.tellHost(performanceModeOn(this.save.get().settings) || this.hostQuiet);
+  }
+
+  /**
+   * Has `listener` told about every display refresh from now on; the
+   * returned function stops it. The loop has one such callback (GameLoop
+   * .onFrame) and this shares it out: the slow watch is one taker, the hidden
+   * readout (debug/perfReadout.ts) another.
+   */
+  onFrame(listener: FrameListener): () => void {
+    this.frameListeners.push(listener);
+    return () => {
+      const i = this.frameListeners.indexOf(listener);
+      if (i >= 0) this.frameListeners.splice(i, 1);
+    };
+  }
+
+  /** Whether a level is being played right now: loaded, on screen, and no menu over it. */
+  get playing(): boolean {
+    return !!this.sim && !this.loading && this.stack.top?.name === "play";
+  }
+
+  private frameDone(now: number, drawn: boolean, workMs: number): void {
+    const settings = this.save.get().settings;
+    // Only a save that has not been asked yet is watched, and only with the
+    // mode off: with it on there is nothing left to offer.
+    if (!settings.performanceAsked && !performanceModeOn(settings)) this.slowWatch.frame(now, drawn, this.playing);
+    this.watchForHost(now, drawn);
+    for (const listener of this.frameListeners) listener(now, drawn, workMs);
+  }
+
+  /** Whether the game is inside another page's frame. */
+  private framed(): boolean {
+    try {
+      return !!window.parent && window.parent !== window;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Feeds `hostWatch` and, the first time it finds the game slow, asks the
+   * page round it to keep still. Every frame counts but a level's loading,
+   * which is slow on any machine; a hidden page draws no frames at all.
+   */
+  private watchForHost(now: number, drawn: boolean): void {
+    const watch = this.hostWatch;
+    if (!watch || this.hostQuiet || !this.framed()) return;
+    watch.frame(now, drawn, !this.loading);
+    if (!watch.slow) return;
+    this.hostQuiet = true;
+    this.tellHost(true);
+  }
+
+  /**
+   * Tells the page this one is framed in (the catalog's window) whether to
+   * quieten its own drawing round the game: with Performance Mode on, or
+   * once the game has found itself drawing slowly (`hostWatch`). Once as the
+   * save is read and again at every change. Nothing is sent unframed, and a
+   * parent that is not listening ignores it.
+   */
+  private tellHost(on: boolean): void {
+    if (this.hostToldPerformance === on) return;
+    this.hostToldPerformance = on;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "proton-game-performance", on }, window.location.origin);
+      }
+    } catch {
+      // A parent that cannot be reached is no reason to stop the game.
+    }
+  }
+
+  /** What the sheets are chosen from: the picture's size, the card's limit, and the session's step down. */
+  private readTextureEnv(): TextureEnv {
+    // The larger of the canvas and the screen: a window that starts small
+    // may be made as large as the screen later, and the sheets are not chosen
+    // again. In device pixels, the ratio capped where the canvas caps it
+    // (GlContext.resize).
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const size = this.gl.dimensions;
+    const scr = typeof screen === "undefined" ? null : screen;
+    return {
+      pxWidth: Math.max(size.cssWidth, scr?.width ?? 0) * dpr,
+      pxHeight: Math.max(size.cssHeight, scr?.height ?? 0) * dpr,
+      maxTextureSize: this.gl.maxTextureSize,
+      stepDown: sessionCount(TEX_STEP_KEY),
+    };
+  }
+
+  /**
+   * Whether the sheets loaded are no longer the ones the settings ask for:
+   * Performance Mode or the texture quality has changed since the game
+   * booted. Only a reload changes them.
+   */
+  textureResStale(): boolean {
+    if (!this.textureRes || !this.textureEnv) return false;
+    return pickTextureRes(this.save.get().settings, this.textureEnv) !== this.textureRes;
+  }
+
+  /** Whether the page may reload without costing the player anything: no level is open or opening. */
+  canReload(): boolean {
+    return !this.sim && !this.run && !this.loading;
+  }
+
+  /**
+   * Reloads the page when the sheets loaded are stale and nothing would be
+   * lost by it (`canReload`). Returns whether it did.
+   */
+  reloadForTextures(): boolean {
+    if (!this.canReload() || !this.textureResStale()) return false;
+    this.save.flush();
+    window.location.reload();
+    return true;
+  }
+
+  /**
+   * The graphics context was taken away (the driver reset, or the device ran
+   * short of graphics memory). Every texture and program went with it, so the
+   * game cannot draw again without loading everything anew: it stops where it
+   * is, saves, and reloads when the context returns (`contextRestored`).
+   * Left running, the level played on unseen behind one flat colour, sound
+   * and all.
+   */
+  private contextLost(): void {
+    if (this.graphicsLost) return;
+    this.graphicsLost = true;
+    this.loop.stop();
+    this.loop.pacer?.reset();
+    this.audio?.engine.pauseGame();
+    this.save.flush();
+    const now = Date.now();
+    const last = sessionCount(GL_LOST_AT_KEY);
+    const losses = (last > 0 && now - last < GL_LOST_APART_MS ? sessionCount(GL_LOST_KEY) : 0) + 1;
+    setSessionCount(GL_LOST_KEY, losses);
+    setSessionCount(GL_LOST_AT_KEY, now);
+    // The reload loads smaller sheets where memory is the likely cause: a
+    // device known to have 4 GB or less, or one already in Performance Mode.
+    // A second loss soon after the first is taken as that whatever the device.
+    const memory = (navigator as { deviceMemory?: number }).deviceMemory;
+    const short = (typeof memory === "number" && memory <= 4) || performanceModeOn(this.save.get().settings);
+    if (losses >= 2 || short) setSessionCount(TEX_STEP_KEY, Math.min(2, sessionCount(TEX_STEP_KEY) + 1));
+    if (losses > GL_LOST_RELOADS) this.onGraphicsLost?.();
+    else this.graphicsLostTimer = window.setTimeout(() => this.onGraphicsLost?.(), GL_LOST_WAIT_MS);
+  }
+
+  private contextRestored(): void {
+    if (!this.graphicsLost) return;
+    window.clearTimeout(this.graphicsLostTimer);
+    // Past the limit the page has already said the picture stopped; the
+    // player's own reload is the next try.
+    if (sessionCount(GL_LOST_KEY) > GL_LOST_RELOADS) return;
+    window.location.reload();
   }
 
   /** Loads everything the menus need. The level art is already part of it. */
@@ -412,7 +680,14 @@ export class Game {
     // couple of megabytes ahead of the forty the sheets cost.
     onProgress?.("Loading the interface");
     const host = loadHostConfig();
-    this.atlas = await AtlasSet.load(TEXTURE_RES[this.save.get().settings.textureQuality]);
+    // Which sheets, chosen once: every one is uploaded during boot. The art
+    // that exists at one size only is decoded to match, so the interface,
+    // the fonts and the backgrounds are as sharp as the sheets and no sharper.
+    this.textureEnv = this.readTextureEnv();
+    const res = pickTextureRes(this.save.get().settings, this.textureEnv);
+    this.textureRes = res;
+    setLooseScale(TEXTURE_LOOSE_SCALE[res]);
+    this.atlas = await AtlasSet.load(res);
     const art = await UiArt.load(this.atlas);
     this.ui = new UiRenderer(this.gl, art);
     await this.ui.load(["bigFont", "goldFont", "chatFont"]);
@@ -484,7 +759,10 @@ export class Game {
         this.loop.stop();
         this.save.flush();
       },
-      onVisible: () => this.loop.start(),
+      onVisible: () => {
+        // Not over a lost graphics context: that waits for its reload.
+        if (!this.graphicsLost) this.loop.start();
+      },
       onLeave: () => this.save.flush(),
     });
     window.addEventListener("keydown", (e) => this.key(e, true));
@@ -570,6 +848,13 @@ export class Game {
     // done in between. Only a platformer still attached (its ship is the
     // jetpack, until setLevel detaches it) waits for its usual turn below.
     // An early failure is the await's to report, as before.
+    //
+    // First the icon pages nothing shows any more are let go: the main menu's
+    // runner brings in a page for every icon it has worn (16 MB apiece, some
+    // 160 MB after a minute at the menu), and they would otherwise stay
+    // through the whole level. Before the level's own are asked for, so none
+    // of those is among them; what is on a unit now is kept.
+    this.scene.releaseLevelArt?.();
     const pages = this.scene.player.platformer ? null : this.scene.preloadPlayerPages(modesOf(level, this.objects.table));
     pages?.catch(() => {});
     this.run = { ...start, lastPercent: 0, attemptStartedAt: performance.now(), jumps: 0, taps: 0, attemptLabel: { x: 0, y: 0 }, attempt: 0, cheated: false, musicInPractice: musicInPractice(this.save.get()) };
@@ -1285,6 +1570,9 @@ export class Game {
     // Leaving drops the jumps no death or finish has added yet.
     this.jumpsPending = 0;
     this.scene.useSim(null);
+    // The art the level brought in (its modes' icon pages, its background
+    // and ground) is freed now that nothing draws it.
+    this.scene.releaseLevelArt?.();
     this.save.flush();
   }
 
@@ -1298,7 +1586,7 @@ export class Game {
    * shake on death, and a permanent one with the pause menu open, because that
    * state never ends.
    */
-  private get stepping(): boolean {
+  get stepping(): boolean {
     return this.canStep && !this.mods.frozen && !this.resume.holding;
   }
 
@@ -1559,7 +1847,83 @@ export class Game {
       widgets.push(...this.noticeWidgets(), ...this.achievementWidgets());
       this.ui?.draw(this.batch, this.view, widgets, (this.drawIconWidget ??= this.makeIconDrawer()), this.uiInput.heldId);
     }
+    this.offerPerformance();
+    this.backAtMenu();
     this.mods.frame();
+  }
+
+  /** The top screen's name at the last frame, to notice the main menu coming back. */
+  private topWas: string | null = null;
+
+  /**
+   * The main menu is back on top with no level open: the one place where
+   * starting the game over costs the player nothing, not even their place.
+   *
+   * So art that went stale where no reload was possible is put right here:
+   * Performance Mode taken from the offer over a pause menu keeps the level
+   * and its full-size art, and loads the smaller art on the way back through
+   * this menu rather than at the next visit to the page.
+   *
+   * Otherwise the icon pages the menus brought in are let go: the icon kit
+   * and the achievements list load a page for every part of them that is
+   * looked at, 16 MB apiece, and nothing else ever frees one. This runs after
+   * the frame's screens have updated, so the main menu has already asked for
+   * its own runner's pages, which are among those kept
+   * (Scene.releaseLevelArt).
+   */
+  private backAtMenu(): void {
+    const top = this.stack.top?.name ?? null;
+    // Not from the loading screen: nothing has been brought in yet.
+    const back = top === "menu" && this.topWas !== null && this.topWas !== "menu" && this.topWas !== "loading";
+    this.topWas = top;
+    if (!back || this.sim || this.loading) return;
+    if (this.reloadForTextures()) return;
+    this.scene.releaseLevelArt?.();
+  }
+
+  /**
+   * Offers Performance Mode, once for a save: when levels have been running
+   * slowly with it off (`slowWatch`), or at the main menu when the browser
+   * draws without the graphics card, which is slow before any level shows it.
+   * Only over a menu, never over a level being played, and never again
+   * whatever the answer: the save is marked before the question is shown, so
+   * No, Escape and a closed page all count.
+   */
+  private offerPerformance(): void {
+    // A test's stand-in game, made without the constructor, has no watch.
+    if (!this.slowWatch || !this.ui) return;
+    const settings = this.save.get().settings;
+    if (settings.performanceAsked || performanceModeOn(settings)) return;
+    const top = this.stack.top?.name;
+    if (!top || !OFFER_OVER.has(top) || this.loading || this.graphicsLost) return;
+    // A level that is open must be standing still under its menu.
+    if (this.sim && !this.stack.freezesLevel) return;
+    if (!this.slowWatch.slow && !(top === "menu" && softwareRenderer(this.gl.rendererName))) return;
+    this.save.set((s) => {
+      s.settings.performanceAsked = true;
+    });
+    this.save.flush();
+    this.slowWatch.reset();
+    this.stack.push(
+      new ConfirmScreen(this, {
+        title: "Performance Mode",
+        text: "The game is running slowly on this device. Turn on <cy>Performance Mode</c>? The visuals get simpler and levels play exactly the same. You can change this in Settings, under Help.",
+        cancel: "No",
+        ok: "Turn On",
+        width: OFFER_WIDTH,
+        onOk: () => {
+          this.save.set((s) => {
+            s.settings.performanceMode = true;
+          });
+          this.save.flush();
+          // The mode's smaller art needs the game loaded again, which is
+          // free at a menu and never done over an open level: there the
+          // mode's other savings start at once and the art waits for the
+          // main menu (backAtMenu).
+          this.reloadForTextures();
+        },
+      }),
+    );
   }
 
   /**
@@ -1578,7 +1942,12 @@ export class Game {
     if (perf !== this.performanceWas) {
       this.performanceWas = perf;
       this.budget.reset();
+      this.slowWatch?.reset();
+      this.tellHost(perf || this.hostQuiet === true);
     }
+    // The budget measures a level being played, nothing else: a menu's or a
+    // loading level's frames say nothing about what the level costs.
+    this.budget.playing = this.playing;
     // The pause menu is a safe point: nothing is moving under the player, so
     // a sharper picture or more frames can be tried again (an attempt's start
     // is the other, in restart). Not the menus outside a level: they are so

@@ -88,6 +88,7 @@ function mergeSettings(raw: unknown, base: Settings): Settings {
     particles: bool(raw.particles, base.particles),
     shaders: bool(raw.shaders, base.shaders),
     performanceMode: bool(raw.performanceMode, base.performanceMode),
+    performanceAsked: bool(raw.performanceAsked, base.performanceAsked),
     menuMusic: bool(raw.menuMusic, base.menuMusic),
     orbGuide: bool(raw.orbGuide, base.orbGuide),
     disablePortalGuide: bool(raw.disablePortalGuide, base.disablePortalGuide),
@@ -264,6 +265,13 @@ export function migrate(raw: unknown): SaveV1 {
     settings.particles = true;
     settings.shaders = true;
   }
+  // Version 4: a new save's texture quality became Auto, which loads the
+  // same sheets as High until Performance Mode is on and smaller ones with
+  // it. Every save before this had High as its default, and one left at the
+  // default cannot be told from one set to High on purpose, so High moves to
+  // Auto once: the picture is the same with the mode off, and High can be
+  // chosen again and is then kept.
+  if (version < 4 && settings.textureQuality === "high") settings.textureQuality = "auto";
   const player = isObject(raw.player) ? raw.player : {};
   const icons = isObject(player.icons) ? player.icons : {};
   const levels: Record<string, LevelProgress> = {};
@@ -296,7 +304,7 @@ export function migrate(raw: unknown): SaveV1 {
   }
   const totals = isObject(raw.totals) ? raw.totals : {};
   return {
-    version: 3,
+    version: 4,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : base.createdAt,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : base.updatedAt,
     levels,

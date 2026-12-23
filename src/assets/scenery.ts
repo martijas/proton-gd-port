@@ -6,7 +6,7 @@
 // over the first.
 
 import type { SceneryFile, SceneryImage } from "./miscTypes";
-import { decodeBitmap } from "../engine/gl/texture";
+import { decodeLoose } from "../engine/gl/texture";
 import { assetUrl, fetchAsset } from "./paths";
 
 /**
@@ -79,10 +79,13 @@ export class Scenery {
   }
 
   /**
-   * The same image decoded for an upload (decodeBitmap): not cached, so the
-   * caller uploads it and then releases it (releaseSource).
+   * The same image decoded for an upload (decodeLoose): not cached, so the
+   * caller uploads it and then releases it (releaseSource). Scenery ships at
+   * one size, so this comes at the scale of the texture tier in use and may
+   * be smaller than the entry's `w` and `h`, which still give the size a tile
+   * is drawn at.
    */
   bitmap(entry: SceneryImage): Promise<TexImageSource> {
-    return decodeBitmap(entry.image);
+    return decodeLoose(entry.image, this.file.pxPerUnit);
   }
 }

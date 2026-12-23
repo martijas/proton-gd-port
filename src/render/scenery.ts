@@ -7,7 +7,7 @@
 // distance. The ground travels with the level.
 
 import { BLEND, INSTANCE_BYTES, INSTANCE_FLOATS, SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL } from "../engine/gl/spriteBatch";
-import { uploadTexture } from "../engine/gl/texture";
+import { releaseSource, uploadTexture } from "../engine/gl/texture";
 import { middlegroundArtId, type Scenery } from "../assets/scenery";
 import type { SceneryImage } from "../assets/miscTypes";
 import type { LevelHeader } from "../level/types";
@@ -497,6 +497,8 @@ function solid(tint: ResolvedChannel, out: ResolvedChannel): ResolvedChannel {
 interface Tile {
   texture: WebGLTexture;
   unit: number;
+  /** Every texel of the image is fully opaque (SceneryImage.opaque). */
+  opaque: boolean;
   /** Tile size in GD units. */
   width: number;
   height: number;
@@ -633,31 +635,74 @@ export class SceneryRenderer {
   /**
    * Every scenery image on the GPU, by its path, each uploaded once with
    * REPEAT however often a level or a trigger asks for it: a texture is the
-   * same texels whichever call made it. A load still on its way is shared.
-   * The first upload takes Scenery.image, the decoded image Scenery keeps, so
-   * a swap lands no later than it did before there was a cache.
+   * same texels whichever call made it. A load still on its way is shared,
+   * and `texture` is null until it lands. An upload takes Scenery.bitmap,
+   * decoded off the main thread for this upload alone and let go after it.
    */
-  private readonly uploaded = new Map<string, Promise<WebGLTexture>>();
+  private readonly uploaded = new Map<string, { pending: Promise<WebGLTexture>; texture: WebGLTexture | null }>();
 
   /** Forgets the uploaded images, for a context that was lost and is to be filled again. */
   forgetTextures(): void {
     this.uploaded.clear();
   }
 
-  private texture(scenery: Scenery, entry: SceneryImage): Promise<WebGLTexture> {
-    let pending = this.uploaded.get(entry.image);
-    if (!pending) {
-      pending = scenery.image(entry).then(
-        (image) => uploadTexture(this.gl, image, { wrap: this.gl.REPEAT }),
-        (e: unknown) => {
-          // One that would not load is asked for afresh next time.
-          this.uploaded.delete(entry.image);
-          throw e;
-        },
-      );
-      this.uploaded.set(entry.image, pending);
+  /**
+   * Takes every scenery image off the GPU but the art now shown — the
+   * background, the ground's two and the middleground's two — and whatever
+   * `keep` names, for when a level is left: a level's own art and every
+   * image its triggers swapped in would otherwise stay for good, 16 MB a
+   * background. One taken off is decoded again if asked for.
+   *
+   * Nothing goes while art is on its way in (setting): what is shown is not
+   * settled until it lands, and the next release takes what this one left.
+   * Returns how many went.
+   */
+  releaseUnshown(keep: Iterable<WebGLTexture | null | undefined> = []): number {
+    if (this.settingNow > 0) return 0;
+    const shown = new Set<WebGLTexture | null | undefined>(keep);
+    shown.add(this.background?.texture);
+    shown.add(this.ground?.texture);
+    shown.add(this.groundDetail?.texture);
+    shown.add(this.middleground?.base);
+    shown.add(this.middleground?.detail);
+    let freed = 0;
+    for (const [path, entry] of this.uploaded) {
+      if (!entry.texture || shown.has(entry.texture)) continue;
+      this.gl.deleteTexture(entry.texture);
+      this.uploaded.delete(path);
+      freed++;
     }
-    return pending;
+    return freed;
+  }
+
+  /**
+   * `mean` is for a background: while the plain sky is wanted (wantMean) its
+   * mean colour (backdropMean) is taken from the decoded image while it is in
+   * hand, once per image.
+   */
+  private texture(scenery: Scenery, entry: SceneryImage, mean = false): Promise<WebGLTexture> {
+    const held = this.uploaded.get(entry.image);
+    if (held) return held.pending;
+    const record: { pending: Promise<WebGLTexture>; texture: WebGLTexture | null } = {
+      texture: null,
+      pending: scenery
+        .bitmap(entry)
+        .then((image) => {
+          try {
+            if (mean && this.wantMean && !this.means.has(entry.image)) this.means.set(entry.image, imageMean(image as CanvasImageSource));
+            return (record.texture = uploadTexture(this.gl, image, { wrap: this.gl.REPEAT }));
+          } finally {
+            releaseSource(image);
+          }
+        })
+        .catch((e: unknown) => {
+          // One that would not load is asked for afresh next time.
+          if (this.uploaded.get(entry.image) === record) this.uploaded.delete(entry.image);
+          throw e;
+        }),
+    };
+    this.uploaded.set(entry.image, record);
+    return record.pending;
   }
 
   /** Uploads the three images this level needs. Cheap: they are one PNG each. */
@@ -672,53 +717,125 @@ export class SceneryRenderer {
   }
 
   /** Swap the background mid-level (Change Background, 3029). */
-  async setBackground(scenery: Scenery, index: number): Promise<WebGLTexture | null> {
-    const entry = scenery.background(index);
-    const tile = await this.makeTile(scenery, entry, SHEET_BACKGROUND);
-    // Already loaded by makeTile (Scenery.image is cached): no second fetch.
-    const image = tile && entry ? await scenery.image(entry) : null;
-    this.background = tile;
-    this.backdrop = image && entry ? { path: entry.image, image } : null;
-    this.backgroundMirrors = !backgroundRepeats(index);
-    return this.background?.texture ?? null;
+  setBackground(scenery: Scenery, index: number): Promise<WebGLTexture | null> {
+    return this.setting(async () => {
+      const entry = scenery.background(index);
+      const tile = await this.makeTile(scenery, entry, SHEET_BACKGROUND, true);
+      this.background = tile;
+      this.backdrop = tile && entry ? { scenery, entry } : null;
+      this.backgroundMirrors = !backgroundRepeats(index);
+      return this.background?.texture ?? null;
+    });
   }
 
-  /** The background art now shown, kept so its mean is worked out only when asked for. */
-  private backdrop: { path: string; image: HTMLImageElement } | null = null;
-  /** Each background image's mean, worked out once by its path. */
+  /** How many of setBackground, setGround and setMiddleground are still loading. */
+  private settingNow = 0;
+
+  /**
+   * Runs one of the three, counted while it loads. Between two images of
+   * one call the first is uploaded and not yet shown, since the call shows
+   * its art when it has all of it: releaseUnshown takes nothing off while
+   * any call is at that point, or it would take that image.
+   */
+  private async setting<T>(work: () => Promise<T>): Promise<T> {
+    this.settingNow++;
+    try {
+      return await work();
+    } finally {
+      this.settingNow--;
+    }
+  }
+
+  /** The background art now shown and where it came from, for its mean. */
+  private backdrop: { scenery: Scenery; entry: SceneryImage } | null = null;
+  /**
+   * Each background image's mean by its path, kept after the image is let go
+   * and after its texture is (releaseUnshown). The decoded image is not
+   * held, so a mean is taken as the image is uploaded (texture) or, failing
+   * that, from a decode of its own (measure). Null is one that could not be
+   * measured.
+   */
   private readonly means = new Map<string, BackdropMean | null>();
+  /** The backgrounds being decoded again for their mean alone (measure). */
+  private readonly measuring = new Set<string>();
+  /**
+   * Set by the scene while Performance Mode is on: a background is measured
+   * as it is uploaded (texture). That is 11 ms of the upload's own frame on
+   * a CPU six times slower than a desktop's, which the default look does not
+   * pay for a colour it never uses.
+   */
+  wantMean = false;
 
   /**
    * The background art's mean colour, 0..1 per channel, which Performance
    * Mode's plain sky shades the background channel by (Scene plainSky); null
-   * with no art or where it could not be measured. Worked out the first time
-   * it is asked for, so with the mode off nothing is measured.
+   * with no art, where it could not be measured, and while it is still being
+   * measured (backdropMeanPending).
+   *
+   * A background uploaded with the mode off has no mean yet: the mode was
+   * turned on in the middle of a level. Asking starts one decode for it, off
+   * the main thread, and the answer is there a few frames later.
    */
   get backdropMean(): BackdropMean | null {
     const b = this.backdrop;
     if (!b) return null;
-    let mean = this.means.get(b.path);
-    if (mean === undefined) {
-      mean = imageMean(b.image);
-      this.means.set(b.path, mean);
-    }
-    return mean;
+    const mean = this.means.get(b.entry.image);
+    if (mean === undefined) this.measure(b.scenery, b.entry);
+    return mean ?? null;
+  }
+
+  /**
+   * Whether the mean of the background shown is on its way: the scene goes
+   * on drawing the art for those frames instead of a sky of the wrong shade.
+   */
+  get backdropMeanPending(): boolean {
+    return this.backdrop !== null && !this.means.has(this.backdrop.entry.image);
+  }
+
+  /** Decodes a background for its mean alone, once; one that will not load has none. */
+  private measure(scenery: Scenery, entry: SceneryImage): void {
+    if (this.measuring.has(entry.image)) return;
+    this.measuring.add(entry.image);
+    scenery
+      .bitmap(entry)
+      .then(
+        (image) => {
+          try {
+            if (!this.means.has(entry.image)) this.means.set(entry.image, imageMean(image as CanvasImageSource));
+          } finally {
+            releaseSource(image);
+          }
+        },
+        () => void this.means.set(entry.image, null),
+      )
+      .finally(() => this.measuring.delete(entry.image));
+  }
+
+  /**
+   * Whether the background now shown covers all it is drawn over: every
+   * texel of its image fully opaque (SceneryImage.opaque).
+   */
+  get backgroundOpaque(): boolean {
+    return this.background?.opaque === true;
   }
 
   /** Swap the ground mid-level (Change Ground, 3030). */
-  async setGround(scenery: Scenery, index: number): Promise<{ base: WebGLTexture | null; detail: WebGLTexture | null }> {
-    const gnd = scenery.ground(index);
-    this.ground = await this.makeTile(scenery, gnd?.base, SHEET_GROUND);
-    this.groundDetail = await this.makeTile(scenery, gnd?.detail, SHEET_GROUND_DETAIL);
-    return { base: this.ground?.texture ?? null, detail: this.groundDetail?.texture ?? null };
+  setGround(scenery: Scenery, index: number): Promise<{ base: WebGLTexture | null; detail: WebGLTexture | null }> {
+    return this.setting(async () => {
+      const gnd = scenery.ground(index);
+      this.ground = await this.makeTile(scenery, gnd?.base, SHEET_GROUND);
+      this.groundDetail = await this.makeTile(scenery, gnd?.detail, SHEET_GROUND_DETAIL);
+      return { base: this.ground?.texture ?? null, detail: this.groundDetail?.texture ?? null };
+    });
   }
 
-  private async makeTile(scenery: Scenery, entry: SceneryImage | undefined, unit: number): Promise<Tile | null> {
+  private async makeTile(scenery: Scenery, entry: SceneryImage | undefined, unit: number, mean = false): Promise<Tile | null> {
     if (!entry) return null;
-    const texture = await this.texture(scenery, entry);
+    const texture = await this.texture(scenery, entry, mean);
     return {
       texture,
       unit,
+      opaque: entry.opaque === true,
       width: entry.w / scenery.pxPerUnit,
       height: entry.h / scenery.pxPerUnit,
     };
@@ -731,26 +848,28 @@ export class SceneryRenderer {
    *  are fg_%02d_001.png and fg_%02d_2_001.png; the index reaches it from
    *  LevelSettingsObject+304, which kA17's neighbour kA25 writes :196207]
    */
-  async setMiddleground(scenery: Scenery, index: number, unit: number): Promise<void> {
+  setMiddleground(scenery: Scenery, index: number, unit: number): Promise<void> {
     this.middleground = null;
-    if (!(index >= 1)) return;
+    if (!(index >= 1)) return Promise.resolve();
     // Any index past the third is the third, for its art and its height.
     // [gdp GJBaseGameLayer::createMiddleground :418223-418236]
     index = middlegroundArtId(index);
     const entry = scenery.foreground(index);
-    if (!entry) return;
+    if (!entry) return Promise.resolve();
     const ppu = scenery.pxPerUnit;
-    const base = await this.texture(scenery, entry.base);
-    const detail = entry.detail ? await this.texture(scenery, entry.detail) : null;
-    this.middleground = {
-      base,
-      detail,
-      unit,
-      baseY: middlegroundBaseY(index),
-      width: entry.base.w / ppu,
-      height: entry.base.h / ppu,
-      detailHeight: (entry.detail?.h ?? entry.base.h) / ppu,
-    };
+    return this.setting(async () => {
+      const base = await this.texture(scenery, entry.base);
+      const detail = entry.detail ? await this.texture(scenery, entry.detail) : null;
+      this.middleground = {
+        base,
+        detail,
+        unit,
+        baseY: middlegroundBaseY(index),
+        width: entry.base.w / ppu,
+        height: entry.base.h / ppu,
+        detailHeight: (entry.detail?.h ?? entry.base.h) / ppu,
+      };
+    });
   }
 
   /** The middleground's textures, in the order they are drawn. */
@@ -959,6 +1078,9 @@ export class SceneryRenderer {
     this.bytes = new Uint8Array(this.scratch.buffer);
   }
 
+  /** The alpha byte every tile of the background last built is tinted with (buildBackground). */
+  backgroundTintAlpha = 0;
+
   /** The background's tile width on the screen for this window, which its drift wraps by; 0 with none. */
   backgroundWidth(camera: Camera): number {
     const tile = this.background;
@@ -995,6 +1117,7 @@ export class SceneryRenderer {
     const above = Math.max(0, Math.ceil((view.y1 - place.y - place.height) / place.height));
     // [gdp GJBaseGameLayer::visitWithColorFlash :433481-433513]
     const tint = this.flash ? flashColour(colors.get(CHANNEL.BG), false) : colors.get(CHANNEL.BG);
+    this.backgroundTintAlpha = opacityByte(tint.a);
     this.ensure((last - first + 2) * (below + above + 1));
     let at = 0;
     for (let row = -below; row <= above; row++) {

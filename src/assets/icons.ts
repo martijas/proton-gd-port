@@ -8,7 +8,7 @@
 
 import type { Atlas, AtlasFrame } from "./atlasTypes";
 import type { IconDef, IconFile, IconKind, IconLayer } from "./iconTypes";
-import { decodeBitmap } from "../engine/gl/texture";
+import { decodeLoose } from "../engine/gl/texture";
 import { assetUrl, fetchAsset } from "./paths";
 
 /** A frame located on one icon page, shaped so frameQuad can take it. */
@@ -96,12 +96,15 @@ export class IconSet {
   }
 
   /**
-   * The same page decoded for an upload (decodeBitmap): not cached, so the
-   * caller uploads it and then releases it (releaseSource).
+   * The same page decoded for an upload (decodeLoose): not cached, so the
+   * caller uploads it and then releases it (releaseSource). The pages ship at
+   * one size, so this one comes at the scale of the texture tier in use and
+   * may be smaller than the page's `w` and `h`; frames are placed by those,
+   * as fractions of the page, so they land the same.
    */
   bitmap(page: number): Promise<TexImageSource> {
     const entry = this.file.pages[page];
     if (!entry) return Promise.reject(new Error(`No icon page ${page}`));
-    return decodeBitmap(entry.image);
+    return decodeLoose(entry.image, this.file.pxPerUnit);
   }
 }

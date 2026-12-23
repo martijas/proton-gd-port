@@ -12,7 +12,7 @@
 import type { IconSet } from "../assets/icons";
 import type { GlContext } from "../engine/gl/context";
 import { SHEET_BACKGROUND, SHEET_GROUND, SHEET_GROUND_DETAIL, SHEET_UI, type SpriteBatch } from "../engine/gl/spriteBatch";
-import { decodeBitmap, releaseSource, uploadTexture, type UploadOptions } from "../engine/gl/texture";
+import { decodeLoose, releaseSource, uploadTexture, type UploadOptions } from "../engine/gl/texture";
 import { assignFontUnits, FRAMES, insetsFor, PRESS_SCALE, type FontName, type UiArt } from "./art";
 import { UiBatch, WHITE, type Tint, type UiQuad } from "./draw";
 import { facePxPerUnit, layout, measure, type TextOptions } from "./text";
@@ -29,9 +29,16 @@ const BAR_FILL_HEIGHT = 0.86;
  * Starts decoding `path` now, for an upload later. The rejection is held for
  * whoever awaits it, so a picture that fails while an earlier one is still
  * coming does not go unhandled.
+ *
+ * Everything the interface loads (its page, the fonts, the menu's backdrop)
+ * ships at one size, so it is decoded at the scale of the texture tier in use
+ * (decodeLoose). Nothing below reads a picture's own size: frames, glyphs and
+ * tiles are all placed by the sizes in ui.json and fonts.json, as fractions
+ * of the page. `pxPerUnit` is for a picture drawn at less than the page's 4
+ * (the backdrop, a level's own face), which comes down that much less.
  */
-function decode(path: string): Promise<TexImageSource> {
-  const decoding = decodeBitmap(path);
+function decode(path: string, pxPerUnit?: number): Promise<TexImageSource> {
+  const decoding = decodeLoose(path, pxPerUnit);
   decoding.catch(() => undefined);
   return decoding;
 }
@@ -112,8 +119,8 @@ export class UiRenderer {
       return { name, picture: image ? decode(image) : null };
     });
     const menu = this.art.menu;
-    const sky = menu && decode(menu.background.image);
-    const ground = menu && decode(menu.ground.image);
+    const sky = menu && decode(menu.background.image, menu.background.pxPerUnit);
+    const ground = menu && decode(menu.ground.image, menu.ground.pxPerUnit);
 
     this.pageTexture = upload(gl, await page);
     this.fontUnits = fontUnits;
@@ -273,7 +280,7 @@ export class UiRenderer {
     if (this.levelFace?.name !== name) {
       let texture: WebGLTexture | null = null;
       try {
-        texture = upload(this.gl.gl, await decode(font.image));
+        texture = upload(this.gl.gl, await decode(font.image, facePxPerUnit(this.art.fonts, font)));
       } catch {
         texture = null;
       }

@@ -108,6 +108,12 @@ export interface SceneryImage {
   image: string;
   w: number;
   h: number;
+  /**
+   * Set on a background whose every pixel is fully opaque (alpha 255), as
+   * the asset build measured it on the full-size image: such a background
+   * can be drawn without blending. Absent means not known to be.
+   */
+  opaque?: boolean;
 }
 
 export interface SceneryFile {

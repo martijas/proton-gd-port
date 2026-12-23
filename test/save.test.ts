@@ -41,7 +41,7 @@ function saved(store: Memory): SaveV1 {
 
 test("nothing stored is a fresh save, not an error", () => {
   const store = new SaveStore(new Memory());
-  assert.equal(store.get().version, 3);
+  assert.equal(store.get().version, 4);
   assert.deepEqual(store.get().levels, {});
 });
 
@@ -49,13 +49,13 @@ test("garbage in storage starts fresh and keeps the unreadable text aside", () =
   const memory = new Memory();
   memory.setItem(SAVE_KEY, "{not json at all");
   const store = new SaveStore(memory);
-  assert.equal(store.get().version, 3);
+  assert.equal(store.get().version, 4);
   assert.equal(memory.getItem(`${SAVE_KEY}:unreadable`), "{not json at all");
 });
 
 test("a storage that throws on every call still gives a working save", () => {
   const store = new SaveStore(new Hostile());
-  assert.equal(store.get().version, 3);
+  assert.equal(store.get().version, 4);
   store.set((s) => {
     s.settings.musicVolume = 0.5;
   });
@@ -66,7 +66,7 @@ test("a storage that throws on every call still gives a working save", () => {
 test("migrate survives everything that is not an object", () => {
   for (const bad of [null, undefined, 0, "", "text", [], true]) {
     const out = migrate(bad);
-    assert.equal(out.version, 3, `${JSON.stringify(bad)} did not migrate`);
+    assert.equal(out.version, 4, `${JSON.stringify(bad)} did not migrate`);
     assert.ok(out.settings, "and has settings");
   }
 });
@@ -104,7 +104,7 @@ test("a NaN or out-of-range percentage is clamped rather than stored", () => {
 
 test("a save from a version that does not exist keeps what this one understands", () => {
   const out = migrate({ version: 99, levels: { "5": { best: 30 } }, somethingNew: { a: 1 } });
-  assert.equal(out.version, 3);
+  assert.equal(out.version, 4);
   assert.equal(out.levels["5"].best, 30);
   assert.ok(!("somethingNew" in out), "unknown keys are dropped rather than carried");
 });
@@ -481,9 +481,64 @@ test("a fresh save hides the percentage and the progress bar", () => {
   assert.equal(old.settings.showPercentage, false, "an early build's default goes");
   assert.equal(old.settings.showProgressBar, false);
   assert.equal(old.settings.autoRetry, false, "the other settings stay");
-  assert.equal(old.version, 3);
+  assert.equal(old.version, 4);
   const chosen = migrate({ version: 2, settings: { showPercentage: true, showProgressBar: true } });
   assert.equal(chosen.settings.showPercentage, true, "a version-2 choice is kept");
   assert.equal(chosen.settings.showProgressBar, true);
   assert.deepEqual(migrate(JSON.parse(JSON.stringify(chosen))).settings, chosen.settings, "and survives another load");
+});
+
+test("a new save's texture quality is Auto, and it has not been offered Performance Mode", () => {
+  assert.equal(defaultSettings().textureQuality, "auto");
+  assert.equal(defaultSettings().performanceAsked, false);
+  assert.equal(defaultSave().version, 4);
+  assert.equal(migrate(null).settings.textureQuality, "auto");
+  assert.equal(migrate({ version: 4, settings: {} }).settings.textureQuality, "auto", "a missing field is the default");
+});
+
+test("version 4 moves High to Auto once, and only High", () => {
+  // Every save before version 4 had High as its default.
+  for (const version of [1, 2, 3]) {
+    const out = migrate({ version, settings: { textureQuality: "high" } });
+    assert.equal(out.settings.textureQuality, "auto", `version ${version}`);
+    assert.equal(out.version, 4);
+  }
+  assert.equal(migrate({ settings: { textureQuality: "high" } }).settings.textureQuality, "auto", "no version at all is older still");
+  // The player's own Low and Medium stay, and so does a save from before the three qualities.
+  assert.equal(migrate({ version: 3, settings: { textureQuality: "low" } }).settings.textureQuality, "low");
+  assert.equal(migrate({ version: 3, settings: { textureQuality: "medium" } }).settings.textureQuality, "medium");
+  assert.equal(migrate({ version: 3, settings: { textureQuality: "auto" } }).settings.textureQuality, "auto");
+  assert.equal(migrate({ version: 1, settings: { lowQuality: true } }).settings.textureQuality, "medium");
+  assert.equal(migrate({ version: 3, settings: { textureQuality: "ultra" } }).settings.textureQuality, "auto", "an unknown value is the default");
+});
+
+test("a version-4 save with High stays High", () => {
+  const out = migrate({ version: 4, settings: { textureQuality: "high" } });
+  assert.equal(out.settings.textureQuality, "high");
+  // Through storage and back, as often as it is loaded.
+  const memory = new Memory();
+  memory.setItem(SAVE_KEY, JSON.stringify(out));
+  const store = new SaveStore(memory);
+  assert.equal(store.get().settings.textureQuality, "high");
+  store.set((s) => {
+    s.settings.musicVolume = 0.5;
+  });
+  store.flush();
+  assert.equal(saved(memory).version, 4);
+  assert.equal(new SaveStore(memory).get().settings.textureQuality, "high");
+  // A migrated save that then chooses High keeps it too.
+  const old = migrate({ version: 3, settings: { textureQuality: "high" } });
+  old.settings.textureQuality = "high";
+  assert.equal(migrate(JSON.parse(JSON.stringify(old))).settings.textureQuality, "high");
+  // And one from a later version is not touched.
+  assert.equal(migrate({ version: 99, settings: { textureQuality: "high" } }).settings.textureQuality, "high");
+});
+
+test("whether Performance Mode has been offered is kept, and needs no version step", () => {
+  assert.equal(migrate({ version: 3, settings: {} }).settings.performanceAsked, false, "an older save has not been asked");
+  assert.equal(migrate({ version: 4, settings: { performanceAsked: true } }).settings.performanceAsked, true);
+  assert.equal(migrate({ version: 3, settings: { performanceAsked: true } }).settings.performanceAsked, true);
+  assert.equal(migrate({ version: 4, settings: { performanceAsked: "yes" } }).settings.performanceAsked, false, "the wrong type is the default");
+  const asked = migrate({ version: 4, settings: { performanceAsked: true, performanceMode: true } });
+  assert.deepEqual(migrate(JSON.parse(JSON.stringify(asked))).settings, asked.settings);
 });

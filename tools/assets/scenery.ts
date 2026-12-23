@@ -4,8 +4,14 @@
 //
 // Grounds 8 and up have a second layer that the game draws over the first; the
 // three foregrounds all have one.
+//
+// A background with no pixel under full alpha is marked `opaque`, which lets
+// the game draw it without blending (Scene.drawBackdrop). It is measured here
+// on the image as shipped, every pixel of it, and test/sceneryOpaque.test.ts
+// reads the flagged files again with a decoder of its own.
 
 import { join } from "node:path";
+import { createCanvas, loadImage } from "canvas";
 import type { SceneryFile, SceneryImage } from "../../src/assets/miscTypes";
 import { PX_PER_UNIT, type Res } from "./config";
 import { copyIfChanged, fileSize, pngSize, writeJson } from "./fsx";
@@ -31,6 +37,16 @@ function sourceName(kind: "bg" | "ground" | "fg", id: number, detail: boolean, r
 function outName(kind: "bg" | "ground" | "fg", id: number, detail: boolean): string {
   const base = kind === "bg" ? "bg" : kind;
   return `scenery/${base}_${pad(id)}${detail ? "_2" : ""}.png`;
+}
+
+/** Whether every pixel of the image at `path` has alpha 255. */
+export async function fullyOpaque(path: string): Promise<boolean> {
+  const image = await loadImage(path);
+  const ctx = createCanvas(image.width, image.height).getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  const { data } = ctx.getImageData(0, 0, image.width, image.height);
+  for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) return false;
+  return true;
 }
 
 interface Planned {
@@ -62,7 +78,7 @@ export const sceneryStep: StepModule = {
     return plan().map((p) => join(ctx.src, sourceName(p.kind, p.id, p.detail, res)));
   },
 
-  run(ctx: StepContext): StepResult {
+  async run(ctx: StepContext): Promise<StepResult> {
     const res = ctx.opts.res[0];
     const file: SceneryFile = { version: 1, pxPerUnit: PX_PER_UNIT[res], backgrounds: {}, grounds: {}, foregrounds: {} };
     const outputs: string[] = [];
@@ -77,6 +93,10 @@ export const sceneryStep: StepModule = {
       try {
         const size = pngSize(src);
         image = { image: rel, w: size.w, h: size.h };
+        // Not when only checking the outputs: scenery.json is not written then.
+        // An image that cannot be measured is left unmarked, which only
+        // means it is drawn the usual way; it is still shipped.
+        if (p.kind === "bg" && !ctx.opts.verify && (await fullyOpaque(src).catch(() => false))) image.opaque = true;
       } catch {
         missing++;
         continue;

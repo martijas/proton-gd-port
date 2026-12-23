@@ -155,7 +155,7 @@ test("graphics shows the window size and the quality, and says what it cannot ch
   assert.ok(page.includes("Video Options"));
   assert.ok(page.includes("Windowed Resolution"));
   assert.ok(page.includes("Texture Quality"));
-  assert.ok(page.includes("High"));
+  assert.ok(page.includes("Auto"), "a new save's quality");
   assert.ok(page.includes("Borderless"));
   assert.ok(page.includes("Fix"));
   assert.ok(page.includes("Advanced"));
@@ -165,7 +165,10 @@ test("graphics shows the window size and the quality, and says what it cannot ch
   assert.deepEqual(said, [NOT_IN_PORT]);
   screen.onPress("qualityUp");
   const after = texts(screen.build(viewportFor(752, 418)));
-  assert.ok(after.includes("Auto"), "the arrows step Auto, Low, Medium, High");
+  assert.ok(after.includes("Low"), "the arrows step Auto, Low, Medium, High");
+  screen.onPress("qualityDown");
+  screen.onPress("qualityDown");
+  assert.ok(texts(screen.build(viewportFor(752, 418))).includes("High"), "and round the other way");
 });
 
 test("the pause menu's gear opens the same Options, telling the level what changed", () => {

@@ -6,96 +6,132 @@
  *
  * Pure, no DOM: the loop feeds it one sample per requestAnimationFrame frame.
  *
- * Stepping down, at most once every STEP_GAP_MS: a 2 s window whose drawn
- * frames come more than 1.2x apart from their target lowers the resolution a
- * step (1, 0.75, 0.5) when the GPU is what is slow, and halves the drawing
- * rate when the CPU is (fewer pixels would not help it) or the resolution is
- * already at its floor. The window after a step checks it helped; if not, it
- * is undone and not tried again for a minute.
+ * Only a level being played is measured (`playing`): a menu's frames and a
+ * level's loading say nothing about how the level will run.
+ *
+ * Stepping down. A window is 2 s of drawn frames. One whose frames come 1.5x
+ * apart from their target acts at once, a slighter miss (1.2x) when the
+ * window before missed too, and frames 2.5x apart are judged after 1 s. What
+ * is done depends on what is slow:
+ *  - the GPU (its own time for a frame is over the target, or frames were
+ *    held back waiting for it): the resolution goes down a step (1, 0.75,
+ *    0.5), straight to the lowest on a 2.5x miss. The drawing rate is never
+ *    cut for a slow GPU: a cap it cannot hold only costs frames, and each
+ *    picture shows a press later.
+ *  - the frame's own work: the drawing rate is halved, if the machine can
+ *    hold that rate. A half rate that is missed is dropped again.
+ * No step down is undone while the level plays.
  *
  * Stepping up waits for a safe moment, because a resize is a visible hitch:
- * after enough windows on target an upward step is only wanted, and
- * `settle()` (attempt start, pause, a menu) takes it. A probe that misses
- * its next window goes back down, and the wait before the next one doubles.
+ * after enough windows on target, and only when the GPU's time says the
+ * sharper picture has room, an upward step is wanted, and `settle()` (attempt
+ * start, pause) takes it. A step up that is followed by a step down did not
+ * hold, and the wait before the next one doubles.
  */
 
 /** The resolution steps, as a fraction of the size the game would otherwise draw at. */
 export const BUDGET_SCALES: readonly number[] = [1, 0.75, 0.5];
 
-/** A window lasts at least this long… */
+/** A window is at least this much time between drawn frames… */
 const WINDOW_MS = 2000;
-/** …and holds at least this many intervals between drawn frames. */
+/** …and at least this many intervals. */
 const WINDOW_FRAMES = 20;
+/** A window this far over its target (GROSS_MISS) is judged as soon as it is this long. */
+const EARLY_MS = 1000;
+const EARLY_FRAMES = 8;
 /** Drawn frames this much slower than their target are missing it. */
 const MISS = 1.2;
 /** Drawn frames at most this much slower are on target. */
 const ON_TARGET = 1.05;
+/** A miss this large acts on its first window. */
+const CLEAR_MISS = 1.5;
+/**
+ * A miss this large is judged early, and on the GPU goes straight to the
+ * lowest resolution. (Frames come a whole number of refreshes apart, so a
+ * frame only just too slow already reads 2x: 2.5x is the first figure that
+ * means far too slow.)
+ */
+const GROSS_MISS = 2.5;
 /** A frame whose own work takes this share of the target is CPU-bound. */
 const CPU_SHARE = 0.75;
-/** A step down has to cut the frame interval (against its target) by this much to stay. */
-const MIN_GAIN = 0.1;
-/** The least time between two steps down. */
-const STEP_GAP_MS = 3000;
-/** How long a step down that did not help stays untried. */
-const BLOCK_MS = 60_000;
-/** On target this long before an upward step is wanted; doubles after each failed probe, up to UP_WAIT_MAX_MS. */
+/** A frame whose GPU time is this many targets is GPU-bound… */
+const GPU_MISS = 1.2;
+/** …and so is a window where this share of the frames was held back for the GPU. */
+const HELD_SHARE = 0.1;
+/** A step up is wanted only when what it would cost is under this share of the target. */
+const UP_ROOM = 0.7;
+/** On target this long before an upward step is wanted; doubles after each one that did not hold, up to UP_WAIT_MAX_MS. */
 const UP_WAIT_MS = 5000;
 const UP_WAIT_MAX_MS = 80_000;
+/** A step up has held once it has gone this long without a step down. */
+const TRIAL_MS = 20_000;
 /** Drawn frames left out of the window after a change: the resize's own hitch. */
 const SETTLE_FRAMES = 2;
 /** A gap this long (and several times the window's mean) is a hitch, a load or a hidden tab, not a frame. */
 const HITCH_MS = 250;
-/** The refresh interval is kept within this range. */
+/** The refresh interval is kept within this range: no screen is taken to be slower than 50 Hz. */
 const VSYNC_MIN_MS = 4;
-const VSYNC_MAX_MS = 50;
+const VSYNC_MAX_MS = 20;
+const HZ60_MS = 1000 / 60;
+/**
+ * The half rate is only taken by a machine that can hold it: one drawing
+ * frames at most this share of the half rate's own interval apart (35 fps
+ * for a half rate of 30). A slower one would only lose frames to the cap.
+ */
+const HALF_MAX = 0.85;
+/** The same for a machine whose own work is what is slow: every frame two refreshes long is a steady 30 it already holds. */
+const HALF_MAX_CPU = 1.1;
+/** How long the half rate stays untried after it was missed. */
+const BLOCK_MS = 60_000;
 
 interface Level {
   step: number;
   half: boolean;
 }
 
-/** The step being checked by the window after it. */
-interface Check {
-  up: boolean;
-  /** What it replaced, to go back to. */
-  from: Level;
-  /** M / T of the window before a step down. */
-  ratio: number;
-}
-
 export class FrameBudget {
   private step = 0;
   private half = false;
   private pinned: { scale: number; drawFps: number } | null = null;
+  /**
+   * Whether a level is being played. Only then are frames measured: menus
+   * are light and loading is heavy, and neither is the level. A change
+   * starts the window over.
+   */
+  playing = true;
+  private wasPlaying = true;
 
   /** The smallest rAF-to-rAF interval seen (see `vsyncMs`); NaN until seen. */
   private vsyncSeen = Number.NaN;
-  /** The three smallest intervals of the current window, smallest first. */
+  /** The three smallest intervals of the current 2 s, smallest first. */
   private low = [Infinity, Infinity, Infinity];
   private lowSince = Number.NaN;
   private lastRaf = Number.NaN;
 
-  /** The window: from its first counted drawn frame. NaN: starts at the next one. */
-  private winStart = Number.NaN;
+  /** The last counted drawn frame; NaN: the next one only starts the count (the window's first frame, or the first after `settle`). */
   private lastDrawn = Number.NaN;
   /** The last interval between drawn frames was a hitch's length: a second in a row is the machine, not a hitch. */
   private longBefore = false;
+  /** The window: its intervals between drawn frames, their sum, and the sum of those frames' own work. */
   private intervals = 0;
   private intervalSum = 0;
   private workSum = 0;
-  private works = 0;
+  /** Every frame of the window, drawn or not, and those held back for the GPU. */
+  private frames = 0;
+  private heldFrames = 0;
   private skip = 0;
 
-  private lastChange = Number.NEGATIVE_INFINITY;
-  private check: Check | null = null;
-  private blockScaleUntil = Number.NEGATIVE_INFINITY;
-  private blockHalfUntil = Number.NEGATIVE_INFINITY;
-  /** Start of the run of on-target windows; NaN while the last one was not. */
-  private goodSince = Number.NaN;
+  /** The level a step up at the last `settle` replaced, until its first window is judged. */
+  private probe: Level | null = null;
+  /** When the last step up was taken; -Infinity once it has held or failed. */
+  private lastUp = Number.NEGATIVE_INFINITY;
+  /** Time on target, over the windows in a row that were. */
+  private goodMs = 0;
   /** The window before missed its target too. */
   private missedBefore = false;
   private upWait = UP_WAIT_MS;
   private wantUp = false;
+  private blockHalfUntil = Number.NEGATIVE_INFINITY;
 
   /** @param capFps The drawing rate at full speed (Performance Mode's cap). */
   constructor(private readonly capFps = 60) {}
@@ -112,7 +148,10 @@ export class FrameBudget {
    */
   get drawFps(): number {
     if (this.pinned) return this.pinned.drawFps;
-    if (!this.half) return this.capFps;
+    return this.half ? this.halfFps() : this.capFps;
+  }
+
+  private halfFps(): number {
     const hz = 1000 / this.vsyncMs;
     return hz / Math.max(2, Math.round(hz / 30));
   }
@@ -126,11 +165,23 @@ export class FrameBudget {
    * short ones do not count. A move to a slower screen keeps the faster
    * figure; while the cap is at or below the new screen's rate the target
    * does not change, and only the half rate's spacing is off.
+   *
+   * A machine that has never once drawn two frames a 60 Hz refresh apart is
+   * not taken for a 30 or 20 Hz screen: gaps of 33 or 50 ms are a 60 Hz
+   * screen and a slow game. (Taken at their word they made the half rate 15
+   * and 10 frames a second, and a target the game could never miss.) Only a
+   * gap that is a multiple of 20 ms and not of 16.67 is read as a 50 Hz
+   * screen.
    */
   get vsyncMs(): number {
     let v = this.vsyncSeen;
     if (this.low[2] < Infinity && !(this.low[2] >= v)) v = this.low[2];
     if (Number.isNaN(v)) return 1000 / this.capFps;
+    if (v > 18) {
+      const k = Math.round(v / 20);
+      const fifty = k >= 1 && Math.abs(v - k * 20) < 1 && Math.abs(v - Math.round(v / HZ60_MS) * HZ60_MS) >= 1;
+      v = fifty ? 20 : HZ60_MS;
+    }
     return Math.min(VSYNC_MAX_MS, Math.max(VSYNC_MIN_MS, v));
   }
 
@@ -140,60 +191,95 @@ export class FrameBudget {
   }
 
   /**
-   * One requestAnimationFrame frame: its timestamp, whether it drew, and how
-   * long its own work took (ticks, update, and drawing when it drew).
+   * Whether frames are being measured now. The loop then has its pacer time
+   * the GPU to a few milliseconds: whether the sharper picture has room, and
+   * whether a miss is the GPU's at all, cannot be told from a figure that is
+   * only good to a refresh.
    */
-  frame(now: number, drawn: boolean, workMs: number): void {
+  get measuring(): boolean {
+    return this.playing && !this.pinned;
+  }
+
+  /**
+   * One requestAnimationFrame frame: its timestamp, whether it drew, how
+   * long its own work took (ticks, update, and drawing when it drew), the
+   * GPU's time for a frame as the pacer has it (NaN: not known), and whether
+   * the frame was held back because the GPU had not finished the ones before.
+   */
+  frame(now: number, drawn: boolean, workMs: number, gpuMs = Number.NaN, held = false): void {
     const gap = now - this.lastRaf;
     this.lastRaf = now;
     if (gap > 0) this.seeGap(now, gap);
-    if (this.pinned || !drawn) return;
-
+    if (this.playing !== this.wasPlaying) {
+      this.wasPlaying = this.playing;
+      this.dropWindow();
+    }
+    if (this.pinned || !this.playing) return;
+    if (!Number.isNaN(this.lastDrawn)) {
+      this.frames++;
+      if (held) this.heldFrames++;
+    }
+    if (!drawn) return;
     if (this.skip > 0) {
       this.skip--;
       return;
     }
-    if (Number.isNaN(this.winStart)) {
-      this.openWindow(now);
+    if (Number.isNaN(this.lastDrawn)) {
+      this.lastDrawn = now;
       return;
     }
     const interval = now - this.lastDrawn;
     this.lastDrawn = now;
+    const t = this.target();
     // A window's first interval has no mean of its own to be measured
     // against; the target stands in, or a stall there would always count.
     // Two long ones in a row are a machine that slow, and count.
-    const mean = this.intervals > 0 ? this.intervalSum / this.intervals : this.target();
+    const mean = this.intervals > 0 ? this.intervalSum / this.intervals : t;
     const long = interval > HITCH_MS;
     const longBefore = this.longBefore;
     this.longBefore = long;
     if (long && !longBefore && interval > 3 * mean) return;
     this.intervals++;
     this.intervalSum += interval;
-    this.works++;
     this.workSum += workMs;
-    if (this.intervals < WINDOW_FRAMES || now - this.winStart < WINDOW_MS) return;
-    const start = this.winStart;
+    // The window's length is the time it has counted, not the clock's: an
+    // attempt that ends before the window is full (`settle`) adds to it.
     const m = this.intervalSum / this.intervals;
-    const w = this.workSum / this.works;
+    const full = this.intervals >= WINDOW_FRAMES && this.intervalSum >= WINDOW_MS;
+    const early = this.intervals >= EARLY_FRAMES && this.intervalSum >= EARLY_MS && m >= GROSS_MISS * t;
+    if (!full && !early) return;
+    const span = this.intervalSum;
+    const w = this.workSum / this.intervals;
+    const heldShare = this.frames > 0 ? this.heldFrames / this.frames : 0;
     this.openWindow(now);
-    this.judge(now, start, m, w);
+    this.judge(now, span, m, w, t, gpuMs, heldShare);
   }
 
   /**
-   * A safe moment for a resize (an attempt starting, the pause menu, a menu):
-   * takes a wanted upward step, half rate first, then the resolution. The
-   * next window is its probe.
+   * A safe moment for a resize (an attempt starting, the pause menu): takes
+   * a wanted upward step, the half rate first, then the resolution. The
+   * frames around it (the restart's own work) are left out; what the window
+   * has counted so far stays, or a player who never lasts 2 s would never be
+   * measured.
    */
   settle(): void {
-    if (!this.upWanted || this.check) return;
-    const from = this.level();
-    if (this.half) this.half = false;
-    else if (this.step > 0) this.step--;
-    else {
+    if (this.pinned) return;
+    if (this.wantUp && !this.probe) {
+      const from = this.level();
+      if (this.half) this.half = false;
+      else if (this.step > 0) this.step--;
       this.wantUp = false;
-      return;
+      this.goodMs = 0;
+      if (this.half !== from.half || this.step !== from.step) {
+        this.probe = from;
+        this.lastUp = this.lastRaf;
+        this.dropWindow();
+        return;
+      }
     }
-    this.changed(this.lastRaf, { up: true, from, ratio: 0 });
+    this.lastDrawn = Number.NaN;
+    this.longBefore = false;
+    this.skip = SETTLE_FRAMES;
   }
 
   /**
@@ -207,18 +293,15 @@ export class FrameBudget {
     this.low = [Infinity, Infinity, Infinity];
     this.lowSince = Number.NaN;
     this.lastRaf = Number.NaN;
-    this.winStart = Number.NaN;
-    this.lastDrawn = Number.NaN;
-    this.longBefore = false;
+    this.dropWindow();
     this.skip = 0;
-    this.lastChange = Number.NEGATIVE_INFINITY;
-    this.check = null;
-    this.blockScaleUntil = Number.NEGATIVE_INFINITY;
-    this.blockHalfUntil = Number.NEGATIVE_INFINITY;
-    this.goodSince = Number.NaN;
+    this.probe = null;
+    this.lastUp = Number.NEGATIVE_INFINITY;
+    this.goodMs = 0;
     this.missedBefore = false;
     this.upWait = UP_WAIT_MS;
     this.wantUp = false;
+    this.blockHalfUntil = Number.NEGATIVE_INFINITY;
   }
 
   /**
@@ -251,80 +334,125 @@ export class FrameBudget {
     }
   }
 
+  /** A new window, from the drawn frame at `now`. */
   private openWindow(now: number): void {
-    this.winStart = now;
     this.lastDrawn = now;
     this.intervals = 0;
     this.intervalSum = 0;
-    this.works = 0;
     this.workSum = 0;
+    this.frames = 0;
+    this.heldFrames = 0;
+  }
+
+  /** What the window has counted is thrown away, and the next one starts after the change's own hitch. */
+  private dropWindow(): void {
+    this.openWindow(Number.NaN);
+    this.longBefore = false;
+    this.skip = SETTLE_FRAMES;
   }
 
   private level(): Level {
     return { step: this.step, half: this.half };
   }
 
-  /** A change made: the window starts over after the resize's hitch, and the next one checks it. */
-  private changed(now: number, check: Check | null): void {
-    this.lastChange = now;
-    this.check = check;
-    this.wantUp = false;
-    this.goodSince = Number.NaN;
-    this.winStart = Number.NaN;
-    this.skip = SETTLE_FRAMES;
-  }
-
+  /** The interval between drawn frames the current rate asks for. */
   private target(): number {
     return Math.max(this.vsyncMs, 1000 / this.drawFps);
   }
 
-  /** A finished window: mean interval `m` between drawn frames, mean work `w` of a drawn frame. */
-  private judge(now: number, start: number, m: number, w: number): void {
-    const t = this.target();
+  /**
+   * A finished window: `span` ms of counted frames, mean interval `m`
+   * between them against the target `t`, mean work `w` of a drawn frame,
+   * the GPU's time `g` for one (NaN: unknown) and the share of all frames
+   * that were held back for the GPU.
+   */
+  private judge(now: number, span: number, m: number, w: number, t: number, g: number, heldShare: number): void {
     const ratio = m / t;
-    const check = this.check;
-    this.check = null;
-    if (check?.up && ratio > MISS) {
-      // The probe missed: back down, and wait longer before the next.
-      this.step = check.from.step;
-      this.half = check.from.half;
-      this.upWait = Math.min(UP_WAIT_MAX_MS, this.upWait * 2);
-      this.changed(now, null);
+    const probe = this.probe;
+    this.probe = null;
+    if (probe && ratio > MISS) {
+      // The step up missed on its first window: back down, and wait longer before the next.
+      this.step = probe.step;
+      this.half = probe.half;
+      this.failedUp();
+      this.goodMs = 0;
+      this.missedBefore = false;
+      this.dropWindow();
       return;
     }
-    if (check && !check.up && ratio > (1 - MIN_GAIN) * check.ratio) {
-      // The step down did not help: undo it, and leave it alone for a while.
-      if (this.half !== check.from.half) this.blockHalfUntil = now + BLOCK_MS;
-      else this.blockScaleUntil = now + BLOCK_MS;
-      this.step = check.from.step;
-      this.half = check.from.half;
-      this.changed(now, null);
-      return;
+    if (this.lastUp > Number.NEGATIVE_INFINITY && now - this.lastUp >= TRIAL_MS) {
+      // The last step up has held.
+      this.upWait = UP_WAIT_MS;
+      this.lastUp = Number.NEGATIVE_INFINITY;
     }
-    if (check?.up) this.upWait = UP_WAIT_MS;
 
     const missedBefore = this.missedBefore;
     this.missedBefore = ratio > MISS;
     if (ratio > MISS) {
-      this.goodSince = Number.NaN;
+      this.goodMs = 0;
       this.wantUp = false;
-      // The first window to miss after one that did not may be half the old
-      // load (a level starting part way through it), which says little about
-      // what is slow; the next one acts.
-      if (!missedBefore || now - this.lastChange < STEP_GAP_MS) return;
-      const from = this.level();
+      // The first window to miss slightly may be half the old load (a level
+      // starting part way through it), which says little about what is
+      // slow; a second one acts. A clear miss acts at once.
+      if (ratio < CLEAR_MISS && !missedBefore) return;
+      const known = !Number.isNaN(g);
       const cpuBound = w > CPU_SHARE * t;
-      if (!cpuBound && this.step < BUDGET_SCALES.length - 1 && now >= this.blockScaleUntil) this.step++;
-      else if (!this.half && now >= this.blockHalfUntil) this.half = true;
-      else return;
-      this.changed(now, { up: false, from, ratio });
+      // Without the GPU's own time, a frame that is not slow in its own work
+      // is taken to be slow on the GPU.
+      const gpuBound = known ? g > GPU_MISS * t || heldShare >= HELD_SHARE : !cpuBound;
+      const floor = BUDGET_SCALES.length - 1;
+      if (gpuBound && this.step < floor) {
+        this.step = ratio >= GROSS_MISS ? floor : this.step + 1;
+      } else if (this.half) {
+        // The half rate itself is missed: the cap then only costs frames.
+        this.half = false;
+        this.blockHalfUntil = now + BLOCK_MS;
+      } else if (
+        // Fewer frames help a machine that is slow in its own work, never
+        // one known to be waiting on its GPU. Not knowing, the half rate is
+        // also what is left once the lowest resolution still misses.
+        (known ? cpuBound && !gpuBound : true) &&
+        now >= this.blockHalfUntil &&
+        m <= ((cpuBound ? HALF_MAX_CPU : HALF_MAX) * 1000) / this.halfFps()
+      ) {
+        this.half = true;
+      } else {
+        // Nothing left that would help (or the frames come late for a reason
+        // that is neither: a browser that hands out 30 a second).
+        return;
+      }
+      // A step down soon after a step up: the step up did not hold.
+      if (this.lastUp > Number.NEGATIVE_INFINITY) this.failedUp();
+      this.missedBefore = false;
+      this.dropWindow();
       return;
     }
     if (ratio > ON_TARGET) {
-      this.goodSince = Number.NaN;
+      this.goodMs = 0;
       return;
     }
-    if (Number.isNaN(this.goodSince)) this.goodSince = start;
-    if ((this.step > 0 || this.half) && now - this.goodSince >= this.upWait) this.wantUp = true;
+    this.goodMs += span;
+    if (this.goodMs >= this.upWait && this.roomUp(w, g)) this.wantUp = true;
+  }
+
+  private failedUp(): void {
+    this.upWait = Math.min(UP_WAIT_MAX_MS, this.upWait * 2);
+    this.lastUp = Number.NEGATIVE_INFINITY;
+  }
+
+  /**
+   * Whether the next step up has room, by what it would cost: twice the
+   * frames at the full rate, or the GPU's time grown with the pixels (it
+   * grows by less, so this errs towards staying put). Without the GPU's
+   * time, being on target is all there is to go by.
+   */
+  private roomUp(w: number, g: number): boolean {
+    if (this.half) {
+      const full = Math.max(this.vsyncMs, 1000 / this.capFps);
+      return w < UP_ROOM * full && !(g >= UP_ROOM * full);
+    }
+    if (this.step === 0) return false;
+    const grow = BUDGET_SCALES[this.step - 1] / BUDGET_SCALES[this.step];
+    return !(g * grow * grow >= UP_ROOM * this.target());
   }
 }

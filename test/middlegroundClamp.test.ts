@@ -35,7 +35,7 @@ test("the renderer shows the third middleground, at its height, for an id of 5",
   const scenery = {
     pxPerUnit: 4,
     foreground: (id: number) => file.foregrounds[middlegroundArtId(id) as 1 | 2 | 3],
-    image: async (entry: { image: string }) => (asked.push(entry.image), {}),
+    bitmap: async (entry: { image: string }) => (asked.push(entry.image), {}),
   } as unknown as Scenery;
   const shown = renderer as unknown as { middleground: { baseY: number; width: number } | null };
   await renderer.setMiddleground(scenery, 5, 15);

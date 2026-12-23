@@ -251,6 +251,8 @@ const OWN_ALL = 511;
 const COMPOSE_SLOT = 10;
 /** composeBatched's id for an object in no group. */
 const NO_GROUPS_SIG = -2;
+/** groupPose's memo: the turn and the two scale factors. */
+const POSE_SLOT = 3;
 /** A trigger has no art and no hitbox; the game treats it as one grid square. */
 /** The collision block object, and its half-size before the object's own scale. */
 const COLLISION_BLOCK_ID = 1816;
@@ -1717,6 +1719,9 @@ export class TriggerRuntime {
   private readonly groupSigLists: (readonly number[])[] = [];
   private composeStamp = new Int32Array(0);
   private composeMemo = new Float64Array(0);
+  /** groupPose's memo, by the same id and `turns`: the batch it was made in and its three numbers. */
+  private poseStamp = new Int32Array(0);
+  private poseMemo = new Float64Array(0);
   private batchId = 0;
   private batchCounter = 0;
   /** Scratch for changedObjects: the call that last listed each object. */
@@ -2479,8 +2484,49 @@ export class TriggerRuntime {
     out[0] = 0;
     out[1] = 1;
     out[2] = 1;
+    if (!this.motion) return false;
+    if (this.batchId !== 0 && objectIndex >= 0 && objectIndex < this.groupSig.length) {
+      // As composeBatched: the same groups in the same order and the same
+      // `turns` give the same three numbers, by the same sums and products,
+      // and nothing read here changes until the batch ends. So each list is
+      // worked out once a batch and copied after that.
+      let sig = this.groupSig[objectIndex];
+      if (sig === -1) sig = this.sigOf(objectIndex);
+      if (sig === NO_GROUPS_SIG) return false;
+      const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
+      const slot = sig * 2 + (turns ? 1 : 0);
+      if (slot >= this.poseStamp.length) {
+        const stamp = new Int32Array(Math.max(64, (slot + 1) * 2));
+        stamp.set(this.poseStamp);
+        this.poseStamp = stamp;
+        const memo = new Float64Array(stamp.length * POSE_SLOT);
+        memo.set(this.poseMemo);
+        this.poseMemo = memo;
+      }
+      const memo = this.poseMemo;
+      const at = slot * POSE_SLOT;
+      if (this.poseStamp[slot] !== this.batchId) {
+        const groups = this.groupSigLists[sig];
+        for (let k = 0; k < groups.length; k++) {
+          const g = groups[k];
+          if (!this.groupMoved(g)) continue;
+          if (turns) out[0] += this.groupSpin[g];
+          out[1] *= this.poseScale[g * 2];
+          out[2] *= this.poseScale[g * 2 + 1];
+        }
+        memo[at] = out[0];
+        memo[at + 1] = out[1];
+        memo[at + 2] = out[2];
+        this.poseStamp[slot] = this.batchId;
+      } else {
+        out[0] = memo[at];
+        out[1] = memo[at + 1];
+        out[2] = memo[at + 2];
+      }
+      return out[0] !== 0 || out[1] !== 1 || out[2] !== 1;
+    }
     const o = this.level.objects[objectIndex];
-    if (!o || o.groups.length === 0 || !this.motion) return false;
+    if (!o || o.groups.length === 0) return false;
     const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
     for (const g of o.groups) {
       if (!this.groupMoved(g)) continue;
