@@ -143,7 +143,7 @@ export function idList(spec: TriggerSpec, key: number): number[] {
  * the level plays; everything else is baked once and never touched, which is
  * what keeps the common case on the path it is on today.
  */
-const MOVEMENT_TRIGGERS = new Set([901, 1346, 1347, 1814, 2067, 3006, 3007, 3008, 3016, 3017, 3018, 3019, 3033, 3022]);
+export const MOVEMENT_TRIGGERS: ReadonlySet<number> = new Set([901, 1346, 1347, 1814, 2067, 3006, 3007, 3008, 3016, 3017, 3018, 3019, 3033, 3022]);
 
 /**
  * The triggers whose own setup reads key 71 again after the shared one has

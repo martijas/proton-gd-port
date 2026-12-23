@@ -2,8 +2,9 @@
 // the decoration a level flags high detail (key 103), and nothing else; with
 // glow off only the invisible objects (the game's own list), orbs, pads,
 // portals and pickups keep their glow; with softGlow off the gradient objects
-// are left out on the frames they add, unless one rests on a hazard, solid or
-// slope that shows nothing of its own.
+// are left out on the frames they add, unless one lights a hazard, where it
+// rests or wherever a trigger can bring the two together, or rests on a solid
+// or slope that shows nothing of its own.
 // [objectFromVector :183875-183891 (key 103 → +1087); GameObject::addGlow
 //  :165828-165831]
 
@@ -21,7 +22,9 @@ import { DrawList, SOFT_GLOW_IDS, type DrawDetail, type LiveScene } from "../src
 import { BLEND, INSTANCE_BYTES } from "../src/engine/gl/spriteBatch";
 import type { TriggerRuntime } from "../src/triggers/runtime";
 import { buildTriggerIndex } from "../src/triggers/spec";
-import { builtPath, LEVELS_DIR, loadBotLevel } from "./helpers";
+import { createSim } from "../src/physics/index";
+import type { PlayerInput } from "../src/physics/types";
+import { builtPath, LEVELS_DIR, loadBotLevel, loadObjectTable, MACRO_SEED, readMacro } from "./helpers";
 import { makeHeader } from "./levelKit";
 
 const FRAMES = ["thing_001.png", "thing_glow_001.png"];
@@ -169,15 +172,31 @@ const SOFT_RECORDS = new Map<number, ObjectRecord>([
   [9005, lightRecord("decoration")],
   // A solid with no art at all.
   [9006, { ...recordOf("solid"), f: undefined, g: undefined, hb: { type: "box", w: 30, h: 30, ox: 0, oy: 0 } }],
+  // A hazard that kills over more than it shows: 60 wide, its art 10.
+  [9007, { ...recordOf("hazard"), hb: { type: "box", w: 60, h: 20, ox: 0, oy: 0 } }],
+  // A round hazard: it kills within 30 units of its middle.
+  [9009, { ...recordOf("hazard"), hb: { type: "circle", r: 30, ox: 0, oy: 0 } }],
+  // A slope whose face kills (collision.ts HAZARD_SLOPE_IDS), and one that carries.
+  [363, { ...recordOf("slope"), hb: { type: "slope", w: 30, h: 30 } }],
+  [9008, { ...recordOf("slope"), hb: { type: "slope", w: 30, h: 30 } }],
+  // Move, Rotate and Follow.
+  [901, recordOf("trigger")],
+  [1346, recordOf("trigger")],
+  [1347, recordOf("trigger")],
 ]);
 
 interface SoftPlaced {
   id: number;
   x: number;
+  y?: number;
+  groups?: number[];
   props?: Record<number, string>;
   rotation?: number;
   scaleX?: number;
 }
+
+/** A trigger, placed out of the way: key 51 is the group it works on. */
+const trigger = (id: number, target: number, props: Record<number, string> = {}): SoftPlaced => ({ id, x: -900, props: { 51: String(target), ...props } });
 
 function softList(detail: DrawDetail | undefined, placed: SoftPlaced[], blending: boolean) {
   const header = makeHeader();
@@ -187,6 +206,8 @@ function softList(detail: DrawDetail | undefined, placed: SoftPlaced[], blending
     header,
     objects: placed.map((p, i) => ({
       ...objectAt(i, p.id, p.x, false),
+      y: p.y ?? 0,
+      groups: p.groups ?? [],
       rotation: p.rotation ?? 0,
       scaleX: p.scaleX ?? 1,
       props: { 1: String(p.id), ...p.props },
@@ -194,7 +215,9 @@ function softList(detail: DrawDetail | undefined, placed: SoftPlaced[], blending
     lengthUnits: 1000,
   };
   const table = ColorTable.resolve(header);
-  const list = DrawList.build(level, (id) => SOFT_RECORDS.get(id), atlas, table, undefined, undefined, undefined, undefined, undefined, undefined, detail);
+  // The groups the level's triggers move, as the scene hands them over.
+  const index = buildTriggerIndex(level, (id) => SOFT_RECORDS.get(id)?.k === "trigger");
+  const list = DrawList.build(level, (id) => SOFT_RECORDS.get(id), atlas, table, index.movingGroups, undefined, undefined, undefined, index.carriedObjects, undefined, detail);
   /** How many sprites are drawn at each x, and the blend byte of the last of them. */
   const drawn = (live: LiveScene | null = null): { byX: [number, number][]; blend: Map<number, number> } => {
     const data = list.visible({ x0: -1000, y0: -1000, x1: 3000, y1: 1000 }, live, 0);
@@ -302,9 +325,9 @@ test("a gradient resting on a hazard, solid or slope that shows nothing of its o
       // Half a block from one: within the margin.
       { id: 503, x: 925 },
       { id: 9006, x: 900 },
-      // On a hazard that shows itself, and on hidden decoration: neither keeps it.
+      // On a solid that shows itself, and on hidden decoration: neither keeps it.
       { id: 503, x: 1200 },
-      { id: 9002, x: 1200 },
+      { id: 9003, x: 1200 },
       { id: 503, x: 1500 },
       { id: 9001, x: 1500, props: hide },
       // Three blocks from the hidden hazard at 1800.
@@ -326,6 +349,231 @@ test("a gradient resting on a hazard, solid or slope that shows nothing of its o
   ]);
   assert.equal(list.stats.softGlowHidden, 3);
   assert.equal(list.stats.hidden, 4);
+});
+
+test("a gradient on a hazard is kept, and one that lights nothing dangerous is left out", () => {
+  const { list, drawn } = softList(
+    SOFT_OFF,
+    [
+      // On a spike that shows itself: its light stays.
+      { id: 503, x: 0 },
+      { id: 9002, x: 0 },
+      // On a solid, on an orb, and on nothing: left out.
+      { id: 503, x: 300 },
+      { id: 9003, x: 300 },
+      { id: 503, x: 600 },
+      { id: 9004, x: 600 },
+      { id: 503, x: 900 },
+      // Side by side with a hazard, their boxes only touching (each is 10
+      // wide, and the line between them is one of the grid's): left out.
+      { id: 503, x: 1205 },
+      { id: 9002, x: 1215 },
+      // A unit closer, they overlap.
+      { id: 503, x: 1505 },
+      { id: 9002, x: 1514 },
+      // Clear of a hazard's art and inside the box it kills in.
+      { id: 503, x: 1805 },
+      { id: 9007, x: 1835 },
+      // Clear of both.
+      { id: 503, x: 2105 },
+      { id: 9007, x: 2145 },
+    ],
+    true,
+  );
+  assert.deepEqual(drawn().byX, [
+    [0, 3],
+    [300, 2],
+    [600, 2],
+    [1215, 2],
+    [1505, 1],
+    [1514, 2],
+    [1805, 1],
+    [1835, 2],
+    [2145, 2],
+  ]);
+  assert.equal(list.stats.softGlowHidden, 5);
+});
+
+test("a round hazard stretched one way kills as far the other way, and its light is kept there", () => {
+  // Three times as wide, the sim's circle is three times the radius both
+  // ways (collision.ts: the larger of the two scales), though the art is
+  // only as tall as it was.
+  const { list } = softList(
+    SOFT_OFF,
+    [
+      { id: 9009, x: 0, scaleX: 3 },
+      { id: 503, x: 0, y: 60 },
+      { id: 503, x: 0, y: -84 },
+      { id: 503, x: 0, y: 110 },
+      { id: 503, x: 110, y: 0 },
+    ],
+    true,
+  );
+  assert.equal(list.softGlowLeftOut(1), false);
+  assert.equal(list.softGlowLeftOut(2), false);
+  assert.equal(list.softGlowLeftOut(3), true);
+  assert.equal(list.softGlowLeftOut(4), true);
+  assert.equal(list.stats.softGlowHidden, 2);
+});
+
+test("a slope whose face kills counts as a hazard, where it rests and where a Move brings it", () => {
+  const { list, drawn } = softList(
+    SOFT_OFF,
+    [
+      // On the spike slope, which shows itself: kept. On a slope that only carries: left out.
+      { id: 503, x: 0 },
+      { id: 363, x: 0 },
+      { id: 503, x: 300 },
+      { id: 9008, x: 300 },
+      // Where a Move takes the spike slope, and a block past that.
+      trigger(901, 1, { 28: "0", 29: "90" }),
+      { id: 363, x: 600, groups: [1] },
+      { id: 503, x: 600, y: 90 },
+      { id: 503, x: 600, y: 130 },
+    ],
+    true,
+  );
+  // Each slope is two sprites, its art and its glow.
+  assert.deepEqual(drawn().byX, [
+    [0, 3],
+    [300, 2],
+    [600, 3],
+  ]);
+  assert.equal(list.stats.softGlowHidden, 2);
+  assert.equal(list.softGlowLeftOut(0), false);
+  assert.equal(list.softGlowLeftOut(2), true);
+  assert.equal(list.softGlowLeftOut(6), false);
+  assert.equal(list.softGlowLeftOut(7), true);
+});
+
+test("a gradient where a Move brings a hazard, or one a Move brings to a hazard, is kept", () => {
+  const up = { 28: "0", 29: "90" };
+  const { list, drawn } = softList(
+    SOFT_OFF,
+    [
+      // A spike that rises 90 units: light where it ends up, and on its way.
+      trigger(901, 1, up),
+      { id: 9002, x: 0, groups: [1] },
+      { id: 503, x: 0, y: 90 },
+      trigger(901, 2, up),
+      { id: 9002, x: 300, groups: [2] },
+      { id: 503, x: 300, y: 45 },
+      // Past where it stops, behind where it starts, and beside its way.
+      trigger(901, 3, up),
+      { id: 9002, x: 600, groups: [3] },
+      { id: 503, x: 600, y: 110 },
+      trigger(901, 4, up),
+      { id: 9002, x: 900, groups: [4] },
+      { id: 503, x: 900, y: -20 },
+      trigger(901, 5, up),
+      { id: 9002, x: 1200, groups: [5] },
+      { id: 503, x: 1220, y: 90 },
+      // Light that slides 60 units onto a still spike, and light that stops short of one.
+      trigger(901, 6, { 28: "60", 29: "0" }),
+      { id: 503, x: 1500, groups: [6] },
+      { id: 9002, x: 1560 },
+      trigger(901, 7, { 28: "60", 29: "0" }),
+      { id: 503, x: 1800, groups: [7] },
+      { id: 9002, x: 1880 },
+      // Light and spike moved as one, a row apart, never meet.
+      trigger(901, 8, { 28: "300", 29: "0" }),
+      { id: 503, x: 2100, groups: [8] },
+      { id: 9002, x: 2100, y: 40, groups: [8] },
+    ],
+    true,
+  );
+  assert.deepEqual(drawn().byX, [
+    [0, 3],
+    [300, 3],
+    [600, 2],
+    [900, 2],
+    [1200, 2],
+    [1500, 1],
+    [1560, 2],
+    [1880, 2],
+    [2100, 2],
+  ]);
+  assert.equal(list.stats.softGlowHidden, 5);
+  assert.equal(list.stats.skippedTriggers, 8);
+});
+
+test("a hazard or a gradient that may go anywhere keeps the glow", () => {
+  // A Follow says nothing of where its group ends up: every gradient stays.
+  const followed = softList(SOFT_OFF, [trigger(1347, 1, { 71: "2" }), { id: 9002, x: 600, groups: [1] }, { id: 503, x: 0 }, { id: 503, x: 2000, y: 500 }], true);
+  assert.equal(followed.list.stats.softGlowHidden, 0);
+  assert.deepEqual(followed.drawn().byX, [[0, 1], [600, 2], [2000, 1]]);
+
+  // A Move that can fire again and again (spawned, Multi Trigger) has no end
+  // on the axis it moves along: light in its group is kept in a level with a
+  // hazard, wherever the hazard is, and light outside it is judged as ever.
+  const again = { 28: "30", 29: "0", 62: "1", 87: "1" };
+  const wandering = softList(SOFT_OFF, [trigger(901, 1, again), { id: 503, x: 0, groups: [1] }, { id: 503, x: 300 }, { id: 9002, x: 2000, y: 0 }], true);
+  assert.equal(wandering.list.stats.softGlowHidden, 1);
+  assert.deepEqual(wandering.drawn().byX, [[0, 1], [2000, 2]]);
+  // Even rows away from it: a gradient with no end on one axis is not asked about the other.
+  const above = softList(SOFT_OFF, [trigger(901, 1, again), { id: 503, x: 0, y: 60, groups: [1] }, { id: 9002, x: 2000, y: 0 }], true);
+  assert.equal(above.list.stats.softGlowHidden, 0);
+  // With nothing dangerous in the level there is nothing to light.
+  const harmless = softList(SOFT_OFF, [trigger(901, 1, again), { id: 503, x: 0, groups: [1] }, { id: 9003, x: 2000 }], true);
+  assert.equal(harmless.list.stats.softGlowHidden, 1);
+
+  // A hazard locked to the player's x (key 58) sweeps its rows from end to end.
+  const chased = softList(
+    SOFT_OFF,
+    [trigger(901, 1, { 28: "0", 29: "0", 58: "1" }), { id: 9002, x: 0, groups: [1] }, { id: 503, x: 2500 }, { id: 503, x: 1500, y: 40 }],
+    true,
+  );
+  assert.deepEqual(chased.drawn().byX, [[0, 2], [2500, 1]]);
+  assert.equal(chased.list.stats.softGlowHidden, 1);
+});
+
+test("a gradient about a Rotate's centre is kept as far as the hazard swings", () => {
+  // A spike 60 units from its centre (the only object of group 2) sweeps a
+  // circle of that radius: light anywhere on it stays, light outside goes.
+  const { list, drawn } = softList(
+    SOFT_OFF,
+    [
+      trigger(1346, 1, { 71: "2", 68: "360" }),
+      { id: 9001, x: 0, groups: [2] },
+      { id: 9002, x: 60, groups: [1] },
+      { id: 503, x: -60 },
+      { id: 503, x: 0, y: 60 },
+      { id: 503, x: 80 },
+      { id: 503, x: 0, y: -90 },
+    ],
+    true,
+  );
+  assert.deepEqual(drawn().byX, [
+    [-60, 1],
+    [0, 3],
+    [60, 2],
+  ]);
+  assert.equal(list.stats.softGlowHidden, 2);
+});
+
+test("with softGlow on, hazards and the triggers that move them change nothing", () => {
+  const placed: SoftPlaced[] = [
+    trigger(901, 1, { 28: "0", 29: "90" }),
+    trigger(1347, 3, { 71: "2" }),
+    { id: 9002, x: 0, groups: [1] },
+    { id: 503, x: 0, y: 90 },
+    { id: 503, x: 300 },
+    { id: 503, x: 600, groups: [3] },
+  ];
+  const none = softList(undefined, placed, true);
+  const on = softList({ highDetail: true, glow: true, softGlow: true }, placed, true);
+  const absent = softList({ highDetail: true, glow: true }, placed, true);
+  assert.deepEqual(none.drawn().byX, [[0, 3], [300, 1], [600, 1]]);
+  for (const other of [on, absent]) {
+    assert.deepEqual(other.drawn().byX, none.drawn().byX);
+    assert.deepEqual(other.list.stats, none.list.stats);
+  }
+  assert.equal(none.list.stats.softGlowHidden, 0);
+  // Every sprite, byte for byte.
+  const view = { x0: -1000, y0: -1000, x1: 3000, y1: 1000 };
+  const bytes = (l: DrawList): Uint8Array => new Uint8Array(l.visible(view, null, 0).buffer).slice(0, l.visibleCount * INSTANCE_BYTES);
+  assert.deepEqual(bytes(on.list), bytes(none.list));
+  assert.deepEqual(bytes(absent.list), bytes(none.list));
 });
 
 test("a gradient resting on an orb the level hides is kept too", () => {
@@ -428,3 +676,93 @@ test("on Fingerdash, softGlow off draws the same sprites less some that add", { 
   }
   assert.ok(left > 100, `left out along the level (${left})`);
 });
+
+test(
+  "through Fingerdash's saved run, no gradient left out ever lies on a hazard",
+  { skip: SKIP || (existsSync(`${LEVELS_DIR}/21.txt`) ? false : "needs the official levels") || (readMacro(21) ? false : "no saved run") },
+  async () => {
+    const objects = (JSON.parse(readFileSync(OBJECTS, "utf8")) as ObjectsFile).objects;
+    const render = (id: number) => objects[String(id)];
+    const file = JSON.parse(readFileSync(ATLAS, "utf8")) as AtlasFile;
+    const real = new (AtlasSet as unknown as new (f: unknown) => AtlasSet)(file);
+    const macro = readMacro(21)!;
+    const level = await loadBotLevel(21);
+    const sim = createSim(level, loadObjectTable(), { visuals: true, seed: (macro as { seed?: number }).seed ?? MACRO_SEED });
+    const index = sim.triggers.index;
+    const off = DrawList.build(level, render, real, ColorTable.resolve(level.header), index.movingGroups, undefined, null, { orb: false, portal: true }, index.carriedObjects, undefined, SOFT_OFF);
+
+    // Boxes no larger than the real ones, so an overlap here is a real one:
+    // a square that fits inside the sprite, or inside the collision box,
+    // however the object is turned.
+    interface Box {
+      index: number;
+      x: number;
+      y: number;
+      half: number;
+      moves: boolean;
+    }
+    const moving = new Set<number>(index.movingObjects);
+    const hidden: Box[] = [];
+    const hazards: Box[] = [];
+    let gradients = 0;
+    for (const o of level.objects) {
+      const r = render(o.id);
+      if (!r) continue;
+      const scale = Math.min(Math.abs(o.scaleX), Math.abs(o.scaleY));
+      if (SOFT_GLOW_IDS.has(o.id)) {
+        gradients++;
+        if (!off.softGlowLeftOut(o.index)) continue;
+        const at = file.frames[r.f!];
+        const f = file.atlases[at[0]].frames[at[1]];
+        const side = Math.min(f.sw ?? f.w, f.sh ?? f.h) / file.pxPerUnit;
+        hidden.push({ index: o.index, x: o.x, y: o.y, half: (side / 2 / Math.SQRT2) * scale, moves: moving.has(o.index) });
+      } else if (r.k === "hazard" && r.hb) {
+        const side = r.hb.type === "circle" ? r.hb.r * 2 : Math.min(r.hb.w, r.hb.h);
+        const offset = r.hb.type === "slope" ? 0 : Math.hypot(r.hb.ox, r.hb.oy);
+        const half = ((side / 2 - offset) / Math.SQRT2) * scale;
+        if (half > 0) hazards.push({ index: o.index, x: o.x, y: o.y, half, moves: moving.has(o.index) });
+      }
+    }
+    assert.equal(hidden.length, off.stats.softGlowHidden);
+    // Fingerdash: about four gradients in ten light nothing dangerous.
+    assert.ok(hidden.length > 1500 && hidden.length < 3000, `left out: ${hidden.length} of ${gradients}`);
+    assert.ok(hazards.length > 1500, `hazards: ${hazards.length}`);
+
+    const events = [...macro.inputs].sort((a, b) => a.frame - b.frame);
+    const held: PlayerInput = { jump: false, left: false, right: false };
+    const at: [number, number] = [0, 0];
+    const place = (b: Box): void => {
+      if (!b.moves) return;
+      sim.triggers.objectPositionTo(b.index, at);
+      b.x = at[0];
+      b.y = at[1];
+    };
+    let next = 0;
+    let checked = 0;
+    while (!sim.state.dead && !sim.state.finished && sim.tick < 40_000) {
+      while (next < events.length && events[next].frame <= sim.tick) {
+        const e = events[next++];
+        if (!e.player2 && e.button === 1) held.jump = e.down;
+      }
+      sim.step({ ...held });
+      if (sim.tick % 24 !== 0) continue;
+      // What is on screen, with room to spare.
+      const x0 = sim.state.x - 500;
+      const x1 = sim.state.x + 700;
+      for (const b of hidden) place(b);
+      for (const b of hazards) place(b);
+      const lit = hidden.filter((b) => b.x > x0 && b.x < x1);
+      const near = hazards.filter((b) => b.x > x0 && b.x < x1 && !(sim.triggers.hasToggles && sim.triggers.objectDisabled(b.index)));
+      for (const g of lit) {
+        for (const h of near) {
+          checked++;
+          if (Math.abs(g.x - h.x) < g.half + h.half && Math.abs(g.y - h.y) < g.half + h.half) {
+            assert.fail(`gradient ${g.index} is left out and lies on hazard ${h.index} at tick ${sim.tick}`);
+          }
+        }
+      }
+    }
+    assert.ok(sim.state.finished, "the run plays to the end");
+    assert.ok(checked > 100_000, `pairs looked at: ${checked}`);
+  },
+);

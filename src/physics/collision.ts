@@ -191,7 +191,7 @@ export const F_SCALE_STICK = 8388608;
  *  EnhancedGameObject::hasBeenActivatedByPlayer :165257-165270]
  */
 export const F_SINGLE = 16777216;
-const HAZARD_SLOPE_IDS = new Set([363, 364, 366, 367, 1717, 1718, 1723, 1724]);
+export const HAZARD_SLOPE_IDS: ReadonlySet<number> = new Set([363, 364, 366, 367, 1717, 1718, 1723, 1724]);
 
 /**
  * A force object's two switches, in ObjectSet.forceMode: key 528, the push

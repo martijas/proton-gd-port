@@ -756,8 +756,8 @@ export class Scene {
    *
    * What lowDetail is now decides the list's detail (DrawDetail): Performance
    * Mode leaves out the creator's high-detail decoration, most glow and the
-   * soft light of the gradient objects until the next setLevel, since the
-   * list is baked here.
+   * soft light of the gradient objects that lights no hazard until the next
+   * setLevel, since the list is baked here.
    */
   async setLevel(
     level: Level,

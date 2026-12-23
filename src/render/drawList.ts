@@ -53,6 +53,7 @@ import { OBJECT_KEY, objectFlag, objectInt } from "../level/decode";
 import { colourGroups, opacityGroups } from "./colourGroups";
 import type { TriggerRuntime } from "../triggers/runtime";
 import { loadAngles, loadRotation } from "../physics/objects";
+import { HAZARD_SLOPE_IDS } from "../physics/collision";
 import { GAME_OBJECT_TYPES } from "../physics/gameObjectTypes";
 import {
   CHANNEL,
@@ -111,6 +112,7 @@ import { LABEL_GLYPHS, labelReach, labelSprites, textKerningOf, textOf, textSpri
 import { effectiveZOrder, LAYER_Z, objectZLayer } from "../triggers/shaderState";
 import { areaEase } from "../triggers/area";
 import { buildLinkSets, type LinkSets } from "./linkVisible";
+import { travelBoxes } from "./glowTravel";
 import { colorTriggerBlends, colorTriggerChannel, isColorTrigger, type AreaTint } from "../triggers/runtime";
 import {
   batchZ,
@@ -614,8 +616,9 @@ export interface DrawDetail {
    * colour blends, when all they do is add light over what is behind them:
    * large, soft and drawn over a good part of the screen, for nothing the
    * player plays against. One that covers (its colour not blending) stays,
-   * as does one resting on a hazard, solid or slope that shows nothing of
-   * its own (softGlowGuard), where the light may be all that marks it.
+   * as does one that lights a hazard, wherever triggers can bring the two
+   * together, or rests on a solid, slope or other played-against object
+   * that shows nothing of its own (softGlowGuard).
    * Absent is on. The port's own; the game has no such option.
    */
   softGlow?: boolean;
@@ -1350,6 +1353,11 @@ export class DrawList {
 
   /** Whether any object is flagged softGlowOff, so a list with none never looks. */
   private readonly hidesSoftGlow: boolean;
+
+  /** Whether an object is a gradient that DrawDetail.softGlow off leaves out while it adds: for tests and tools. */
+  softGlowLeftOut(objectIndex: number): boolean {
+    return this.objects.softGlowOff[objectIndex] === 1;
+  }
 
   /**
    * Set by the scene each frame: nothing this frame reads the alpha the
@@ -3279,12 +3287,12 @@ function fadeHalfOf(object: LevelObject, record: ObjectRecord, atlas: AtlasSet):
   return w > 30 ? w / 2 - 15 : 0;
 }
 
-/** The side of softGlowGuard's cells: a block. */
-const GUARD_CELL = 30;
-/** How far past a played-against object's box its cells reach: half a block. */
+/** The side of softGlowGuard's cells: a third of a block. */
+const GUARD_CELL = 10;
+/** How far past an unseen object's box its cells reach: half a block. */
 const GUARD_MARGIN = 15;
-/** An object reaching over more cells than this is taken as reaching everywhere. */
-const GUARD_MAX_CELLS = 4096;
+/** The most cells the guard's grid may have: a larger level takes them twice the side until it fits. */
+const GUARD_MAX_CELLS = 1 << 21;
 /**
  * What the player plays against, for softGlowGuard: what kills or carries,
  * and what is pressed, passed through or picked up, each of which a level
@@ -3297,9 +3305,13 @@ const GUARD_KINDS: ReadonlySet<ObjectKind> = new Set<ObjectKind>(["hazard", "sol
  * rests, into `out`: the larger of its main frame and its hitbox, scaled,
  * and a block for an object with neither. A quarter turn takes the larger of
  * the two both ways and any other turn their diagonal, so the box is never
- * too small.
+ * too small. The hitbox is sized as the sim sizes it: a scale of 0 counts as
+ * 1, and a circle grows by the larger of the two scales, both ways.
+ * [collision.ts ObjectSet, the circle and box branches]
  */
 function restHalfSize(object: LevelObject, record: ObjectRecord, atlas: AtlasSet, out: Float64Array): void {
+  const ax = Math.abs(object.scaleX);
+  const ay = Math.abs(object.scaleY);
   let hw = 0;
   let hh = 0;
   const f = smartFrame(object, record);
@@ -3310,18 +3322,23 @@ function restHalfSize(object: LevelObject, record: ObjectRecord, atlas: AtlasSet
     hh = src.h / atlas.pxPerUnit / 2;
   }
   const hb = record.hb;
+  if (hw === 0 && hh === 0 && (!hb || (hb.type === "circle" ? hb.r === 0 && hb.ox === 0 && hb.oy === 0 : hb.w === 0 && hb.h === 0 && (hb.type !== "box" || (hb.ox === 0 && hb.oy === 0))))) {
+    hw = hh = 15;
+  }
+  hw *= ax;
+  hh *= ay;
   if (hb) {
+    const sx = ax || 1;
+    const sy = ay || 1;
     if (hb.type === "circle") {
-      hw = Math.max(hw, Math.abs(hb.ox) + hb.r);
-      hh = Math.max(hh, Math.abs(hb.oy) + hb.r);
+      const r = hb.r * Math.max(sx, sy);
+      hw = Math.max(hw, Math.abs(hb.ox) * sx + r);
+      hh = Math.max(hh, Math.abs(hb.oy) * sy + r);
     } else {
-      hw = Math.max(hw, (hb.type === "box" ? Math.abs(hb.ox) : 0) + hb.w / 2);
-      hh = Math.max(hh, (hb.type === "box" ? Math.abs(hb.oy) : 0) + hb.h / 2);
+      hw = Math.max(hw, ((hb.type === "box" ? Math.abs(hb.ox) : 0) + hb.w / 2) * sx);
+      hh = Math.max(hh, ((hb.type === "box" ? Math.abs(hb.oy) : 0) + hb.h / 2) * sy);
     }
   }
-  if (hw === 0 && hh === 0) hw = hh = 15;
-  hw *= Math.abs(object.scaleX);
-  hh *= Math.abs(object.scaleY);
   const angles = loadAngles(object);
   if (angles.x % 180 !== 0 || angles.y % 180 !== 0) {
     hw = hh = angles.x % 90 === 0 && angles.y % 90 === 0 ? Math.max(hw, hh) : Math.hypot(hw, hh);
@@ -3331,62 +3348,181 @@ function restHalfSize(object: LevelObject, record: ObjectRecord, atlas: AtlasSet
 }
 
 /**
- * For DrawDetail.softGlow off: whether a gradient object rests on something
- * the player plays against that shows nothing of its own, where its light
- * may be the only thing that marks it, and so is kept. That is a hazard,
+ * The last cell a span from `a` to `b` reaches into: one that only touches a
+ * cell's near edge stops at the cell before, so two boxes side by side on
+ * the grid share none. A span with no length keeps the cell it is in.
+ */
+function lastCell(a: number, b: number, cell: number): number {
+  return Math.max(Math.floor(a / cell), Math.ceil(b / cell) - 1);
+}
+
+/**
+ * For DrawDetail.softGlow off: whether a gradient object lights something
+ * that must stay readable, and so is kept.
+ *
+ * That is, first, a hazard: any object the sim kills on (kind "hazard": the
+ * spikes, saws, monsters and the rest of its table; and the slopes whose
+ * face kills, HAZARD_SLOPE_IDS), drawn or not. Black
+ * blades on dark rock are told apart by the light behind them. A gradient is
+ * kept when the box of its sprite can meet the box of a hazard (the larger
+ * of its art and its collision box), each taken over everywhere a trigger
+ * can carry it (glowTravel.ts): where both rest when nothing moves them,
+ * along a Move's offsets, about a Rotate's centre, and anywhere at all when
+ * the triggers do not say, which keeps the glow. So a gradient that can go
+ * anywhere is kept in any level with a hazard, and one hazard that can go
+ * anywhere keeps every gradient.
+ *
+ * And, as before, something the player plays against that shows nothing of
+ * its own, where the light may be the only thing that marks it: a hazard,
  * solid, slope, orb, pad, portal or pickup (GUARD_KINDS) that is one of the
  * invisible ones (INVISIBLE_IDS), hidden in play (key 135,
- * HIDDEN_IN_PLAY_IDS) or without art. Each such object
- * marks the cells of a 30-unit grid its box reaches with half a block to
- * spare, once a level; a gradient is kept when its own box is on a marked
- * cell. Two cells sharing a key only keeps a gradient that could have gone.
+ * HIDDEN_IN_PLAY_IDS) or without art, with half a block to spare around it.
+ * Those other than hazards are taken where they rest: light a trigger later
+ * carries onto one, or one under the light, is not seen here, and neither is
+ * an object a trigger or its colour's opacity fades out.
  *
- * From resting positions and from what an object is made as: light a
- * trigger later carries onto such an object, or such an object under the
- * light, is not seen here, and neither is one a trigger or its colour's
- * opacity fades out.
+ * Worked out once, as the list is built, on a grid of 10-unit cells over
+ * where the gradients can be: every box marks the cells it reaches, and a
+ * gradient is kept when a cell its own box reaches is marked. Coarser cells
+ * (a long level) only keep a gradient that could have gone.
  */
 function softGlowGuard(
   level: Level,
   render: (id: number) => ObjectRecord | undefined,
   atlas: AtlasSet,
+  movingGroups: ReadonlySet<number> | undefined,
+  movingObjects: ReadonlySet<number> | undefined,
 ): (object: LevelObject, record: ObjectRecord) => boolean {
-  const cells = new Set<number>();
+  const travel = travelBoxes(level, movingGroups, movingObjects);
   const half = new Float64Array(2);
-  const key = (cx: number, cy: number): number => (cx + 0x100000) * 0x10000 + (cy + 0x8000);
+  const at = new Float64Array(5);
+  const box = new Float64Array(4);
+  /**
+   * Where an object's box can be, into `box` (x0, x1, y0, y1): its travel,
+   * or where it rests with `still`, widened by its half size (the diagonal
+   * of it when a trigger turns the object) and `margin`.
+   */
+  const reach = (object: LevelObject, record: ObjectRecord, margin: number, still: boolean): void => {
+    restHalfSize(object, record, atlas, half);
+    let hw = half[0];
+    let hh = half[1];
+    if (still) {
+      at[0] = at[1] = object.x;
+      at[2] = at[3] = object.y;
+    } else {
+      travel(object, at);
+      if (at[4] === 1) hw = hh = Math.hypot(hw, hh);
+    }
+    box[0] = at[0] - hw - margin;
+    box[1] = at[1] + hw + margin;
+    box[2] = at[2] - hh - margin;
+    box[3] = at[3] + hh + margin;
+  };
+  const bounded = (): boolean => Number.isFinite(box[0]) && Number.isFinite(box[1]) && Number.isFinite(box[2]) && Number.isFinite(box[3]);
+  const broken = (): boolean => Number.isNaN(box[0]) || Number.isNaN(box[1]) || Number.isNaN(box[2]) || Number.isNaN(box[3]);
+
+  // The grid covers where the gradients can be, those that can go anywhere
+  // aside: nothing is asked about any other place.
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const object of level.objects) {
+    if (!SOFT_GLOW_IDS.has(object.id)) continue;
+    const record = render(object.id);
+    if (!record || record.k !== "decoration") continue;
+    reach(object, record, 0, false);
+    if (!bounded()) continue;
+    if (box[0] < minX) minX = box[0];
+    if (box[1] > maxX) maxX = box[1];
+    if (box[2] < minY) minY = box[2];
+    if (box[3] > maxY) maxY = box[3];
+  }
+  let cell = GUARD_CELL;
+  let cols = 0;
+  let rows = 0;
+  let col0 = 0;
+  let row0 = 0;
+  if (minX <= maxX && minY <= maxY) {
+    for (;;) {
+      col0 = Math.floor(minX / cell);
+      row0 = Math.floor(minY / cell);
+      cols = lastCell(minX, maxX, cell) - col0 + 1;
+      rows = lastCell(minY, maxY, cell) - row0 + 1;
+      if (cols * rows <= GUARD_MAX_CELLS) break;
+      cell *= 2;
+    }
+  }
+  // One more column and row than cells: a box is entered as its four corners
+  // and the sums below spread it, so a box of any size costs the same.
+  const stride = cols + 1;
+  const grid = new Int32Array(cols > 0 ? stride * (rows + 1) : 0);
+  /** Whether anything marks at all: what keeps a gradient that can go anywhere. */
+  let marks = false;
+  /** A box that is not a number: its object is taken as reaching everywhere. */
   let everywhere = false;
   for (const object of level.objects) {
     const record = render(object.id);
     if (!record || !GUARD_KINDS.has(record.k)) continue;
+    const hazard = record.k === "hazard" || HAZARD_SLOPE_IDS.has(object.id);
     const unseen =
       INVISIBLE_IDS.has(object.id) ||
       HIDDEN_IN_PLAY_IDS.has(object.id) ||
       objectFlag(object, OBJECT_KEY.hide) ||
       !smartFrame(object, record);
-    if (!unseen) continue;
-    restHalfSize(object, record, atlas, half);
-    const x0 = Math.floor((object.x - half[0] - GUARD_MARGIN) / GUARD_CELL);
-    const x1 = Math.floor((object.x + half[0] + GUARD_MARGIN) / GUARD_CELL);
-    const y0 = Math.floor((object.y - half[1] - GUARD_MARGIN) / GUARD_CELL);
-    const y1 = Math.floor((object.y + half[1] + GUARD_MARGIN) / GUARD_CELL);
-    // NaN from a broken position or scale fails this test too.
-    if (!((x1 - x0 + 1) * (y1 - y0 + 1) <= GUARD_MAX_CELLS)) {
+    if (!hazard && !unseen) continue;
+    marks = true;
+    if (cols === 0) break;
+    reach(object, record, unseen ? GUARD_MARGIN : 0, !hazard);
+    if (broken()) {
       everywhere = true;
       break;
     }
-    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) cells.add(key(cx, cy));
+    const x0 = Math.max(0, Math.floor(box[0] / cell) - col0);
+    const x1 = Math.min(cols - 1, lastCell(box[0], box[1], cell) - col0);
+    const y0 = Math.max(0, Math.floor(box[2] / cell) - row0);
+    const y1 = Math.min(rows - 1, lastCell(box[2], box[3], cell) - row0);
+    if (x0 > x1 || y0 > y1) continue;
+    grid[y0 * stride + x0]++;
+    grid[y0 * stride + x1 + 1]--;
+    grid[(y1 + 1) * stride + x0]--;
+    grid[(y1 + 1) * stride + x1 + 1]++;
   }
+  if (marks && !everywhere && cols > 0) {
+    // The corners summed give how many boxes reach each cell; that, turned
+    // into how many marked cells lie left of and below each one, answers any
+    // box of cells with four reads.
+    for (let y = 0; y < rows; y++) {
+      const row = y * stride;
+      for (let x = 0; x < cols; x++) {
+        const k = row + x;
+        grid[k] += (x > 0 ? grid[k - 1] : 0) + (y > 0 ? grid[k - stride] : 0) - (x > 0 && y > 0 ? grid[k - stride - 1] : 0);
+      }
+    }
+    for (let y = 0; y < rows; y++) {
+      const row = y * stride;
+      let run = 0;
+      for (let x = 0; x < cols; x++) {
+        const k = row + x;
+        if (grid[k] > 0) run++;
+        grid[k] = run + (y > 0 ? grid[k - stride] : 0);
+      }
+    }
+  }
+  const marked = (x: number, y: number): number => (x < 0 || y < 0 ? 0 : grid[y * stride + x]);
   return (object, record) => {
+    if (!marks) return false;
     if (everywhere) return true;
-    if (cells.size === 0) return false;
-    restHalfSize(object, record, atlas, half);
-    const x0 = Math.floor((object.x - half[0]) / GUARD_CELL);
-    const x1 = Math.floor((object.x + half[0]) / GUARD_CELL);
-    const y0 = Math.floor((object.y - half[1]) / GUARD_CELL);
-    const y1 = Math.floor((object.y + half[1]) / GUARD_CELL);
-    if (!((x1 - x0 + 1) * (y1 - y0 + 1) <= GUARD_MAX_CELLS)) return true;
-    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) if (cells.has(key(cx, cy))) return true;
-    return false;
+    reach(object, record, 0, false);
+    // A gradient that can go anywhere, or one with a broken position or
+    // scale, is kept: something is marked somewhere.
+    if (!bounded() || cols === 0) return true;
+    const x0 = Math.max(0, Math.floor(box[0] / cell) - col0);
+    const x1 = Math.min(cols - 1, lastCell(box[0], box[1], cell) - col0);
+    const y0 = Math.max(0, Math.floor(box[2] / cell) - row0);
+    const y1 = Math.min(rows - 1, lastCell(box[2], box[3], cell) - row0);
+    if (x0 > x1 || y0 > y1) return false;
+    return marked(x1, y1) - marked(x0 - 1, y1) - marked(x1, y0 - 1) + marked(x0 - 1, y0 - 1) > 0;
   };
 }
 
@@ -3429,7 +3565,10 @@ function buildDrawList(
   const anims: AnimState[] = [];
   // Made only for a list that leaves soft glow out, and only when the level
   // has a gradient object to ask about.
-  const guard = detail.softGlow === false && level.objects.some((o) => SOFT_GLOW_IDS.has(o.id)) ? softGlowGuard(level, render, atlas) : null;
+  const guard =
+    detail.softGlow === false && level.objects.some((o) => SOFT_GLOW_IDS.has(o.id))
+      ? softGlowGuard(level, render, atlas, movingGroups, movingObjects)
+      : null;
   const variable = blendVariableChannels(level);
   const legacy = legacyLayers(level.capacity);
   const rodBall = rodBallFrame(Math.random());
