@@ -79,14 +79,13 @@ export type TravelBox = (object: LevelObject, out: Float64Array) => void;
  *    come on top of it, a Move both share included). The centre may itself
  *    be moved, but not turned about a third object, and an object with two
  *    centres, or two groups turned about one, has no bound.
- *  - An object that is the centre of its own Rotate stays put under the
- *    turn only while nothing else has moved it. The runtime keeps one
- *    matrix a group and applies an object's groups in the order it lists
- *    them, so a Move of a group listed before the turned one is turned with
- *    it (the object is then bounded by the length of its way, any
- *    direction), and one listed after it puts the turn's centre off the
- *    object, which then circles further with every turn: no bound. The same
- *    goes for such an object as another's centre.
+ *  - An object that is the centre of its own Rotate stays where its Moves
+ *    put it, as in the game: the turn is about where the object stands
+ *    (runtime.ts listM). The bound kept here is wider than that, from when
+ *    the port turned such an object about a point off itself: the length of
+ *    its way in any direction when only groups listed before the turned one
+ *    move it, and no bound when one listed after it does. The same goes for
+ *    such an object as another's centre. Wider than needed, never too tight.
  *  - Rotate that aims or follows (keys 100, 394), every other movement
  *    trigger, a keyframe, a UI trigger, a group a spawn remaps to (key 442)
  *    or a Rotate whose centre a spawn remaps, and a moving group no trigger
@@ -278,6 +277,8 @@ export function travelBoxes(
    * and of no other: left alone when no other group moves it, widened to
    * the length of its way all round when only groups listed before the
    * turned one do, and false, for no bound, when one listed after it does.
+   * (Wider than the runtime needs since it turns an object about where it
+   * stands: see the note on travelBoxes.)
    */
   const ownCentre = (): boolean => {
     if (way[3] > 0) return false;
@@ -328,7 +329,7 @@ export function travelBoxes(
     // The turn is about where the centre is as it goes, and the object's own
     // Moves are added to what the turn makes of it: each can stretch the
     // distance between the two by the whole length of its way, a group both
-    // are in included. [runtime.ts rotateGroup, composeGroups]
+    // are in included. [runtime.ts rotateGroup, listM]
     const radius = Math.hypot(object.x - pivot.x, object.y - pivot.y) + far + way[0];
     out[0] = pivot.x + sum[0] - radius;
     out[1] = pivot.x + sum[1] + radius;

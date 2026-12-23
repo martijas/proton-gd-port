@@ -236,6 +236,9 @@ export function colorTriggerBlends(id: number, key17: number): boolean {
 const M = 6;
 /** groupM keeps 64 groups a chunk, followDy and advMotion 1024 objects (see CowRows). */
 const GROUP_CHUNK_SHIFT = 6;
+/** A row of listM: the affine, then 1 once the list is kept (see TriggerRuntime.listM). */
+const LIST_ROW = 7;
+const LIST_CHUNK_SHIFT = 6;
 const OBJECT_CHUNK_SHIFT = 10;
 /** The typed arrays `own` copies on write, one bit each. */
 const OWN_SPIN = 1;
@@ -1314,6 +1317,7 @@ export interface TriggerSnapshot {
   areaVisuals: ReadonlyMap<number, AreaVisual>;
   areaGroups: readonly number[];
   groupM: CowRowsSnapshot;
+  listM: CowRowsSnapshot | null;
   groupSpin: Float64Array;
   groupScale: Float64Array;
   poseScale: Float64Array;
@@ -1372,6 +1376,33 @@ export interface TriggerSnapshot {
 }
 
 /**
+ * The group lists of two or more groups in a level, by an id given in object
+ * order, so it is the same for every runtime of the level: see
+ * TriggerRuntime.listM. The first four are worked out once for a trigger
+ * index and shared by its runtimes (LEVEL_LISTS); the rest are a runtime's
+ * own.
+ */
+interface LevelLists {
+  /** Each object's list id, or -1 for an object in fewer than two groups. */
+  ofObject: Int32Array;
+  lists: (readonly number[])[];
+  /** The objects with each list. */
+  objects: number[][];
+  /** By group, the lists it is in. */
+  ofGroup: Map<number, number[]>;
+}
+
+interface GroupLists extends LevelLists {
+  /** Whether a list has been kept in any state of this runtime, and those lists, ascending. */
+  kept: Uint8Array;
+  everKept: number[];
+  /** By group, the lists it is in that have ever been kept; undefined for a group in none. */
+  keptOfGroup: (number[] | undefined)[];
+}
+
+const LEVEL_LISTS = new WeakMap<TriggerIndex, LevelLists>();
+
+/**
  * Everything a level's triggers have done so far.
  *
  * State is copy-on-write: `capture()` hands out the live arrays and marks them
@@ -1385,6 +1416,32 @@ export interface TriggerSnapshot {
 export class TriggerRuntime {
   /** Each group's affine, M numbers a row (see CowRows). */
   private readonly groupM: CowRows;
+  /**
+   * Where the objects of a group list stand, when their groups' own affines
+   * cannot say.
+   *
+   * The game moves objects, not groups: a Move adds to the position of each
+   * object in its group, and a Rotate or a Scale about a centre puts each
+   * object of its group at centre + T(position − centre), from where the
+   * object stands at that moment. So an object in several groups ends up
+   * where those steps take it in the order they happened.
+   * [gdp GJBaseGameLayer::moveObject :427769; processRotationActions
+   *  :439994-440003 (the object's +800/+808, less the centre from
+   *  getUnmodifiedPosition :439939, through the turn, plus the centre);
+   *  processTransformActions :440265-440490]
+   *
+   * A group's affine holds what was done to that group, and composing an
+   * object's groups in the order it lists them gives the same answer only
+   * while every one is a plain move, since moves can be added in any order.
+   * Once a group is turned or scaled about a point, each list of two or more
+   * groups it is in is kept here instead: one affine a list, started from the
+   * sum of the moves so far, and from then on given every move, turn and
+   * scale of any of its groups as it happens. A row is that affine and a 1
+   * once the list is kept; null until the first such turn or scale.
+   */
+  private listM: CowRows | null = null;
+  /** listM's index, built with it. */
+  private lists: GroupLists | null = null;
   private groupSpin: Float64Array;
   private groupScale: Float64Array;
   /** groupScale as the sprites take it in place: see scaleGroup's Only Move. */
@@ -1693,6 +1750,8 @@ export class TriggerRuntime {
   private readonly boxA = new Float64Array(9);
   private readonly boxB = new Float64Array(9);
   private readonly blockScratch = new Float64Array(9);
+  /** keepLists' own nine numbers (objectTransform's callers hold blockScratch). */
+  private readonly listScratch = new Float64Array(9);
   /** Groups whose transform changed since the geometry was last rebuilt. */
   private dirty = new Set<number>();
   /**
@@ -2124,6 +2183,7 @@ export class TriggerRuntime {
       areaVisuals: this.areaVisuals,
       areaGroups: this.areaGroups,
       groupM: this.groupM.capture(),
+      listM: this.listM ? this.listM.capture() : null,
       groupSpin: this.groupSpin,
       groupScale: this.groupScale,
       poseScale: this.poseScale,
@@ -2198,6 +2258,7 @@ export class TriggerRuntime {
     // geometry at all.
     const moved =
       this.groupM.current !== s.groupM ||
+      (this.listM ? this.listM.current : null) !== s.listM ||
       this.groupSpin !== s.groupSpin ||
       this.groupScale !== s.groupScale ||
       (this.followDy ? this.followDy.current : null) !== s.followDy ||
@@ -2213,6 +2274,11 @@ export class TriggerRuntime {
     this.areaVisuals = s.areaVisuals;
     this.areaGroups = s.areaGroups;
     this.groupM.restore(s.groupM);
+    if (!s.listM) this.listM = null;
+    else {
+      if (!this.listM) this.listM = new CowRows(this.groupLists().lists.length, LIST_ROW, LIST_CHUNK_SHIFT);
+      this.listM.restore(s.listM);
+    }
     this.groupSpin = s.groupSpin;
     this.groupScale = s.groupScale;
     this.poseScale = s.poseScale;
@@ -2396,6 +2462,22 @@ export class TriggerRuntime {
         ) {
           addGroup(g);
         }
+      }
+    }
+    const lm = this.listM;
+    if ((lm ? lm.current : null) !== s.listM && this.lists) {
+      // Two states can hold the same group affines and still stand a list's
+      // objects in different places: the same steps in another order.
+      const per = 1 << LIST_CHUNK_SHIFT;
+      for (const l of this.lists.everKept) {
+        const c = l >> LIST_CHUNK_SHIFT;
+        const ca = lm ? lm.current[c] : null;
+        const cb = s.listM ? s.listM[c] : null;
+        if (ca === cb) continue;
+        const at = (l & (per - 1)) * LIST_ROW;
+        let same = true;
+        for (let k = 0; k < LIST_ROW && same; k++) same = Object.is(ca ? ca[at + k] : 0, cb ? cb[at + k] : 0);
+        if (!same) for (const i of this.lists.objects[l]) add(i);
       }
     }
     const fd = this.followDy;
@@ -2854,11 +2936,11 @@ export class TriggerRuntime {
       let sig = this.groupSig[objectIndex];
       if (sig === -1) sig = this.sigOf(objectIndex);
       if (sig === NO_GROUPS_SIG) return false;
-      return this.composeBatched(sig, turns, out);
+      return this.composeBatched(sig, turns, out, objectIndex);
     }
     const o = this.level.objects[objectIndex];
     if (!o || o.groups.length === 0) return false;
-    return this.composeGroups(o.groups, turns, out);
+    return this.composeFor(objectIndex, o.groups, turns, out);
   }
 
   /** movedGroups.has(group). */
@@ -4914,9 +4996,117 @@ export class TriggerRuntime {
     const at = this.groupM.at(group);
     gm[at + 4] += dx;
     gm[at + 5] += dy;
+    const lm = this.listM;
+    if (lm !== null) {
+      const kept = (this.lists as GroupLists).keptOfGroup[group];
+      if (kept !== undefined) {
+        for (let k = 0; k < kept.length; k++) {
+          const l = kept[k];
+          const la = lm.at(l);
+          if (lm.read(l)[la + 6] === 0) continue;
+          const row = lm.write(l);
+          row[la + 4] += dx;
+          row[la + 5] += dy;
+        }
+      }
+    }
     this.noteMoved(group);
     this.markDirty(group);
     if (silent) this.silentDirty.add(group);
+  }
+
+  /** listM's index: every group list of two or more groups, in object order. */
+  private groupLists(): GroupLists {
+    if (this.lists) return this.lists;
+    let shared = LEVEL_LISTS.get(this.index);
+    if (!shared) {
+      const objects = this.level.objects;
+      const ids = new Map<string, number>();
+      shared = { ofObject: new Int32Array(objects.length).fill(-1), lists: [], objects: [], ofGroup: new Map() };
+      for (let i = 0; i < objects.length; i++) {
+        const groups = objects[i].groups;
+        if (groups.length < 2) continue;
+        const key = groups.join(",");
+        let id = ids.get(key);
+        if (id === undefined) {
+          id = shared.lists.length;
+          ids.set(key, id);
+          shared.lists.push(groups);
+          shared.objects.push([]);
+          for (let k = 0; k < groups.length; k++) {
+            const g = groups[k];
+            if (groups.indexOf(g) !== k) continue;
+            const of = shared.ofGroup.get(g);
+            if (of) of.push(id);
+            else shared.ofGroup.set(g, [id]);
+          }
+        }
+        shared.ofObject[i] = id;
+        shared.objects[id].push(i);
+      }
+      LEVEL_LISTS.set(this.index, shared);
+    }
+    const built: GroupLists = {
+      ofObject: shared.ofObject,
+      lists: shared.lists,
+      objects: shared.objects,
+      ofGroup: shared.ofGroup,
+      kept: new Uint8Array(shared.lists.length),
+      everKept: [],
+      keptOfGroup: new Array<number[] | undefined>(this.index.groupCount).fill(undefined),
+    };
+    this.lists = built;
+    return built;
+  }
+
+  /**
+   * `group` is about to be turned or scaled about a point: every list it is
+   * in is kept from here on (see listM). Answers those lists, each one's row
+   * holding where its objects stand now, or null when the group is in none.
+   */
+  private keepLists(group: number): readonly number[] | null {
+    const lists = this.groupLists();
+    const of = lists.ofGroup.get(group);
+    if (!of) return null;
+    if (!this.listM) this.listM = new CowRows(lists.lists.length, LIST_ROW, LIST_CHUNK_SHIFT);
+    const lm = this.listM;
+    const m = this.listScratch;
+    for (let k = 0; k < of.length; k++) {
+      const l = of[k];
+      const at = lm.at(l);
+      if (lm.read(l)[at + 6] !== 0) continue;
+      // None of its groups has been turned or scaled about a point yet (the
+      // list would be kept already), so they are plain moves and their sum
+      // is where its objects stand.
+      m[0] = 1;
+      m[1] = 0;
+      m[2] = 0;
+      m[3] = 1;
+      m[4] = 0;
+      m[5] = 0;
+      m[6] = 0;
+      m[7] = 1;
+      m[8] = 1;
+      this.composeGroups(lists.lists[l], false, m);
+      const row = lm.write(l);
+      for (let j = 0; j < 6; j++) row[at + j] = m[j];
+      row[at + 6] = 1;
+      if (lists.kept[l] === 0) {
+        lists.kept[l] = 1;
+        let into = lists.everKept.length;
+        while (into > 0 && lists.everKept[into - 1] > l) into--;
+        lists.everKept.splice(into, 0, l);
+        const groups = lists.lists[l];
+        for (let j = 0; j < groups.length; j++) {
+          const g = groups[j];
+          if (groups.indexOf(g) !== j) continue;
+          const keptOf = lists.keptOfGroup[g];
+          if (keptOf) keptOf.push(l);
+          else if (g >= 0 && g < lists.keptOfGroup.length) lists.keptOfGroup[g] = [l];
+        }
+      }
+    }
+    return of;
   }
 
   /**
@@ -4940,20 +5130,13 @@ export class TriggerRuntime {
       const rad = (-degrees * Math.PI) / 180; // clockwise positive, like key 6
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
-      const gm = this.groupM.write(group);
-      const at = this.groupM.at(group);
-      const a = gm[at];
-      const b = gm[at + 1];
-      const c = gm[at + 2];
-      const d = gm[at + 3];
-      const tx = gm[at + 4] - o.x;
-      const ty = gm[at + 5] - o.y;
-      gm[at] = a * cos - b * sin;
-      gm[at + 1] = a * sin + b * cos;
-      gm[at + 2] = c * cos - d * sin;
-      gm[at + 3] = c * sin + d * cos;
-      gm[at + 4] = o.x + tx * cos - ty * sin;
-      gm[at + 5] = o.y + tx * sin + ty * cos;
+      // Before the group's own affine changes: a list starts from it.
+      const of = this.keepLists(group);
+      turnRow(this.groupM.write(group), this.groupM.at(group), o.x, o.y, cos, sin);
+      if (of) {
+        const lm = this.listM as CowRows;
+        for (let k = 0; k < of.length; k++) turnRow(lm.write(of[k]), lm.at(of[k]), o.x, o.y, cos, sin);
+      }
     }
     this.markDirty(group);
   }
@@ -5011,14 +5194,12 @@ export class TriggerRuntime {
     }
     if (pivot >= 0) {
       const o = this.pivotAt(pivot);
-      const gm = this.groupM.write(group);
-      const at = this.groupM.at(group);
-      gm[at] *= sx;
-      gm[at + 1] *= sy;
-      gm[at + 2] *= sx;
-      gm[at + 3] *= sy;
-      gm[at + 4] = o.x + (gm[at + 4] - o.x) * sx;
-      gm[at + 5] = o.y + (gm[at + 5] - o.y) * sy;
+      const of = this.keepLists(group);
+      scaleRow(this.groupM.write(group), this.groupM.at(group), o.x, o.y, sx, sy);
+      if (of) {
+        const lm = this.listM as CowRows;
+        for (let k = 0; k < of.length; k++) scaleRow(lm.write(of[k]), lm.at(of[k]), o.x, o.y, sx, sy);
+      }
     }
     this.markDirty(group);
   }
@@ -5027,7 +5208,9 @@ export class TriggerRuntime {
    * The affine, self-spin and scales of an object's moving groups, composed
    * in the order the object lists them, into `out` (which starts as the
    * identity); false when none of them has moved. `turns` is whether the
-   * object takes the groups' spin (see fixedAngle).
+   * object takes the groups' spin (see fixedAngle). The order only matters
+   * once a group has been turned or scaled about a point, and an object of
+   * several groups is not composed this way from then on: see composeFor.
    */
   private composeGroups(groups: readonly number[], turns: boolean, out: Float64Array): boolean {
     let any = false;
@@ -5062,13 +5245,43 @@ export class TriggerRuntime {
   }
 
   /**
+   * composeGroups for object `objectIndex`, whose list `groups` is: once the
+   * list is kept (see listM) its own affine is where the object stands, and
+   * the spin and the scales are summed over its groups as ever.
+   */
+  private composeFor(objectIndex: number, groups: readonly number[], turns: boolean, out: Float64Array): boolean {
+    const lm = this.listM;
+    if (lm === null) return this.composeGroups(groups, turns, out);
+    const l = (this.lists as GroupLists).ofObject[objectIndex];
+    if (l < 0) return this.composeGroups(groups, turns, out);
+    const row = lm.read(l);
+    const at = lm.at(l);
+    if (row[at + 6] === 0) return this.composeGroups(groups, turns, out);
+    out[0] = row[at];
+    out[1] = row[at + 1];
+    out[2] = row[at + 2];
+    out[3] = row[at + 3];
+    out[4] = row[at + 4];
+    out[5] = row[at + 5];
+    let any = false;
+    for (const g of groups) {
+      if (!this.groupMoved(g)) continue;
+      any = true;
+      if (turns) out[6] += this.groupSpin[g];
+      out[7] *= this.groupScale[g * 2];
+      out[8] *= this.groupScale[g * 2 + 1];
+    }
+    return any;
+  }
+
+  /**
    * composeGroups while the sim rebuilds its geometry (beginTransformBatch):
    * every object with the same groups in the same order, and the same
    * `turns`, composes to the same numbers, and nothing that goes into them
    * can change until the batch ends, so each such list is composed once a
    * batch and copied after that.
    */
-  private composeBatched(sig: number, turns: boolean, out: Float64Array): boolean {
+  private composeBatched(sig: number, turns: boolean, out: Float64Array, objectIndex: number): boolean {
     const slot = sig * 2 + (turns ? 1 : 0);
     if (slot >= this.composeStamp.length) {
       const stamp = new Int32Array(Math.max(64, (slot + 1) * 2));
@@ -5083,7 +5296,7 @@ export class TriggerRuntime {
     if (this.composeStamp[slot] !== this.batchId) {
       // The same arithmetic composeGroups does for any of them, on the list
       // the first object with these groups had.
-      const any = this.composeGroups(this.groupSigLists[sig], turns, out);
+      const any = this.composeFor(objectIndex, this.groupSigLists[sig], turns, out);
       for (let k = 0; k < 9; k++) memo[at + k] = out[k];
       memo[at + 9] = any ? 1 : 0;
       this.composeStamp[slot] = this.batchId;
@@ -5161,7 +5374,7 @@ export class TriggerRuntime {
       if (!o || (o.groups.length === 0 && !this.advMotion && this.areaOffsets.size === 0)) return false;
     }
     const turns = this.fixedAngle === null || this.fixedAngle[objectIndex] === 0;
-    let any = o ? this.composeGroups(o.groups, turns, out) : sig === NO_GROUPS_SIG ? false : this.composeBatched(sig, turns, out);
+    let any = o ? this.composeFor(objectIndex, o.groups, turns, out) : sig === NO_GROUPS_SIG ? false : this.composeBatched(sig, turns, out, objectIndex);
     const lift = this.followDy === null ? 0 : this.followDy.get(objectIndex);
     if (lift !== 0) {
       out[5] += lift;
@@ -9120,6 +9333,19 @@ export class TriggerRuntime {
         h = Math.imul(h ^ (tx * 4), 0x01000193);
         h = Math.imul(h ^ (ty * 4), 0x01000193);
       }
+      // The same group affines can stand a kept list's objects in different
+      // places (see listM), so where each stands counts too.
+      const lm = this.listM;
+      if (lm !== null && this.lists !== null) {
+        for (const l of this.lists.everKept) {
+          const row = lm.read(l);
+          const at = lm.at(l);
+          if (row[at + 6] === 0) continue;
+          h = Math.imul(h ^ (l + 0x40000000), 0x01000193);
+          h = Math.imul(h ^ (row[at + 4] * 4), 0x01000193);
+          h = Math.imul(h ^ (row[at + 5] * 4), 0x01000193);
+        }
+      }
     }
     for (const [id, n] of this.items) h = Math.imul(h ^ id ^ (n * 16), 0x01000193);
     // A Sequence trigger with a min interval or a reset time reads these.
@@ -9211,6 +9437,35 @@ export class TriggerRuntime {
  * a set, so in order and each once. [gdp EventLinkTrigger::customObjectSetup
  *  :314006-314095]
  */
+/**
+ * Turns the affine at `at` in `m` about (ox, oy): what stood at p stands at
+ * o + R(p − o). `cos` and `sin` are of the angle counter-clockwise.
+ */
+function turnRow(m: Float64Array, at: number, ox: number, oy: number, cos: number, sin: number): void {
+  const a = m[at];
+  const b = m[at + 1];
+  const c = m[at + 2];
+  const d = m[at + 3];
+  const tx = m[at + 4] - ox;
+  const ty = m[at + 5] - oy;
+  m[at] = a * cos - b * sin;
+  m[at + 1] = a * sin + b * cos;
+  m[at + 2] = c * cos - d * sin;
+  m[at + 3] = c * sin + d * cos;
+  m[at + 4] = ox + tx * cos - ty * sin;
+  m[at + 5] = oy + tx * sin + ty * cos;
+}
+
+/** Scales the affine at `at` in `m` about (ox, oy). */
+function scaleRow(m: Float64Array, at: number, ox: number, oy: number, sx: number, sy: number): void {
+  m[at] *= sx;
+  m[at + 1] *= sy;
+  m[at + 2] *= sx;
+  m[at + 3] *= sy;
+  m[at + 4] = ox + (m[at + 4] - ox) * sx;
+  m[at + 5] = oy + (m[at + 5] - oy) * sy;
+}
+
 function eventList(raw: string | undefined): number[] {
   if (!raw) return [];
   const out = new Set<number>();
